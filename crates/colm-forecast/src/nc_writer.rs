@@ -250,9 +250,8 @@ pub fn write_regional_forcing_nc_with_meta(
 
     let time_unit = format!("seconds since {y0:04}-{m0:02}-{d0:02} {h0:02}:{min0:02}:00");
     let mut time_secs = Vec::with_capacity(n);
-    for i in 0..n {
-        let t_curr =
-            iso_to_epoch_seconds(&active_sample.time[i]).unwrap_or(epoch_t0 + (i as i64) * 3600);
+    for (i, timestamp) in active_sample.time.iter().enumerate() {
+        let t_curr = iso_to_epoch_seconds(timestamp).unwrap_or(epoch_t0 + (i as i64) * 3600);
         time_secs.push((t_curr - epoch_t0) as f64);
     }
 

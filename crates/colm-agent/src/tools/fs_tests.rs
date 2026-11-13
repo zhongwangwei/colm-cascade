@@ -550,7 +550,9 @@ fn app_credentials_and_private_key_files_are_denied_under_home_like_roots() {
     let fixture = Fixture::new();
     for parent in [
         "Library/Application Support/edu.sysu.colm.desktop",
+        "Library/Application Support/edu.sysu.colm.disaster",
         "AppData/Roaming/edu.sysu.colm.desktop",
+        "AppData/Roaming/edu.sysu.colm.disaster",
     ] {
         let directory = fixture.0.join(parent);
         fs::create_dir_all(&directory).unwrap();

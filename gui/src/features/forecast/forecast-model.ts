@@ -1,0 +1,2344 @@
+import type { FrozenRevision } from '../../lib/types';
+
+export type HazardId = 'flood' | 'landslide' | 'snowmelt' | 'drought';
+export type RiskLevel = 'normal' | 'watch' | 'warning' | 'danger';
+export type ForecastHorizonDays = 3 | 7 | 14;
+export type PastTransitionDays = 1 | 3 | 5;
+export type SpatialMode = 'point' | 'bbox' | 'watershed';
+export type InitMode = 'warm_spinup' | 'warm_restart' | 'cold_demo';
+
+export type ForecastSeries = {
+  time_iso: string[];
+  epoch_s: number[];
+  temp_c: number[];
+  dewpoint_c: number[];
+  rh_pct: number[];
+  qair_g_kg: number[];
+  psurf_hpa: number[];
+  precip_mm_h: number[];
+  forecast_cum_precip_mm: number[];
+  wind_ms: number[];
+  sw_down_w_m2: number[];
+  lw_down_w_m2: number[];
+  cloud_pct: number[];
+  api_mm: number[];
+  saturation_proxy_pct: number[];
+  runoff_proxy_mm_h: number[];
+  colm_rsur_mm_h?: number[];
+  colm_rsub_mm_h?: number[];
+  colm_rnof_mm_h?: number[];
+  colm_qinfl_mm_h?: number[];
+  colm_h2osoi_surf_m3m3?: number[];
+  colm_h2osoi_root_m3m3?: number[];
+  colm_soil_sat_pct?: number[];
+  colm_scv_mm?: number[];
+  colm_snowdp_m?: number[];
+  colm_t_grnd_c?: number[];
+  colm_lfevpa_w_m2?: number[];
+  colm_fsena_w_m2?: number[];
+  colm_rnet_w_m2?: number[];
+  colm_etr_mm_h?: number[];
+  routed_discharge_m3s?: number[];
+  min_slope_fos?: number[];
+  precip_p10_mm_h?: number[];
+  precip_p50_mm_h?: number[];
+  precip_p90_mm_h?: number[];
+  temp_p10_c?: number[];
+  temp_p90_c?: number[];
+  precip_prob_ge3_pct?: number[];
+  precip_prob_ge10_pct?: number[];
+};
+
+export type HazardAssessment = {
+  id: HazardId;
+  level: RiskLevel;
+  score: number;
+  peak_value: number;
+  unit: string;
+  peak_time: string | null;
+  detail_zh: string;
+  detail_en: string;
+};
+
+export type RiskWindow = {
+  hazard_id: HazardId;
+  level: RiskLevel;
+  start_time: string;
+  end_time: string;
+  peak_value: number;
+  unit: string;
+  summary_zh: string;
+  summary_en: string;
+};
+
+export type ForecastSummary = {
+  t0_index: number;
+  t0_time: string;
+  t0_epoch_s: number;
+  past_hours: number;
+  forecast_hours: number;
+  past_precip_total_mm: number;
+  forecast_precip_total_mm: number;
+  max_precip_1h_mm: number;
+  max_precip_1h_time: string | null;
+  max_precip_24h_mm: number;
+  max_precip_24h_time: string | null;
+  temp_min_c: number;
+  temp_max_c: number;
+  wind_max_ms: number;
+  api_at_t0_mm: number;
+  api_peak_forecast_mm: number;
+  saturation_peak_pct: number;
+  zero_crossings_forecast: number;
+  max_dry_spell_hours: number;
+  rainy_hours_forecast: number;
+  mean_sw_down_w_m2: number;
+  mean_lw_down_w_m2: number;
+  colm_executed?: boolean;
+  colm_case_dir?: string | null;
+  colm_runtime_ms?: number | null;
+  colm_landtype?: number | null;
+  colm_runoff_scheme?: number | null;
+  colm_runoff_total_mm?: number;
+  colm_runoff_peak_mm_h?: number;
+  colm_runoff_peak_time?: string | null;
+  colm_soil_surf_peak_m3m3?: number;
+  colm_soil_sat_peak_pct?: number;
+  colm_soil_sat_peak_time?: string | null;
+  colm_scv_peak_mm?: number;
+  colm_snowmelt_max_24h_mm?: number;
+  hydro_coupled?: boolean;
+  routed_discharge_peak_m3s?: number;
+  routed_discharge_peak_time?: string | null;
+  min_slope_fos?: number | null;
+  min_slope_fos_time?: string | null;
+  ensemble_member_count?: number | null;
+  forecast_precip_p10_mm?: number | null;
+  forecast_precip_p50_mm?: number | null;
+  forecast_precip_p90_mm?: number | null;
+  prob_24h_ge25_pct?: number | null;
+  prob_24h_ge50_pct?: number | null;
+};
+
+export type RegionalCellSeries = {
+  precip_mm_h: number[];
+  runoff_mm_h: number[];
+  soil_sat_pct: number[];
+  routed_discharge_m3s?: number[];
+};
+
+export type RegionalCellSummary = {
+  iy: number;
+  ix: number;
+  lat: number;
+  lon: number;
+  elevation_m?: number | null;
+  forecast_precip_total_mm: number;
+  max_precip_1h_mm: number;
+  colm_runoff_total_mm: number;
+  colm_runoff_peak_mm_h: number;
+  soil_sat_peak_pct: number;
+  colm_scv_peak_mm: number;
+  overall_level: RiskLevel;
+  overall_score: number;
+  flood_score: number;
+  landslide_score: number;
+  snowmelt_score: number;
+  drought_score: number;
+  slope_deg?: number;
+  drainage_area_km2?: number;
+  routed_discharge_peak_m3s?: number;
+  slope_fos_min?: number;
+  flow_to_iy?: number | null;
+  flow_to_ix?: number | null;
+  ensemble_precip_p10_mm?: number | null;
+  ensemble_precip_p50_mm?: number | null;
+  ensemble_precip_p90_mm?: number | null;
+  prob_24h_ge25_pct?: number | null;
+  prob_24h_ge50_pct?: number | null;
+  cell_series?: RegionalCellSeries | null;
+};
+
+export type RegionalSummary = {
+  spatial_mode: SpatialMode;
+  bbox: [number, number, number, number];
+  step_deg: number;
+  ny: number;
+  nx: number;
+  active_cells: number;
+  area_km2: number;
+  area_at_risk_pct: number;
+  hotspot_lat: number;
+  hotspot_lon: number;
+  hotspot_level: RiskLevel;
+  hotspot_score: number;
+  hydro_coupled?: boolean;
+  outlet_lat?: number | null;
+  outlet_lon?: number | null;
+  outlet_discharge_peak_m3s?: number;
+  min_slope_fos?: number | null;
+  polygon?: [number, number][];
+  max_prob_24h_ge25_pct?: number | null;
+  max_prob_24h_ge50_pct?: number | null;
+  cells: RegionalCellSummary[];
+};
+
+export type ForecastReport = {
+  site_name: string;
+  source_id: string;
+  source_label: string;
+  latitude: number;
+  longitude: number;
+  past_days: number;
+  forecast_days: number;
+  generated_at_iso: string;
+  forcing_nc_path: string;
+  summary: ForecastSummary;
+  hazards: HazardAssessment[];
+  risk_windows: RiskWindow[];
+  series: ForecastSeries;
+  regional?: RegionalSummary | null;
+};
+
+export type ForecastModelOption = {
+  key: string;
+  id: string;
+  revision: number;
+  name: string;
+  badgeZh: string;
+  badgeEn: string;
+  kind: 'official' | 'calibrated' | 'coupled';
+  enabled: boolean;
+  summaryZh: string;
+  summaryEn: string;
+  capabilitiesZh: string[];
+  capabilitiesEn: string[];
+  paramOverrideCount: number;
+  fingerprint: string;
+  sites: string[];
+  raw?: FrozenRevision;
+};
+
+export type ForecastSourceOption = {
+  id: string;
+  nameZh: string;
+  nameEn: string;
+  provider: string;
+  resolution: string;
+  horizonNoteZh: string;
+  horizonNoteEn: string;
+  variables: string;
+  requiresKey: boolean;
+  keyBadgeZh: string;
+  keyBadgeEn: string;
+  enabled: boolean;
+  statusZh: string;
+  statusEn: string;
+};
+
+export type SitePreset = {
+  id: string;
+  name: string;
+  labelZh: string;
+  labelEn: string;
+  regionZh: string;
+  regionEn: string;
+  latitude: number;
+  longitude: number;
+  defaultBbox: [number, number, number, number];
+  defaultPolygon: [number, number][];
+  defaultLandtype: number;
+  focusZh: string;
+  focusEn: string;
+};
+
+export type IgbpOption = {
+  code: number;
+  labelZh: string;
+  labelEn: string;
+};
+
+export const IGBP_LANDTYPE_OPTIONS: IgbpOption[] = [
+  { code: 1, labelZh: '1 · 常绿针叶林', labelEn: '1 · Evergreen Needleleaf Forest' },
+  { code: 2, labelZh: '2 · 常绿阔叶林', labelEn: '2 · Evergreen Broadleaf Forest' },
+  { code: 4, labelZh: '4 · 落叶阔叶林', labelEn: '4 · Deciduous Broadleaf Forest' },
+  { code: 5, labelZh: '5 · 针阔混交林', labelEn: '5 · Mixed Forest' },
+  { code: 7, labelZh: '7 · 开阔灌丛', labelEn: '7 · Open Shrublands' },
+  { code: 10, labelZh: '10 · 草地 / 草原', labelEn: '10 · Grasslands' },
+  { code: 11, labelZh: '11 · 永久湿地', labelEn: '11 · Permanent Wetlands' },
+  { code: 12, labelZh: '12 · 农田耕地', labelEn: '12 · Croplands' },
+  { code: 14, labelZh: '14 · 农田/自然植被镶嵌', labelEn: '14 · Cropland / Natural Mosaic' },
+  { code: 15, labelZh: '15 · 永久冰雪', labelEn: '15 · Permanent Snow & Ice' },
+  { code: 16, labelZh: '16 · 裸地 / 稀疏植被', labelEn: '16 · Barren / Sparsely Vegetated' },
+];
+
+export function igbpLandtypeLabel(code: number | null | undefined, en: boolean): string {
+  const found = IGBP_LANDTYPE_OPTIONS.find((item) => item.code === code);
+  if (found) return en ? found.labelEn : found.labelZh;
+  const fallback = code ?? 10;
+  return en ? `IGBP Class ${fallback}` : `IGBP 第 ${fallback} 类`;
+}
+
+export type ForecastConfigState = {
+  modelKey: string;
+  sourceId: string;
+  spatialMode: SpatialMode;
+  siteName: string;
+  latitude: string;
+  longitude: string;
+  bboxSouth: string;
+  bboxWest: string;
+  bboxNorth: string;
+  bboxEast: string;
+  gridStepDeg: string;
+  watershedPolygon: [number, number][];
+  landtype: number;
+  forecastDays: ForecastHorizonDays;
+  pastDays: PastTransitionDays;
+  initMode: InitMode;
+  restartPath: string;
+  hazardsFocus: HazardId[];
+  outputDir: string;
+};
+
+export type SavedForecastRun = {
+  runId: string;
+  createdAtIso: string;
+  modelName: string;
+  initMode: InitMode;
+  hazardsFocus: HazardId[];
+  report: ForecastReport;
+};
+
+export const FORECAST_SOURCES: ForecastSourceOption[] = [
+  {
+    id: 'ecmwf_ifs025',
+    nameZh: 'ECMWF IFS 0.25° · Open-Meteo 直连源',
+    nameEn: 'ECMWF IFS 0.25° (Open-Meteo API)',
+    provider: 'Open-Meteo REST · ECMWF',
+    resolution: '0.25° · 1h',
+    horizonNoteZh:
+      '非商业科研接口免 API Key 直接拉取 IFS 0.25° 预报 + 1–5 天实况过渡，无需 ~/.cdsapirc 即可快速起报',
+    horizonNoteEn:
+      'Key-free research REST access via Open-Meteo for IFS 0.25° + 1–5d transition bridge (rate-limited)',
+    variables: 'Tair · Qair (Magnus) · Psurf · Precip · Wind · SW · LW (Brutsaert)',
+    requiresKey: false,
+    keyBadgeZh: '免 API Key',
+    keyBadgeEn: 'No API Key',
+    enabled: true,
+    statusZh: '已接入 · 可起报',
+    statusEn: 'Ready · Operational',
+  },
+  {
+    id: 'ecmwf_ifs_official',
+    nameZh: 'ECMWF IFS 0.25° · 官方 Open Data (纯 Rust GRIB2)',
+    nameEn: 'ECMWF IFS 0.25° (Official Open Data GRIB2)',
+    provider: 'ECMWF Open Data · S3 / CDN',
+    resolution: '0.25° · 3h/6h → 1h',
+    horizonNoteZh:
+      '免 Key 直连 ECMWF 官方 Open Data GRIB2 (.index + Range 流式切片)，纯 Rust 解码并保留实测 strd 长波与土壤初值',
+    horizonNoteEn:
+      'Key-free pure-Rust ECMWF Open Data GRIB2 range stream with native strd LWdown & initial soil profile',
+    variables: 'Native GRIB2 (2t · 2d · sp · tp · u10/v10 · ssrd · strd · sot/vsw)',
+    requiresKey: false,
+    keyBadgeZh: '免 Key · 纯 Rust',
+    keyBadgeEn: 'No Key · Pure Rust',
+    enabled: true,
+    statusZh: '已接入 · 可起报',
+    statusEn: 'Ready · Operational',
+  },
+  {
+    id: 'ecmwf_ifs_ens',
+    nameZh: 'ECMWF IFS-ENS 51-成员集合预报',
+    nameEn: 'ECMWF IFS-ENS 51-Member Ensemble',
+    provider: 'ECMWF IFS-ENS Open Data (ensemble-api)',
+    resolution: '0.25° · 51 members',
+    horizonNoteZh:
+      '51 成员实时计算逐时 P10/P50/P90 离散带、24h≥25/50mm 致灾概率及均场 CoLM 强迫（免 Key）',
+    horizonNoteEn:
+      'Live 51-member P10/P50/P90 uncertainty bands, 24h>=25/50mm exceedance % & ensemble-mean CoLM forcing',
+    variables:
+      '51 ensemble members (control + member01..50 -> P10 / P50 / P90 spread & exceedances)',
+    requiresKey: false,
+    keyBadgeZh: '免 Key · 51 成员',
+    keyBadgeEn: 'No Key · 51 Mbr',
+    enabled: true,
+    statusZh: '已接入',
+    statusEn: 'Live',
+  },
+  {
+    id: 'noaa_gfs',
+    nameZh: 'NOAA GFS 0.25° · 官方 Open Data (纯 Rust GRIB2)',
+    nameEn: 'NOAA GFS 0.25° (Official Open Data GRIB2)',
+    provider: 'NOAA S3 / NOMADS',
+    resolution: '0.25° · 3h → 1h',
+    horizonNoteZh:
+      '免 Key 直连 NOAA AWS S3 / NOMADS 官方 0.25° 全球预报（最长 16 天），纯 Rust .idx Range 解码并提供实测 DLWRF 与土壤初值',
+    horizonNoteEn:
+      'Key-free pure-Rust NOAA GFS 0.25° stream (up to 16d) with native DLWRF LWdown & initial soil profile',
+    variables: 'Native GRIB2 (TMP · DPT · PRES · PRATE · U/V10 · DSWRF · DLWRF · TSOIL/SOILW)',
+    requiresKey: false,
+    keyBadgeZh: '免 Key · 纯 Rust',
+    keyBadgeEn: 'No Key · Pure Rust',
+    enabled: true,
+    statusZh: '已接入 · 可起报',
+    statusEn: 'Ready · Operational',
+  },
+  {
+    id: 'ecmwf_aifs025',
+    nameZh: 'ECMWF AIFS 0.25° (官方 Open Data)',
+    nameEn: 'ECMWF AIFS 0.25° (Official Open Data)',
+    provider: 'ECMWF Official Open Data (GRIB2 Byte-Range · Pure Rust)',
+    resolution: '0.25° · 6h→1h',
+    horizonNoteZh: '纯 Rust 直连 ECMWF AIFS-Single 神经气象大模型，含长波辐射与表层/次表层土壤初值',
+    horizonNoteEn: 'Pure-Rust ECMWF AIFS-Single neural NWP with real LWdown & soil profile',
+    variables: 'T2m · Td · Sp · TP · UV10 · SSRD · STRD · Soil L1-L2',
+    requiresKey: false,
+    keyBadgeZh: '免 Key · 纯 Rust',
+    keyBadgeEn: 'No Key · Pure Rust',
+    enabled: true,
+    statusZh: '已接入',
+    statusEn: 'Active',
+  },
+  {
+    id: 'cma_cldas',
+    nameZh: 'CMA-GFS / CLDAS 高分辨率融合实况与预报',
+    nameEn: 'CMA-GFS / CLDAS High-Res Fusion',
+    provider: '中国气象局 CMA',
+    resolution: '0.05°–0.125° · 1h',
+    horizonNoteZh: '区域精细化土壤墒情起步衔接与局地对流强降水强迫',
+    horizonNoteEn: 'High-resolution regional transition & convective precip forcing',
+    variables: 'CLDAS-2m Temp · Precip · Rad · Wind + CMA-GFS Forecast',
+    requiresKey: true,
+    keyBadgeZh: '需气象局接口 Key',
+    keyBadgeEn: 'CMA Auth Req.',
+    enabled: false,
+    statusZh: '待接入 · 需授权',
+    statusEn: 'Pending · Auth Req.',
+  },
+  {
+    id: 'multi_model',
+    nameZh: '多模式集合加权强迫 (IFS + AIFS + GFS)',
+    nameEn: 'Multi-Model Weighted Ensemble (IFS + AIFS + GFS)',
+    provider: 'Pure-Rust Multi-Source Assimilator (0.45 IFS · 0.30 AIFS · 0.25 GFS)',
+    resolution: '0.25° Hybrid · 1h',
+    horizonNoteZh:
+      '纯 Rust 并行融合 ECMWF IFS + AIFS + NOAA GFS 官方 GRIB2，自动输出模式间 P10/P50/P90 离散带与 24h≥25/50mm 概率',
+    horizonNoteEn:
+      'Blends official IFS + AIFS + GFS GRIB2 in pure Rust with inter-model P10/P50/P90 spread and 24h exceedance stats',
+    variables: 'Weighted 3-Model Blend · P10–P90 Spread · Real LWdown · Soil',
+    requiresKey: false,
+    keyBadgeZh: '免 Key · 三源融合',
+    keyBadgeEn: 'No Key · 3-Model Blend',
+    enabled: true,
+    statusZh: '已接入 · 可起报',
+    statusEn: 'Ready · Operational',
+  },
+];
+
+export const SITE_PRESETS: SitePreset[] = [
+  {
+    id: 'cn-cng',
+    name: 'CN-Cng',
+    labelZh: 'CN-Cng 塞罕坝/冀北试验站',
+    labelEn: 'CN-Cng Saihanba / N. Hebei',
+    regionZh: '华北森林-草原过渡带',
+    regionEn: 'North China Ecotone',
+    latitude: 41.79,
+    longitude: 115.75,
+    defaultBbox: [41.3, 115.2, 42.3, 116.3],
+    defaultPolygon: [
+      [41.42, 115.32],
+      [41.36, 115.88],
+      [41.75, 116.22],
+      [42.22, 116.05],
+      [42.18, 115.48],
+      [41.8, 115.28],
+    ],
+    defaultLandtype: 10,
+    focusZh: '冻融 / 融雪 / 干旱过渡诊断',
+    focusEn: 'Freeze-thaw, snowmelt & dry-spell diagnostics',
+  },
+  {
+    id: 'cn-zq',
+    name: 'CN-Zq',
+    labelZh: 'CN-Zq 舟曲/白龙江山地参考站',
+    labelEn: 'CN-Zq Zhouqu Mountain Slope',
+    regionZh: '甘南高陡山谷滑坡高风险区',
+    regionEn: 'Bailong River Mountain Gorge',
+    latitude: 33.78,
+    longitude: 104.37,
+    defaultBbox: [33.3, 103.8, 34.3, 104.9],
+    defaultPolygon: [
+      [33.95, 103.85],
+      [34.22, 104.18],
+      [33.98, 104.78],
+      [33.48, 104.82],
+      [33.38, 104.32],
+      [33.65, 103.9],
+    ],
+    defaultLandtype: 5,
+    focusZh: '强降雨入渗与斜坡高饱和滑坡前兆',
+    focusEn: 'Slope wetting & API landslide precursor',
+  },
+  {
+    id: 'cn-pyl',
+    name: 'CN-Pyl',
+    labelZh: 'CN-Pyl 鄱阳湖流域参考站',
+    labelEn: 'CN-Pyl Poyang Basin Station',
+    regionZh: '长江中下游亚热带湿润流域',
+    regionEn: 'Lower Yangtze Humid Basin',
+    latitude: 29.15,
+    longitude: 116.2,
+    defaultBbox: [28.5, 115.6, 29.8, 116.8],
+    defaultPolygon: [
+      [28.62, 115.72],
+      [28.58, 116.45],
+      [29.1, 116.72],
+      [29.68, 116.5],
+      [29.65, 115.88],
+      [29.15, 115.65],
+    ],
+    defaultLandtype: 12,
+    focusZh: '连续暴雨、蓄满产流与洪涝风险',
+    focusEn: 'Sustained rainfall, runoff excess & flood risk',
+  },
+  {
+    id: 'cn-naq',
+    name: 'CN-Naq',
+    labelZh: 'CN-Naq 那曲高寒冻融站',
+    labelEn: 'CN-Naq Nagqu Alpine Station',
+    regionZh: '青藏高原高寒草甸带',
+    regionEn: 'Tibetan Plateau Alpine',
+    latitude: 31.37,
+    longitude: 91.9,
+    defaultBbox: [30.9, 91.3, 31.9, 92.5],
+    defaultPolygon: [
+      [31.02, 91.42],
+      [30.98, 92.15],
+      [31.4, 92.42],
+      [31.82, 92.12],
+      [31.78, 91.5],
+      [31.35, 91.36],
+    ],
+    defaultLandtype: 10,
+    focusZh: '高频 0℃ 穿越与浅层冻融滞水',
+    focusEn: 'Frequent 0°C freeze-thaw & alpine snowmelt',
+  },
+];
+
+export const DEFAULT_FORECAST_CONFIG: ForecastConfigState = {
+  modelKey: 'official-baseline',
+  sourceId: 'ecmwf_ifs025',
+  spatialMode: 'point',
+  siteName: 'CN-Cng',
+  latitude: '41.79',
+  longitude: '115.75',
+  bboxSouth: '41.30',
+  bboxWest: '115.20',
+  bboxNorth: '42.30',
+  bboxEast: '116.30',
+  gridStepDeg: '0.25',
+  watershedPolygon: [
+    [41.42, 115.32],
+    [41.36, 115.88],
+    [41.75, 116.22],
+    [42.22, 116.05],
+    [42.18, 115.48],
+    [41.8, 115.28],
+  ],
+  landtype: 10,
+  forecastDays: 14,
+  pastDays: 5,
+  initMode: 'warm_spinup',
+  restartPath: '',
+  hazardsFocus: ['flood', 'landslide', 'snowmelt', 'drought'],
+  outputDir: 'forcing',
+};
+
+const STORAGE_KEY = 'colm-disaster:forecast-history:v1';
+const MAX_STORED_RUNS = 8;
+
+export function buildForecastModelCatalog(
+  versions: FrozenRevision[],
+  activeVersion: FrozenRevision | null,
+): ForecastModelOption[] {
+  const options: ForecastModelOption[] = [];
+
+  for (const rev of versions) {
+    const isOfficial = rev.code.kind === 'official' && rev.overlay.parameters.length === 0;
+    const isActive =
+      activeVersion?.version.id === rev.version.id &&
+      activeVersion?.version.revision === rev.version.revision;
+    options.push({
+      key: `${rev.version.id}@r${rev.version.revision}`,
+      id: rev.version.id,
+      revision: rev.version.revision,
+      name: rev.name || `${rev.version.id} r${rev.version.revision}`,
+      badgeZh: isOfficial ? '官方基准内核' : isActive ? '当前运行修订 · 已率定' : '已冻结率定修订',
+      badgeEn: isOfficial ? 'Official Core' : isActive ? 'Active Calibrated' : 'Frozen Revision',
+      kind: isOfficial ? 'official' : 'calibrated',
+      enabled: true,
+      summaryZh:
+        rev.note ||
+        (isOfficial
+          ? '完整冻结官方陆面水热耦合物理过程，适合全天候灾害强迫基准预报。'
+          : `携带 ${rev.overlay.parameters.length} 项物理参数率定，经历史验证后直接用于业务起报。`),
+      summaryEn:
+        rev.note ||
+        (isOfficial
+          ? 'Frozen official hydro-thermal physics baseline for operational hazard forcing.'
+          : `Includes ${rev.overlay.parameters.length} calibrated parameter override(s) verified in hindcasts.`),
+      capabilitiesZh: isOfficial
+        ? ['水热能量闭合', '积雪冻融相变', '点/区域强迫兼容']
+        : ['已冻结参数率定', '洪涝/滑坡敏感度优化', '直接用于业务起报'],
+      capabilitiesEn: isOfficial
+        ? ['Hydro-Thermal Baseline', 'Snow & Freeze-Thaw', 'Point/Grid Ready']
+        : ['Calibrated Overlay', 'Hazard-Tuned Physics', 'Operational Ready'],
+      paramOverrideCount: rev.overlay.parameters.length,
+      fingerprint: rev.fingerprint.slice(0, 12),
+      sites: rev.applicability.sites,
+      raw: rev,
+    });
+  }
+
+  if (options.length === 0) {
+    options.push({
+      key: 'official-baseline',
+      id: 'official-baseline',
+      revision: 0,
+      name: 'CoLM-Disaster 官方纯 Rust 水热基线版',
+      badgeZh: '内置业务基线 · 可用',
+      badgeEn: 'Built-in Baseline · Ready',
+      kind: 'official',
+      enabled: true,
+      summaryZh:
+        '使用内置 mksrfdata-rs → mkinidata-rs → colm-rs 单点物理核直接求解土壤层水热平衡、产汇流、雪冰冻融与地表能水通量。',
+      summaryEn:
+        'Runs built-in mksrfdata-rs → mkinidata-rs → colm-rs land-surface solver directly for soil moisture, runoff, snowpack, and surface energy.',
+      capabilitiesZh: ['CoLM-rs 土壤水热求解', '地表/地下实时产流', '多灾种物理阈值预警'],
+      capabilitiesEn: [
+        'CoLM-rs Soil-Thermal Physics',
+        'Surface/Subsurface Runoff',
+        'Hazard Diagnostics',
+      ],
+      paramOverrideCount: 0,
+      fingerprint: 'builtin-v1',
+      sites: ['CN-Cng', 'Custom Point'],
+    });
+  }
+
+  options.push({
+    key: 'coupled-watershed-future',
+    id: 'coupled-watershed-future',
+    revision: 1,
+    name: 'CoLM-Hydro 二维网格汇流-滑坡耦合版',
+    badgeZh: 'D8 汇流 + 边坡稳定',
+    badgeEn: '2D Routing + FoS · Ready',
+    kind: 'coupled',
+    enabled: true,
+    summaryZh:
+      '耦合 DEM Priority-Flood + D8 流域汇流、Muskingum-Cunge 河道演进与分布式无限边坡安全系数（FoS）求解，联合纯 Rust CoLM-rs 输出河道洪峰与斜坡失稳风险。',
+    summaryEn:
+      'Coupled Priority-Flood D8 catchment routing, Muskingum-Cunge channel propagation, and distributed infinite-slope Safety Factor (FoS) over live CoLM-rs runoff & soil wetness.',
+    capabilitiesZh: ['D8 + MC 流域汇流', '分布式边坡安全系数 FoS', '控制断面洪峰过程线'],
+    capabilitiesEn: ['D8 + MC Basin Routing', 'Distributed Slope FoS', 'Outlet Hydrograph'],
+    paramOverrideCount: 0,
+    fingerprint: 'hydro-v1',
+    sites: [],
+  });
+
+  return options;
+}
+
+export function validateForecastTarget(
+  siteName: string,
+  latitudeRaw: string,
+  longitudeRaw: string,
+  en: boolean,
+): { ok: true; siteName: string; lat: number; lon: number } | { ok: false; error: string } {
+  const cleaned = siteName.trim();
+  if (!cleaned) {
+    return {
+      ok: false,
+      error: en ? 'Enter a site or monitoring station name.' : '请填写预报站点或区域名称。',
+    };
+  }
+  if (!/^[A-Za-z0-9_.-]+$/.test(cleaned)) {
+    return {
+      ok: false,
+      error: en
+        ? 'Site identifier must contain only letters, digits, hyphens, underscores, or dots (used for NetCDF filenames).'
+        : '站点标识仅允许字母、数字、短横线、下划线或点号（将用于生成 NetCDF 文件名）。',
+    };
+  }
+  const lat = Number(latitudeRaw);
+  const lon = Number(longitudeRaw);
+  if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+    return {
+      ok: false,
+      error: en ? 'Latitude must be between -90° and 90°.' : '纬度必须在 -90° 到 90° 之间。',
+    };
+  }
+  if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
+    return {
+      ok: false,
+      error: en ? 'Longitude must be between -180° and 180°.' : '经度必须在 -180° 到 180° 之间。',
+    };
+  }
+  return { ok: true, siteName: cleaned, lat, lon };
+}
+
+const SOURCE_FILE_SLUGS: Record<string, { slug: string; spatial: string }> = {
+  ecmwf_ifs025: { slug: 'openmeteo-ifs', spatial: '0.25deg' },
+  ecmwf_ifs_official: { slug: 'ecmwf-ifs', spatial: '0.25deg' },
+  ecmwf_ifs_ens: { slug: 'ecmwf-ifs-ens', spatial: '0.25deg' },
+  noaa_gfs: { slug: 'noaa-gfs', spatial: '0.25deg' },
+  ecmwf_aifs: { slug: 'ecmwf-aifs', spatial: '0.25deg' },
+  ecmwf_aifs025: { slug: 'ecmwf-aifs', spatial: '0.25deg' },
+  cma_gfs: { slug: 'cma-gfs', spatial: '0.125deg' },
+  cma_cldas: { slug: 'cma-cldas', spatial: '0.05deg' },
+  multi_model: { slug: 'multi-model', spatial: 'hybrid' },
+};
+
+export function sourceFileSlug(sourceId: string): string {
+  if (SOURCE_FILE_SLUGS[sourceId]) {
+    return SOURCE_FILE_SLUGS[sourceId].slug;
+  }
+  return (
+    sourceId
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'unknown-src'
+  );
+}
+
+export function sourceSpatialSlug(sourceId: string): string {
+  return SOURCE_FILE_SLUGS[sourceId]?.spatial ?? '0.25deg';
+}
+
+function formatCoordToken(raw: string | number, posHemi: 'N' | 'E', negHemi: 'S' | 'W'): string {
+  const num = typeof raw === 'number' ? raw : Number.parseFloat(String(raw).trim());
+  if (!Number.isFinite(num)) {
+    return `0.00${posHemi}`;
+  }
+  return `${Math.abs(num).toFixed(2)}${num < 0 ? negHemi : posHemi}`;
+}
+
+function formatUtcHourCompact(date: Date): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(date.getUTCDate()).padStart(2, '0');
+  const h = String(date.getUTCHours()).padStart(2, '0');
+  return `${y}${m}${d}T${h}Z`;
+}
+
+export function siteWorkspaceSlug(
+  siteName: string,
+  latitude: string | number,
+  longitude: string | number,
+): string {
+  const ascii = siteName
+    .replace(/[^A-Za-z0-9_-]/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  if (ascii.length > 0) {
+    return ascii;
+  }
+  const lat = Number.parseFloat(String(latitude));
+  const lon = Number.parseFloat(String(longitude));
+  const latAbs = Number.isFinite(lat) ? Math.abs(lat).toFixed(2) : '0.00';
+  const lonAbs = Number.isFinite(lon) ? Math.abs(lon).toFixed(2) : '0.00';
+  return `site_${latAbs}_${lonAbs}`.replace(/\./g, '_');
+}
+
+export function expectedForcingFilename(
+  config: Pick<
+    ForecastConfigState,
+    'siteName' | 'latitude' | 'longitude' | 'sourceId' | 'pastDays' | 'forecastDays'
+  > &
+    Partial<
+      Pick<
+        ForecastConfigState,
+        'spatialMode' | 'bboxSouth' | 'bboxWest' | 'bboxNorth' | 'bboxEast' | 'gridStepDeg'
+      >
+    >,
+  referenceDate = new Date(),
+): string {
+  const site =
+    config.siteName
+      .trim()
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'Site';
+  const srcTok = sourceFileSlug(config.sourceId);
+  const initStamp = formatUtcHourCompact(referenceDate);
+
+  if (config.spatialMode === 'bbox' || config.spatialMode === 'watershed') {
+    const sTok = formatCoordToken(config.bboxSouth ?? config.latitude, 'N', 'S');
+    const nTok = formatCoordToken(config.bboxNorth ?? config.latitude, 'N', 'S');
+    const wTok = formatCoordToken(config.bboxWest ?? config.longitude, 'E', 'W');
+    const eTok = formatCoordToken(config.bboxEast ?? config.longitude, 'E', 'W');
+    const step = Number.parseFloat(config.gridStepDeg || '0.25');
+    const stepStr = Number.isFinite(step) ? step.toFixed(2) : '0.25';
+    const modeTok = `${config.spatialMode}-${stepStr}deg`;
+    return `${site}_${sTok}-${nTok}_${wTok}-${eTok}_${srcTok}_${modeTok}_1h_init${initStamp}_p${config.pastDays}d_f${config.forecastDays}d_forcing.nc`;
+  }
+
+  const latTok = formatCoordToken(config.latitude, 'N', 'S');
+  const lonTok = formatCoordToken(config.longitude, 'E', 'W');
+  const resTok = sourceSpatialSlug(config.sourceId);
+  return `${site}_${latTok}_${lonTok}_${srcTok}_${resTok}_1h_init${initStamp}_p${config.pastDays}d_f${config.forecastDays}d_forcing.nc`;
+}
+
+function pointOnSegment(
+  py: number,
+  px: number,
+  ay: number,
+  ax: number,
+  by: number,
+  bx: number,
+): boolean {
+  const EPS = 1e-9;
+  const cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+  const len = Math.hypot(bx - ax, by - ay);
+  if (Math.abs(cross) > EPS * Math.max(len, 1.0)) {
+    return false;
+  }
+  return (
+    py >= Math.min(ay, by) - EPS &&
+    py <= Math.max(ay, by) + EPS &&
+    px >= Math.min(ax, bx) - EPS &&
+    px <= Math.max(ax, bx) + EPS
+  );
+}
+
+/** Ray-casting point-in-polygon check (inclusive of boundary edges/vertices) in `[lat, lon]` order. */
+export function pointInPolygonLatLon(lat: number, lon: number, poly: [number, number][]): boolean {
+  if (poly.length < 3) return false;
+  let inside = false;
+  let j = poly.length - 1;
+  for (let i = 0; i < poly.length; i++) {
+    const [yi, xi] = poly[i];
+    const [yj, xj] = poly[j];
+    if (pointOnSegment(lat, lon, yi, xi, yj, xj)) {
+      return true;
+    }
+    const crossesLat = yi > lat !== yj > lat;
+    if (crossesLat) {
+      const xIntersect = ((xj - xi) * (lat - yi)) / (yj - yi) + xi;
+      if (lon < xIntersect) {
+        inside = !inside;
+      }
+    }
+    j = i;
+  }
+  return inside;
+}
+
+function buildGridAxis(minV: number, maxV: number, step: number): number[] {
+  const span = Math.max(0, maxV - minV);
+  const count = Math.min(32, Math.max(1, Math.floor(span / step) + 1));
+  if (count === 1) return [Number((0.5 * (minV + maxV)).toFixed(4))];
+  const actual = span / (count - 1);
+  return Array.from({ length: count }, (_, i) => Number((minV + i * actual).toFixed(4)));
+}
+
+/** Compute gridded regional axes and active watershed mask matching `RegionalGridSpec::build`. */
+export function computeRegionalGridAxes(
+  bbox: [number, number, number, number],
+  requestedStepDeg: number,
+  spatialMode: SpatialMode,
+  polygon?: [number, number][],
+): {
+  ny: number;
+  nx: number;
+  stepDeg: number;
+  lats: number[];
+  lons: number[];
+  activeMask: boolean[];
+  activeCells: number;
+  totalCells: number;
+} | null {
+  if (spatialMode === 'point') return null;
+  const [s, w, n, e] = bbox;
+  if (![s, w, n, e].every(Number.isFinite) || s >= n || w >= e) return null;
+  let step =
+    Number.isFinite(requestedStepDeg) && requestedStepDeg >= 0.05 ? requestedStepDeg : 0.25;
+  while ((Math.floor((n - s) / step) + 1) * (Math.floor((e - w) / step) + 1) > 64) {
+    step *= 1.5;
+  }
+  let lats = buildGridAxis(s, n, step);
+  let lons = buildGridAxis(w, e, step);
+  while (lats.length * lons.length > 64) {
+    step *= 1.5;
+    lats = buildGridAxis(s, n, step);
+    lons = buildGridAxis(w, e, step);
+  }
+  const ny = lats.length;
+  const nx = lons.length;
+  const totalCells = ny * nx;
+  const activeMask = new Array<boolean>(totalCells).fill(true);
+
+  if (spatialMode === 'watershed' && polygon && polygon.length >= 3) {
+    let anyInside = false;
+    for (let iy = 0; iy < ny; iy++) {
+      for (let ix = 0; ix < nx; ix++) {
+        const inside = pointInPolygonLatLon(lats[iy], lons[ix], polygon);
+        activeMask[iy * nx + ix] = inside;
+        if (inside) anyInside = true;
+      }
+    }
+    if (!anyInside && totalCells > 0) {
+      const cLat = polygon.reduce((acc, p) => acc + p[0], 0) / polygon.length;
+      const cLon = polygon.reduce((acc, p) => acc + p[1], 0) / polygon.length;
+      let bestIdx = 0;
+      let bestD2 = Infinity;
+      for (let iy = 0; iy < ny; iy++) {
+        for (let ix = 0; ix < nx; ix++) {
+          const d2 = (lats[iy] - cLat) ** 2 + (lons[ix] - cLon) ** 2;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestIdx = iy * nx + ix;
+          }
+        }
+      }
+      activeMask[bestIdx] = true;
+    }
+  }
+
+  const activeCells = activeMask.reduce((acc, v) => acc + (v ? 1 : 0), 0);
+  return {
+    ny,
+    nx,
+    stepDeg: Number(step.toFixed(2)),
+    lats,
+    lons,
+    activeMask,
+    activeCells,
+    totalCells,
+  };
+}
+
+export function estimateRegionalMesh(
+  config: Pick<
+    ForecastConfigState,
+    'spatialMode' | 'bboxSouth' | 'bboxWest' | 'bboxNorth' | 'bboxEast' | 'gridStepDeg'
+  > &
+    Partial<Pick<ForecastConfigState, 'watershedPolygon'>>,
+): {
+  ny: number;
+  nx: number;
+  stepDeg: number;
+  totalCells: number;
+  activeCells: number;
+  areaKm2: number;
+  activeAreaKm2: number;
+} | null {
+  if (config.spatialMode === 'point') return null;
+  const s = Number.parseFloat(config.bboxSouth);
+  const w = Number.parseFloat(config.bboxWest);
+  const n = Number.parseFloat(config.bboxNorth);
+  const e = Number.parseFloat(config.bboxEast);
+  const req = Number.parseFloat(config.gridStepDeg || '0.25');
+  const grid = computeRegionalGridAxes(
+    [s, w, n, e],
+    req,
+    config.spatialMode,
+    config.watershedPolygon,
+  );
+  if (!grid) return null;
+  const dlonRad = ((e - w) * Math.PI) / 180;
+  const sinDiff = Math.abs(Math.sin((n * Math.PI) / 180) - Math.sin((s * Math.PI) / 180));
+  const areaKm2 = Math.round(6371.0088 * 6371.0088 * dlonRad * sinDiff);
+  const activeAreaKm2 = Math.round(areaKm2 * (grid.activeCells / Math.max(1, grid.totalCells)));
+  return {
+    ny: grid.ny,
+    nx: grid.nx,
+    stepDeg: grid.stepDeg,
+    totalCells: grid.totalCells,
+    activeCells: grid.activeCells,
+    areaKm2,
+    activeAreaKm2,
+  };
+}
+
+export function validateRegionalBounds(
+  config: Pick<
+    ForecastConfigState,
+    | 'spatialMode'
+    | 'siteName'
+    | 'latitude'
+    | 'longitude'
+    | 'bboxSouth'
+    | 'bboxWest'
+    | 'bboxNorth'
+    | 'bboxEast'
+  > &
+    Partial<Pick<ForecastConfigState, 'watershedPolygon'>>,
+  en: boolean,
+): { ok: true } | { ok: false; error: string } {
+  if (config.spatialMode === 'point') {
+    const res = validateForecastTarget(config.siteName, config.latitude, config.longitude, en);
+    return res.ok ? { ok: true } : res;
+  }
+  const baseCheck = validateForecastTarget(config.siteName, '0', '0', en);
+  if (!baseCheck.ok) return baseCheck;
+  const s = Number.parseFloat(config.bboxSouth);
+  const w = Number.parseFloat(config.bboxWest);
+  const n = Number.parseFloat(config.bboxNorth);
+  const e = Number.parseFloat(config.bboxEast);
+  if (![s, w, n, e].every(Number.isFinite)) {
+    return {
+      ok: false,
+      error: en ? 'Enter finite S/W/N/E coordinates.' : '请填写有效的南/西/北/东边界经纬度。',
+    };
+  }
+  if (s < -90 || n > 90 || s >= n) {
+    return {
+      ok: false,
+      error: en
+        ? 'South latitude must be less than North (-90..90).'
+        : '南纬必须小于北纬，且位于 -90° ~ 90° 之间。',
+    };
+  }
+  if (w < -180 || e > 180 || w >= e) {
+    return {
+      ok: false,
+      error: en
+        ? 'West longitude must be less than East (-180..180).'
+        : '西经必须小于东经，且位于 -180° ~ 180° 之间。',
+    };
+  }
+  if (n - s < 0.05 || e - w < 0.05) {
+    return {
+      ok: false,
+      error: en
+        ? 'Region span must be at least 0.05° in both lat & lon.'
+        : '区域跨度在经纬度方向上至少需要 ≥ 0.05°。',
+    };
+  }
+  if (
+    config.spatialMode === 'watershed' &&
+    config.watershedPolygon !== undefined &&
+    config.watershedPolygon.length < 3
+  ) {
+    return {
+      ok: false,
+      error: en
+        ? 'Watershed mode requires at least 3 polygon boundary vertices.'
+        : '流域边界模式至少需要 3 个有效多边形拐点。',
+    };
+  }
+  return { ok: true };
+}
+
+/** Recenter a bbox or watershed polygon cleanly around a picked map point. */
+export function recenterRegionalPatch(
+  config: Pick<
+    ForecastConfigState,
+    'spatialMode' | 'bboxSouth' | 'bboxWest' | 'bboxNorth' | 'bboxEast' | 'watershedPolygon'
+  >,
+  nextLat: string,
+  nextLon: string,
+): Partial<ForecastConfigState> {
+  if (config.spatialMode === 'point') {
+    return { latitude: nextLat, longitude: nextLon };
+  }
+  const cLat = Number.parseFloat(nextLat);
+  const cLon = Number.parseFloat(nextLon);
+  if (!Number.isFinite(cLat) || !Number.isFinite(cLon)) {
+    return {};
+  }
+  const oldS = Number.parseFloat(config.bboxSouth);
+  const oldW = Number.parseFloat(config.bboxWest);
+  const oldN = Number.parseFloat(config.bboxNorth);
+  const oldE = Number.parseFloat(config.bboxEast);
+  const hasOld = [oldS, oldW, oldN, oldE].every(Number.isFinite) && oldS < oldN && oldW < oldE;
+  const halfLat = hasOld ? Math.max(0.25, (oldN - oldS) * 0.5) : 0.5;
+  const halfLon = hasOld ? Math.max(0.25, (oldE - oldW) * 0.5) : 0.5;
+  const newS = Math.max(-89, cLat - halfLat);
+  const newN = Math.min(89, cLat + halfLat);
+  const newW = Math.max(-179, cLon - halfLon);
+  const newE = Math.min(179, cLon + halfLon);
+  const oldCenterLat = hasOld ? 0.5 * (oldS + oldN) : cLat;
+  const oldCenterLon = hasOld ? 0.5 * (oldW + oldE) : cLon;
+  const dLat = 0.5 * (newS + newN) - oldCenterLat;
+  const dLon = 0.5 * (newW + newE) - oldCenterLon;
+
+  const patch: Partial<ForecastConfigState> = {
+    latitude: nextLat,
+    longitude: nextLon,
+    bboxSouth: newS.toFixed(2),
+    bboxNorth: newN.toFixed(2),
+    bboxWest: newW.toFixed(2),
+    bboxEast: newE.toFixed(2),
+  };
+  if (config.spatialMode === 'watershed' && config.watershedPolygon.length >= 3) {
+    patch.watershedPolygon = config.watershedPolygon.map(([la, lo]) => [
+      Number(Math.max(-89, Math.min(89, la + dLat)).toFixed(2)),
+      Number(Math.max(-179, Math.min(179, lo + dLon)).toFixed(2)),
+    ]);
+  }
+  return patch;
+}
+
+/** Build a watershed polygon + tight bounding-box config patch from `[lat, lon]` vertices. */
+export function polygonBboxPatch(polygon: [number, number][]): Partial<ForecastConfigState> {
+  if (!polygon.length) return {};
+  const lats = polygon.map((p) => p[0]);
+  const lons = polygon.map((p) => p[1]);
+  return {
+    watershedPolygon: polygon,
+    bboxSouth: Math.min(...lats).toFixed(2),
+    bboxNorth: Math.max(...lats).toFixed(2),
+    bboxWest: Math.min(...lons).toFixed(2),
+    bboxEast: Math.max(...lons).toFixed(2),
+  };
+}
+
+/** Append a map-picked vertex to the active watershed polygon and expand its bounding box. */
+export function appendWatershedVertexPatch(
+  polygon: readonly [number, number][],
+  nextLat: string,
+  nextLon: string,
+): Partial<ForecastConfigState> | null {
+  const pLat = Number(Number.parseFloat(nextLat).toFixed(2));
+  const pLon = Number(Number.parseFloat(nextLon).toFixed(2));
+  if (!Number.isFinite(pLat) || !Number.isFinite(pLon)) return null;
+  const nextPoly: [number, number][] = [...polygon, [pLat, pLon]];
+  return {
+    latitude: nextLat,
+    longitude: nextLon,
+    ...polygonBboxPatch(nextPoly),
+  };
+}
+
+/** Restore full point/regional/source configuration when opening a saved forecast snapshot. */
+export function restoreConfigFromSavedRun(
+  prev: ForecastConfigState,
+  run: SavedForecastRun,
+): ForecastConfigState {
+  const r = run.report;
+  const reg = r.regional;
+  const validSource = FORECAST_SOURCES.some((src) => src.id === r.source_id && src.enabled)
+    ? r.source_id
+    : prev.sourceId;
+  return {
+    ...prev,
+    modelKey:
+      reg?.hydro_coupled || r.summary.hydro_coupled
+        ? 'coupled-watershed-future'
+        : prev.modelKey === 'coupled-watershed-future'
+          ? 'official-baseline'
+          : prev.modelKey,
+    siteName: r.site_name,
+    latitude: String(r.latitude),
+    longitude: String(r.longitude),
+    sourceId: validSource,
+    pastDays: (r.past_days as PastTransitionDays) || 5,
+    forecastDays: (r.forecast_days as ForecastHorizonDays) || 14,
+    initMode: run.initMode,
+    hazardsFocus: run.hazardsFocus,
+    spatialMode: reg ? reg.spatial_mode : 'point',
+    bboxSouth: reg ? reg.bbox[0].toFixed(2) : prev.bboxSouth,
+    bboxWest: reg ? reg.bbox[1].toFixed(2) : prev.bboxWest,
+    bboxNorth: reg ? reg.bbox[2].toFixed(2) : prev.bboxNorth,
+    bboxEast: reg ? reg.bbox[3].toFixed(2) : prev.bboxEast,
+    gridStepDeg: reg ? reg.step_deg.toFixed(2) : prev.gridStepDeg,
+    watershedPolygon:
+      reg && reg.polygon && reg.polygon.length >= 3 ? reg.polygon : prev.watershedPolygon,
+  };
+}
+
+export function expectedForcingPath(
+  config: Pick<
+    ForecastConfigState,
+    'outputDir' | 'siteName' | 'latitude' | 'longitude' | 'sourceId' | 'pastDays' | 'forecastDays'
+  > &
+    Partial<
+      Pick<
+        ForecastConfigState,
+        'spatialMode' | 'bboxSouth' | 'bboxWest' | 'bboxNorth' | 'bboxEast' | 'gridStepDeg'
+      >
+    >,
+  referenceDate = new Date(),
+): string {
+  const dir = (config.outputDir.trim() || 'forcing').replace(/[/\\]+$/, '');
+  return `${dir}/${expectedForcingFilename(config, referenceDate)}`;
+}
+
+export function resolvedForcingHostPath(
+  config: Pick<
+    ForecastConfigState,
+    'outputDir' | 'siteName' | 'latitude' | 'longitude' | 'sourceId' | 'pastDays' | 'forecastDays'
+  >,
+  referenceDate = new Date(),
+): string {
+  const rel = expectedForcingPath(config, referenceDate);
+  if (rel.startsWith('~/') || rel.startsWith('/')) {
+    return rel;
+  }
+  const slug = siteWorkspaceSlug(config.siteName, config.latitude, config.longitude);
+  return `~/CoLM-disaster-runs/${slug}/${rel}`;
+}
+
+export function resolvedForcingHostDir(
+  config: Pick<ForecastConfigState, 'outputDir' | 'siteName' | 'latitude' | 'longitude'>,
+): string {
+  const dir = (config.outputDir.trim() || 'forcing').replace(/[/\\]+$/, '');
+  if (dir.startsWith('~/') || dir.startsWith('/')) {
+    return `${dir}/`;
+  }
+  const slug = siteWorkspaceSlug(config.siteName, config.latitude, config.longitude);
+  return `~/CoLM-disaster-runs/${slug}/${dir}/`;
+}
+
+export function hazardTitle(id: HazardId, en: boolean): string {
+  switch (id) {
+    case 'flood':
+      return en ? 'Flood & Flash Runoff' : '洪涝 / 强降水产流';
+    case 'landslide':
+      return en ? 'Landslide / Soil Wetness' : '滑坡 / 土壤饱和前兆';
+    case 'snowmelt':
+      return en ? 'Snowmelt & Freeze-Thaw' : '融雪 / 0℃ 冻融过程';
+    case 'drought':
+      return en ? 'Drought & Dry Spell' : '干旱 / 连续无雨过程';
+  }
+}
+
+export function severityLabel(level: RiskLevel, en: boolean): string {
+  switch (level) {
+    case 'danger':
+      return en ? 'Severe Alert' : '高危警报';
+    case 'warning':
+      return en ? 'Warning' : '橙色预警';
+    case 'watch':
+      return en ? 'Watch' : '蓝色关注';
+    default:
+      return en ? 'Normal' : '平稳正常';
+  }
+}
+
+export function overallRiskLevel(hazards: HazardAssessment[], focus: HazardId[]): RiskLevel {
+  const active = hazards.filter((h) => focus.length === 0 || focus.includes(h.id));
+  const rank: Record<RiskLevel, number> = { normal: 0, watch: 1, warning: 2, danger: 3 };
+  let best: RiskLevel = 'normal';
+  for (const item of active) {
+    if (rank[item.level] > rank[best]) best = item.level;
+  }
+  return best;
+}
+
+export function loadSavedForecastRuns(): SavedForecastRun[] {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SavedForecastRun[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function stripRegionalCellSeries(run: SavedForecastRun): SavedForecastRun {
+  if (!run.report.regional?.cells.some((c) => c.cell_series != null)) {
+    return run;
+  }
+  return {
+    ...run,
+    report: {
+      ...run.report,
+      regional: {
+        ...run.report.regional,
+        cells: run.report.regional.cells.map((c) => ({ ...c, cell_series: undefined })),
+      },
+    },
+  };
+}
+
+export function saveForecastRun(run: SavedForecastRun): SavedForecastRun[] {
+  const existing = loadSavedForecastRuns().filter((item) => item.runId !== run.runId);
+  const next = [run, ...existing].slice(0, MAX_STORED_RUNS);
+  // Keep per-cell hourly curves in localStorage only for the newest run (or strip if near quota).
+  const compactForStorage = next.map((item, idx) =>
+    idx === 0 ? item : stripRegionalCellSeries(item),
+  );
+  try {
+    const serialized = JSON.stringify(compactForStorage);
+    if (serialized.length <= 2_000_000) {
+      window.localStorage.setItem(STORAGE_KEY, serialized);
+    } else {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next.map(stripRegionalCellSeries)));
+    }
+  } catch {
+    // Ignore storage quota issues cleanly; active in-memory session remains intact.
+    try {
+      window.localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify(next.slice(0, 2).map(stripRegionalCellSeries)),
+      );
+    } catch {
+      /* noop */
+    }
+  }
+  return next;
+}
+
+export function removeSavedForecastRun(runId: string): SavedForecastRun[] {
+  const next = loadSavedForecastRuns().filter((item) => item.runId !== runId);
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    /* noop */
+  }
+  return next;
+}
+
+/**
+ * Parse an exported ForecastReport JSON file (either raw `ForecastReport` from `colm-cli`
+ * or a `SavedForecastRun` snapshot) into a normalized `SavedForecastRun` entry.
+ */
+export function parseImportedForecastReport(rawText: string, en = false): SavedForecastRun {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error(en ? 'Selected file is not valid JSON.' : '所选文件不是有效的 JSON 格式。');
+  }
+  const candidate = Array.isArray(parsed) ? parsed[0] : parsed;
+  if (!candidate || typeof candidate !== 'object') {
+    throw new Error(
+      en ? 'JSON does not contain a forecast report object.' : 'JSON 中未包含预报诊断报告对象。',
+    );
+  }
+  const obj = candidate as Record<string, unknown>;
+  const isEnvelope = Boolean(obj.report && typeof obj.report === 'object');
+  const repRaw = (isEnvelope ? obj.report : obj) as Record<string, unknown>;
+  if (
+    typeof repRaw.site_name !== 'string' ||
+    !repRaw.summary ||
+    typeof repRaw.summary !== 'object' ||
+    !repRaw.series ||
+    typeof repRaw.series !== 'object' ||
+    !Array.isArray((repRaw.series as { time_iso?: unknown }).time_iso)
+  ) {
+    throw new Error(
+      en
+        ? 'Missing required forecast report fields (site_name, summary, series.time_iso).'
+        : '报告缺少关键字段（site_name、summary 或 series.time_iso）。',
+    );
+  }
+  const report = repRaw as unknown as ForecastReport;
+  const stamp = report.generated_at_iso || new Date().toISOString();
+  const modelName =
+    typeof obj.modelName === 'string' && obj.modelName.trim()
+      ? obj.modelName
+      : report.summary.hydro_coupled
+        ? 'CoLM-Hydro'
+        : report.summary.colm_executed
+          ? 'CoLM-rs'
+          : report.source_label || report.source_id;
+  const initMode =
+    obj.initMode === 'warm_spinup' ||
+    obj.initMode === 'warm_restart' ||
+    obj.initMode === 'cold_demo'
+      ? obj.initMode
+      : 'warm_spinup';
+  const hazardsFocus = Array.isArray(obj.hazardsFocus)
+    ? (obj.hazardsFocus as HazardId[])
+    : (['flood', 'landslide', 'snowmelt', 'drought'] as HazardId[]);
+  return {
+    runId:
+      typeof obj.runId === 'string' && obj.runId.trim()
+        ? obj.runId
+        : `${report.site_name}-${stamp}`,
+    createdAtIso:
+      typeof obj.createdAtIso === 'string' && obj.createdAtIso.trim() ? obj.createdAtIso : stamp,
+    modelName,
+    initMode,
+    hazardsFocus,
+    report,
+  };
+}
+
+export function formatHourlyCsv(report: ForecastReport): string {
+  const s = report.series;
+  const hasColm = Boolean(report.summary.colm_executed && s.colm_rnof_mm_h?.length);
+  const hasEns = Boolean(report.summary.ensemble_member_count && s.precip_p10_mm_h?.length);
+  const cols = [
+    'time_utc',
+    'phase',
+    'temp_c',
+    'dewpoint_c',
+    'rh_pct',
+    'qair_g_kg',
+    'psurf_hpa',
+    'precip_mm_h',
+    'forecast_cum_precip_mm',
+    'wind_ms',
+    'sw_down_w_m2',
+    'lw_down_w_m2',
+    'cloud_pct',
+    'api_mm',
+    'saturation_proxy_pct',
+    'runoff_proxy_mm_h',
+  ];
+  if (hasColm) {
+    cols.push(
+      'colm_rsur_mm_h',
+      'colm_rsub_mm_h',
+      'colm_rnof_mm_h',
+      'colm_qinfl_mm_h',
+      'colm_h2osoi_surf_m3m3',
+      'colm_h2osoi_root_m3m3',
+      'colm_soil_sat_pct',
+      'colm_scv_mm',
+      'colm_snowdp_m',
+      'colm_t_grnd_c',
+      'colm_rnet_w_m2',
+      'colm_lfevpa_w_m2',
+      'colm_fsena_w_m2',
+    );
+  }
+  if (hasEns) {
+    cols.push(
+      'precip_p10_mm_h',
+      'precip_p50_mm_h',
+      'precip_p90_mm_h',
+      'precip_prob_ge3_pct',
+      'precip_prob_ge10_pct',
+    );
+  }
+  const rows = s.time_iso.map((time, i) => {
+    const base = [
+      time,
+      i < report.summary.t0_index ? 'transition' : 'forecast',
+      s.temp_c[i],
+      s.dewpoint_c[i],
+      s.rh_pct[i],
+      s.qair_g_kg[i],
+      s.psurf_hpa[i],
+      s.precip_mm_h[i],
+      s.forecast_cum_precip_mm[i],
+      s.wind_ms[i],
+      s.sw_down_w_m2[i],
+      s.lw_down_w_m2[i],
+      s.cloud_pct[i],
+      s.api_mm[i],
+      s.saturation_proxy_pct[i],
+      s.runoff_proxy_mm_h[i],
+    ];
+    if (hasColm) {
+      base.push(
+        s.colm_rsur_mm_h?.[i] ?? 0,
+        s.colm_rsub_mm_h?.[i] ?? 0,
+        s.colm_rnof_mm_h?.[i] ?? 0,
+        s.colm_qinfl_mm_h?.[i] ?? 0,
+        s.colm_h2osoi_surf_m3m3?.[i] ?? 0,
+        s.colm_h2osoi_root_m3m3?.[i] ?? 0,
+        s.colm_soil_sat_pct?.[i] ?? 0,
+        s.colm_scv_mm?.[i] ?? 0,
+        s.colm_snowdp_m?.[i] ?? 0,
+        s.colm_t_grnd_c?.[i] ?? 0,
+        s.colm_rnet_w_m2?.[i] ?? 0,
+        s.colm_lfevpa_w_m2?.[i] ?? 0,
+        s.colm_fsena_w_m2?.[i] ?? 0,
+      );
+    }
+    if (hasEns) {
+      base.push(
+        s.precip_p10_mm_h?.[i] ?? 0,
+        s.precip_p50_mm_h?.[i] ?? 0,
+        s.precip_p90_mm_h?.[i] ?? 0,
+        s.precip_prob_ge3_pct?.[i] ?? 0,
+        s.precip_prob_ge10_pct?.[i] ?? 0,
+      );
+    }
+    return base.join(',');
+  });
+  return `${cols.join(',')}\n${rows.join('\n')}\n`;
+}
+
+export function formatRegionalCellsCsv(report: ForecastReport): string | null {
+  if (!report.regional || !report.regional.cells.length) return null;
+  const hasEns = Boolean(
+    report.summary.ensemble_member_count != null ||
+    report.regional.cells.some((c) => c.prob_24h_ge25_pct != null),
+  );
+  const cols = [
+    'iy',
+    'ix',
+    'lat',
+    'lon',
+    'elevation_m',
+    'forecast_precip_total_mm',
+    'max_precip_1h_mm',
+    'colm_runoff_total_mm',
+    'colm_runoff_peak_mm_h',
+    'soil_sat_peak_pct',
+    'colm_scv_peak_mm',
+    'overall_level',
+    'overall_score',
+    'flood_score',
+    'landslide_score',
+    'snowmelt_score',
+    'drought_score',
+    'slope_deg',
+    'drainage_area_km2',
+    'routed_discharge_peak_m3s',
+    'slope_fos_min',
+    'flow_to_iy',
+    'flow_to_ix',
+    ...(hasEns
+      ? [
+          'ensemble_precip_p10_mm',
+          'ensemble_precip_p50_mm',
+          'ensemble_precip_p90_mm',
+          'prob_24h_ge25_pct',
+          'prob_24h_ge50_pct',
+        ]
+      : []),
+  ];
+  const rows = [...report.regional.cells]
+    .sort((a, b) => b.overall_score - a.overall_score)
+    .map((c) =>
+      [
+        c.iy,
+        c.ix,
+        c.lat.toFixed(4),
+        c.lon.toFixed(4),
+        c.elevation_m != null && Number.isFinite(c.elevation_m) ? c.elevation_m.toFixed(1) : '',
+        c.forecast_precip_total_mm.toFixed(2),
+        c.max_precip_1h_mm.toFixed(3),
+        c.colm_runoff_total_mm.toFixed(3),
+        c.colm_runoff_peak_mm_h.toFixed(4),
+        c.soil_sat_peak_pct.toFixed(2),
+        c.colm_scv_peak_mm.toFixed(2),
+        c.overall_level,
+        c.overall_score.toFixed(1),
+        c.flood_score.toFixed(1),
+        c.landslide_score.toFixed(1),
+        c.snowmelt_score.toFixed(1),
+        c.drought_score.toFixed(1),
+        c.slope_deg != null ? c.slope_deg.toFixed(2) : '',
+        c.drainage_area_km2 != null ? c.drainage_area_km2.toFixed(1) : '',
+        c.routed_discharge_peak_m3s != null ? c.routed_discharge_peak_m3s.toFixed(2) : '',
+        c.slope_fos_min != null ? c.slope_fos_min.toFixed(3) : '',
+        c.flow_to_iy != null ? String(c.flow_to_iy) : '',
+        c.flow_to_ix != null ? String(c.flow_to_ix) : '',
+        ...(hasEns
+          ? [
+              c.ensemble_precip_p10_mm != null ? c.ensemble_precip_p10_mm.toFixed(1) : '',
+              c.ensemble_precip_p50_mm != null ? c.ensemble_precip_p50_mm.toFixed(1) : '',
+              c.ensemble_precip_p90_mm != null ? c.ensemble_precip_p90_mm.toFixed(1) : '',
+              c.prob_24h_ge25_pct != null ? c.prob_24h_ge25_pct.toFixed(1) : '',
+              c.prob_24h_ge50_pct != null ? c.prob_24h_ge50_pct.toFixed(1) : '',
+            ]
+          : []),
+      ].join(','),
+    );
+  return `${cols.join(',')}\n${rows.join('\n')}\n`;
+}
+
+export function formatBriefingMarkdown(
+  report: ForecastReport,
+  modelName: string,
+  en: boolean,
+): string {
+  const s = report.summary;
+  const ensLinesEn =
+    s.ensemble_member_count != null && s.forecast_precip_p90_mm != null
+      ? [
+          `- **Probabilistic Ensemble Spread (${s.ensemble_member_count} members)**: Total Rain P10 ${(s.forecast_precip_p10_mm ?? 0).toFixed(1)} mm / P50 ${(s.forecast_precip_p50_mm ?? 0).toFixed(1)} mm / P90 ${s.forecast_precip_p90_mm.toFixed(1)} mm; P(24h >= 25 mm) = ${(s.prob_24h_ge25_pct ?? 0).toFixed(1)}%, P(24h >= 50 mm) = ${(s.prob_24h_ge50_pct ?? 0).toFixed(1)}%`,
+        ]
+      : [];
+  const ensLinesZh =
+    s.ensemble_member_count != null && s.forecast_precip_p90_mm != null
+      ? [
+          `- **集合概率离散度（${s.ensemble_member_count} 成员）**：总降水 P10 ${(s.forecast_precip_p10_mm ?? 0).toFixed(1)} mm / P50 ${(s.forecast_precip_p50_mm ?? 0).toFixed(1)} mm / P90 ${s.forecast_precip_p90_mm.toFixed(1)} mm；24h 强降水概率 P(≥25mm) = ${(s.prob_24h_ge25_pct ?? 0).toFixed(1)}%，P(≥50mm) = ${(s.prob_24h_ge50_pct ?? 0).toFixed(1)}%`,
+        ]
+      : [];
+  const colmLinesEn = s.colm_executed
+    ? [
+        `- **CoLM-rs Physics Execution**: Completed in ${s.colm_runtime_ms ?? 0} ms (IGBP ${s.colm_landtype ?? 10}, Runoff Scheme ${s.colm_runoff_scheme ?? 3})`,
+        `- **CoLM Total / Peak Runoff**: ${(s.colm_runoff_total_mm ?? 0).toFixed(2)} mm | ${(s.colm_runoff_peak_mm_h ?? 0).toFixed(3)} mm/h`,
+        `- **CoLM Peak Soil Saturation (0–60 cm)**: ${(s.colm_soil_sat_peak_pct ?? 0).toFixed(1)}% (Surface peak ${(s.colm_soil_surf_peak_m3m3 ?? 0).toFixed(3)} m³/m³)`,
+        `- **CoLM Peak SWE / Max 24h Melt**: ${(s.colm_scv_peak_mm ?? 0).toFixed(1)} mm / ${(s.colm_snowmelt_max_24h_mm ?? 0).toFixed(1)} mm`,
+      ]
+    : [];
+  const colmLinesZh = s.colm_executed
+    ? [
+        `- **CoLM-rs 物理求解执行**：已完成（耗时 ${s.colm_runtime_ms ?? 0} ms，IGBP ${s.colm_landtype ?? 10}，产流方案 ${s.colm_runoff_scheme ?? 3}）`,
+        `- **CoLM 累计径流 / 峰值径流**：${(s.colm_runoff_total_mm ?? 0).toFixed(2)} mm | ${(s.colm_runoff_peak_mm_h ?? 0).toFixed(3)} mm/h`,
+        `- **CoLM 根区土壤饱和度峰值**：${(s.colm_soil_sat_peak_pct ?? 0).toFixed(1)}%（0–10 cm 表层峰值 ${(s.colm_soil_surf_peak_m3m3 ?? 0).toFixed(3)} m³/m³）`,
+        `- **CoLM 积雪雪当量峰值 / 24h 最大消融**：${(s.colm_scv_peak_mm ?? 0).toFixed(1)} mm / ${(s.colm_snowmelt_max_24h_mm ?? 0).toFixed(1)} mm`,
+      ]
+    : [];
+  const lines = en
+    ? [
+        `# CoLM Disaster Real-Time Forecast Briefing — ${report.site_name}`,
+        '',
+        `- **Generated (UTC)**: ${report.generated_at_iso}`,
+        `- **Model Version**: ${modelName}`,
+        `- **Forcing Driver**: ${report.source_label}`,
+        `- **Coordinates**: ${report.latitude.toFixed(4)}°, ${report.longitude.toFixed(4)}°`,
+        `- **Transition ➔ Forecast Split ($T_0$)**: ${s.t0_time} (${s.past_hours}h past + ${s.forecast_hours}h forecast)`,
+        `- **CoLM NetCDF Forcing Artifact**: \`${report.forcing_nc_path}\``,
+        '',
+        '## Key Meteorological & CoLM Physical Metrics',
+        `- **Forecast Total Precipitation**: ${s.forecast_precip_total_mm.toFixed(1)} mm (Past transition: ${s.past_precip_total_mm.toFixed(1)} mm)`,
+        `- **Peak 24h / 1h Rain**: ${s.max_precip_24h_mm.toFixed(1)} mm/24h | ${s.max_precip_1h_mm.toFixed(2)} mm/h`,
+        `- **Temperature Range**: ${s.temp_min_c.toFixed(1)}°C to ${s.temp_max_c.toFixed(1)}°C (${s.zero_crossings_forecast} zero-crossings)`,
+        `- **Antecedent Precipitation Index ($API$)**: ${s.api_at_t0_mm.toFixed(1)} mm at $T_0$, peak ${s.api_peak_forecast_mm.toFixed(1)} mm (${s.saturation_peak_pct.toFixed(1)}% saturation proxy)`,
+        `- **Max Dry Spell**: ${s.max_dry_spell_hours} hours`,
+        ...ensLinesEn,
+        ...colmLinesEn,
+        '',
+        '## Hazard Assessments',
+        ...report.hazards.map(
+          (h) =>
+            `- **${hazardTitle(h.id, true)}** [${severityLabel(h.level, true)} · ${h.peak_value} ${h.unit}]: ${h.detail_en}`,
+        ),
+        '',
+        '## Detected Risk Windows',
+        ...(report.risk_windows.length
+          ? report.risk_windows.map((w) => `- [${severityLabel(w.level, true)}] ${w.summary_en}`)
+          : ['- No elevated threshold exceedance windows detected in this horizon.']),
+      ]
+    : [
+        `# CoLM Disaster 实时灾害气象预报简报 — ${report.site_name}`,
+        '',
+        `- **起报生成时间 (UTC)**：${report.generated_at_iso}`,
+        `- **模型版本**：${modelName}`,
+        `- **预报驱动场**：${report.source_label}`,
+        `- **站点经纬度**：${report.latitude.toFixed(4)}°N, ${report.longitude.toFixed(4)}°E`,
+        `- **过渡期/预报期分界 ($T_0$)**：${s.t0_time}（前 ${s.past_hours}h 过渡 + 未来 ${s.forecast_hours}h 预报）`,
+        `- **CoLM NetCDF 强迫文件**：\`${report.forcing_nc_path}\``,
+        '',
+        '## 核心气象与 CoLM 物理致灾指标',
+        `- **预报期总降水量**：${s.forecast_precip_total_mm.toFixed(1)} mm（起报前过渡期：${s.past_precip_total_mm.toFixed(1)} mm）`,
+        `- **最大 24h / 1h 强降水**：${s.max_precip_24h_mm.toFixed(1)} mm/24h | ${s.max_precip_1h_mm.toFixed(2)} mm/h`,
+        `- **气温变化区间**：${s.temp_min_c.toFixed(1)}℃ ~ ${s.temp_max_c.toFixed(1)}℃（0℃ 冻融穿越 ${s.zero_crossings_forecast} 次）`,
+        `- **前期雨量指数 ($API$)**：起报时刻 ${s.api_at_t0_mm.toFixed(1)} mm，预报峰值 ${s.api_peak_forecast_mm.toFixed(1)} mm（饱和前兆峰值 ${s.saturation_peak_pct.toFixed(1)}%）`,
+        `- **最长连续无降水**：${s.max_dry_spell_hours} 小时`,
+        ...ensLinesZh,
+        ...colmLinesZh,
+        '',
+        '## 分灾种评估',
+        ...report.hazards.map(
+          (h) =>
+            `- **${hazardTitle(h.id, false)}** [${severityLabel(h.level, false)} · ${h.peak_value} ${h.unit}]：${h.detail_zh}`,
+        ),
+        '',
+        '## 自动识别风险时段',
+        ...(report.risk_windows.length
+          ? report.risk_windows.map((w) => `- [${severityLabel(w.level, false)}] ${w.summary_zh}`)
+          : ['- 本预报期内未触发超阈值预警时段。']),
+      ];
+  if (report.regional) {
+    const reg = report.regional;
+    const topCells = [...reg.cells].sort((a, b) => b.overall_score - a.overall_score).slice(0, 5);
+    if (en) {
+      lines.push(
+        '',
+        '## Regional Spatial Hazard & Hotspot Analysis',
+        `- **Spatial Domain**: ${reg.spatial_mode === 'watershed' ? 'Watershed / Catchment' : 'Bounding Box'} (${reg.ny}×${reg.nx}, ${reg.active_cells} active cells @ ${reg.step_deg.toFixed(2)}°)`,
+        `- **Domain Area**: ${reg.area_km2.toFixed(0)} km² (${reg.area_at_risk_pct.toFixed(1)}% elevated risk)`,
+        `- **Peak Hotspot**: (${reg.hotspot_lat.toFixed(3)}°, ${reg.hotspot_lon.toFixed(3)}°) [${severityLabel(reg.hotspot_level, true)} · ${reg.hotspot_score}/100]`,
+        ...topCells.map(
+          (c, i) =>
+            `- #${i + 1} (${c.lat.toFixed(3)}°, ${c.lon.toFixed(3)}°): Score ${c.overall_score}/100 [${severityLabel(c.overall_level, true)}], Precip ${c.forecast_precip_total_mm.toFixed(1)} mm, Runoff ${c.colm_runoff_total_mm.toFixed(1)} mm, Sat ${c.soil_sat_peak_pct.toFixed(1)}%`,
+        ),
+      );
+    } else {
+      lines.push(
+        '',
+        '## 区域 / 流域空间风险与热点分析',
+        `- **空间范围**：${reg.spatial_mode === 'watershed' ? '流域集水区' : '矩形研究框'}（${reg.ny}×${reg.nx} 网格，${reg.active_cells} 个有效像元 @ ${reg.step_deg.toFixed(2)}°）`,
+        `- **有效面积 / 超阈值占比**：${reg.area_km2.toFixed(0)} km²（超关注以上风险面积占比 ${reg.area_at_risk_pct.toFixed(1)}%）`,
+        `- **最高风险热点**：(${reg.hotspot_lat.toFixed(3)}°N, ${reg.hotspot_lon.toFixed(3)}°E) [${severityLabel(reg.hotspot_level, false)} · 指数 ${reg.hotspot_score}/100]`,
+        ...topCells.map(
+          (c, i) =>
+            `- #${i + 1} (${c.lat.toFixed(3)}°N, ${c.lon.toFixed(3)}°E)：风险指数 ${c.overall_score}/100 [${severityLabel(c.overall_level, false)}]，总降水 ${c.forecast_precip_total_mm.toFixed(1)} mm，CoLM 径流 ${c.colm_runoff_total_mm.toFixed(1)} mm，饱和度 ${c.soil_sat_peak_pct.toFixed(1)}%`,
+        ),
+      );
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export type VariableStatRow = {
+  id: string;
+  labelZh: string;
+  labelEn: string;
+  unit: string;
+  pastMean: number;
+  forecastMin: number;
+  forecastMean: number;
+  forecastMax: number;
+};
+
+function statsForSlice(values: number[], start: number, end: number) {
+  let min = Infinity;
+  let max = -Infinity;
+  let sum = 0;
+  let count = 0;
+  for (let i = start; i < end && i < values.length; i++) {
+    const v = values[i];
+    if (!Number.isFinite(v)) continue;
+    if (v < min) min = v;
+    if (v > max) max = v;
+    sum += v;
+    count++;
+  }
+  if (!count) return { min: 0, mean: 0, max: 0 };
+  return { min, mean: sum / count, max };
+}
+
+export function summarizeForcingVariables(report: ForecastReport): VariableStatRow[] {
+  const s = report.series;
+  const t0 = Math.max(0, Math.min(report.summary.t0_index, s.time_iso.length));
+  const defs: { id: string; labelZh: string; labelEn: string; unit: string; arr: number[] }[] = [
+    {
+      id: 'temp',
+      labelZh: '2m 气温 (Tair)',
+      labelEn: '2m Air Temperature',
+      unit: '°C',
+      arr: s.temp_c,
+    },
+    { id: 'rh', labelZh: '相对湿度 (RH)', labelEn: 'Relative Humidity', unit: '%', arr: s.rh_pct },
+    {
+      id: 'qair',
+      labelZh: '比湿 (Qair)',
+      labelEn: 'Specific Humidity',
+      unit: 'g/kg',
+      arr: s.qair_g_kg,
+    },
+    {
+      id: 'psurf',
+      labelZh: '地面气压 (Psurf)',
+      labelEn: 'Surface Pressure',
+      unit: 'hPa',
+      arr: s.psurf_hpa,
+    },
+    {
+      id: 'precip',
+      labelZh: '小时降水率 (Precip)',
+      labelEn: 'Precipitation Rate',
+      unit: 'mm/h',
+      arr: s.precip_mm_h,
+    },
+    {
+      id: 'wind',
+      labelZh: '10m 风速 (Wind)',
+      labelEn: '10m Wind Speed',
+      unit: 'm/s',
+      arr: s.wind_ms,
+    },
+    {
+      id: 'sw',
+      labelZh: '向下短波辐射 (SWdown)',
+      labelEn: 'Downward Shortwave',
+      unit: 'W/m²',
+      arr: s.sw_down_w_m2,
+    },
+    {
+      id: 'lw',
+      labelZh: '推算长波辐射 (LWdown)',
+      labelEn: 'Brutsaert Longwave',
+      unit: 'W/m²',
+      arr: s.lw_down_w_m2,
+    },
+    {
+      id: 'api',
+      labelZh: '前期雨量指数 (API)',
+      labelEn: 'Antecedent Precip Index',
+      unit: 'mm',
+      arr: s.api_mm,
+    },
+  ];
+  if (report.summary.colm_executed && s.colm_rnof_mm_h?.length) {
+    defs.push(
+      {
+        id: 'colm_rnof',
+        labelZh: 'CoLM 总径流 (f_rnof)',
+        labelEn: 'CoLM Total Runoff',
+        unit: 'mm/h',
+        arr: s.colm_rnof_mm_h,
+      },
+      {
+        id: 'colm_rsur',
+        labelZh: 'CoLM 地表径流 (f_rsur)',
+        labelEn: 'CoLM Surface Runoff',
+        unit: 'mm/h',
+        arr: s.colm_rsur_mm_h ?? [],
+      },
+      {
+        id: 'colm_h2osoi_surf',
+        labelZh: 'CoLM 0–10 cm 土壤含水率',
+        labelEn: 'CoLM 0–10 cm Soil Moisture',
+        unit: 'm³/m³',
+        arr: s.colm_h2osoi_surf_m3m3 ?? [],
+      },
+      {
+        id: 'colm_soil_sat',
+        labelZh: 'CoLM 0–60 cm 土壤饱和度',
+        labelEn: 'CoLM 0–60 cm Saturation',
+        unit: '%',
+        arr: s.colm_soil_sat_pct ?? [],
+      },
+      {
+        id: 'colm_scv',
+        labelZh: 'CoLM 雪水当量 (f_scv)',
+        labelEn: 'CoLM Snow Water Equiv',
+        unit: 'mm',
+        arr: s.colm_scv_mm ?? [],
+      },
+      {
+        id: 'colm_t_grnd',
+        labelZh: 'CoLM 地表温度 (f_t_grnd)',
+        labelEn: 'CoLM Ground Temp',
+        unit: '°C',
+        arr: s.colm_t_grnd_c ?? [],
+      },
+      {
+        id: 'colm_rnet',
+        labelZh: 'CoLM 地表净辐射 (f_rnet)',
+        labelEn: 'CoLM Net Radiation',
+        unit: 'W/m²',
+        arr: s.colm_rnet_w_m2 ?? [],
+      },
+    );
+  }
+  return defs.map((def) => {
+    const past = statsForSlice(def.arr, 0, t0 || 1);
+    const fwd = statsForSlice(def.arr, t0, def.arr.length);
+    return {
+      id: def.id,
+      labelZh: def.labelZh,
+      labelEn: def.labelEn,
+      unit: def.unit,
+      pastMean: past.mean,
+      forecastMin: fwd.min,
+      forecastMean: fwd.mean,
+      forecastMax: fwd.max,
+    };
+  });
+}
+
+export type RegionalMetricKey =
+  | 'overall_score'
+  | 'forecast_precip_total_mm'
+  | 'colm_runoff_total_mm'
+  | 'soil_sat_peak_pct'
+  | 'colm_scv_peak_mm'
+  | 'elevation_m'
+  | 'prob_24h_ge25_pct'
+  | 'drainage_area_km2'
+  | 'routed_discharge_peak_m3s'
+  | 'slope_fos_min';
+
+export function regionalCellMetricValue(
+  cell: RegionalCellSummary,
+  metric: RegionalMetricKey,
+): number {
+  switch (metric) {
+    case 'overall_score':
+      return cell.overall_score;
+    case 'forecast_precip_total_mm':
+      return cell.forecast_precip_total_mm;
+    case 'colm_runoff_total_mm':
+      return cell.colm_runoff_total_mm;
+    case 'soil_sat_peak_pct':
+      return cell.soil_sat_peak_pct;
+    case 'colm_scv_peak_mm':
+      return cell.colm_scv_peak_mm;
+    case 'elevation_m':
+      return cell.elevation_m ?? 0;
+    case 'prob_24h_ge25_pct':
+      return cell.prob_24h_ge25_pct ?? 0;
+    case 'drainage_area_km2':
+      return cell.drainage_area_km2 ?? 0;
+    case 'routed_discharge_peak_m3s':
+      return cell.routed_discharge_peak_m3s ?? 0;
+    case 'slope_fos_min':
+      return cell.slope_fos_min ?? 9.99;
+  }
+}
+
+export function formatRegionalCellMetricText(val: number, metric: RegionalMetricKey): string {
+  if (metric === 'overall_score') return val.toFixed(0);
+  if (metric === 'slope_fos_min') return val.toFixed(2);
+  if (metric === 'prob_24h_ge25_pct') return `${val.toFixed(0)}%`;
+  if (metric === 'elevation_m') return `${Math.round(val)}m`;
+  if (metric === 'drainage_area_km2')
+    return val >= 100 ? Math.round(val).toString() : val.toFixed(1);
+  return val.toFixed(1);
+}
+
+export function regionalCellBgColor(
+  cell: RegionalCellSummary,
+  metric: RegionalMetricKey,
+  minVal: number,
+  maxVal: number,
+): string {
+  if (metric === 'overall_score') {
+    switch (cell.overall_level) {
+      case 'danger':
+        return 'rgba(220, 38, 38, 0.78)';
+      case 'warning':
+        return 'rgba(234, 88, 12, 0.72)';
+      case 'watch':
+        return 'rgba(2, 132, 199, 0.62)';
+      default:
+        return 'rgba(22, 163, 74, 0.42)';
+    }
+  }
+  const val = regionalCellMetricValue(cell, metric);
+  if (metric === 'prob_24h_ge25_pct') {
+    const probRatio = Math.max(0, Math.min(1, val / 100));
+    const hue = Math.round(195 - probRatio * 185);
+    return `hsla(${hue}, 82%, ${Math.round(52 - probRatio * 12)}%, ${(0.36 + probRatio * 0.52).toFixed(2)})`;
+  }
+  const ratio =
+    maxVal > minVal ? Math.max(0, Math.min(1, (val - minVal) / (maxVal - minVal))) : 0.35;
+  if (metric === 'colm_scv_peak_mm') {
+    const hue = Math.round(210 - ratio * 55);
+    return `hsla(${hue}, 82%, ${Math.round(58 - ratio * 16)}%, ${(0.35 + ratio * 0.5).toFixed(2)})`;
+  }
+  if (metric === 'elevation_m') {
+    const hue = Math.round(145 - ratio * 117);
+    return `hsla(${hue}, 68%, ${Math.round(46 - ratio * 6)}%, ${(0.46 + ratio * 0.4).toFixed(2)})`;
+  }
+  if (metric === 'drainage_area_km2') {
+    const hue = Math.round(192 + ratio * 24);
+    return `hsla(${hue}, 82%, ${Math.round(56 - ratio * 16)}%, ${(0.38 + ratio * 0.5).toFixed(2)})`;
+  }
+  const hazardRatio = metric === 'slope_fos_min' ? 1 - ratio : ratio;
+  const hue = Math.round(195 - hazardRatio * 185);
+  return `hsla(${hue}, 78%, ${Math.round(50 - hazardRatio * 10)}%, ${(0.38 + hazardRatio * 0.48).toFixed(2)})`;
+}
+
+function ringShoelaceArea(poly: [number, number][]): number {
+  let area = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const [latA, lonA] = poly[i];
+    const [latB, lonB] = poly[(i + 1) % poly.length];
+    area += lonA * latB - lonB * latA;
+  }
+  return Math.abs(area * 0.5);
+}
+
+function normalizeGeoJsonRing(rawRing: unknown): [number, number][] | null {
+  if (!Array.isArray(rawRing)) return null;
+  const pts: [number, number][] = [];
+  for (const pt of rawRing) {
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    const lon = Number(pt[0]);
+    const lat = Number(pt[1]);
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lon) ||
+      lat < -90 ||
+      lat > 90 ||
+      lon < -180 ||
+      lon > 180
+    ) {
+      continue;
+    }
+    const prev = pts[pts.length - 1];
+    if (prev && Math.abs(prev[0] - lat) < 1e-9 && Math.abs(prev[1] - lon) < 1e-9) {
+      continue;
+    }
+    pts.push([lat, lon]);
+  }
+  if (
+    pts.length >= 4 &&
+    Math.abs(pts[0][0] - pts[pts.length - 1][0]) < 1e-9 &&
+    Math.abs(pts[0][1] - pts[pts.length - 1][1]) < 1e-9
+  ) {
+    pts.pop();
+  }
+  return pts.length >= 3 ? pts : null;
+}
+
+export function parseGeoJsonWatershed(
+  rawText: string,
+  maxVertices = 160,
+): {
+  polygon: [number, number][];
+  bbox: [number, number, number, number];
+  suggestedName?: string;
+} {
+  const root = JSON.parse(rawText) as Record<string, unknown>;
+  const candidates: { ring: [number, number][]; area: number; name?: string }[] = [];
+
+  const pickName = (props: unknown): string | undefined => {
+    if (!props || typeof props !== 'object') return undefined;
+    const rec = props as Record<string, unknown>;
+    for (const key of ['name', 'NAME', 'Name', 'basin_name', 'Basin', 'site_name']) {
+      const val = rec[key];
+      if (typeof val === 'string' && val.trim()) return val.trim();
+    }
+    return undefined;
+  };
+
+  const visit = (node: unknown, inheritedName?: string) => {
+    if (!node || typeof node !== 'object') return;
+    const obj = node as Record<string, unknown>;
+    const kind = obj.type;
+    if (kind === 'FeatureCollection' && Array.isArray(obj.features)) {
+      for (const feat of obj.features) visit(feat, inheritedName);
+    } else if (kind === 'Feature') {
+      const featName = pickName(obj.properties) ?? inheritedName;
+      if (obj.geometry) visit(obj.geometry, featName);
+    } else if (kind === 'GeometryCollection' && Array.isArray(obj.geometries)) {
+      for (const geom of obj.geometries) visit(geom, inheritedName);
+    } else if (kind === 'Polygon' && Array.isArray(obj.coordinates)) {
+      const ring = normalizeGeoJsonRing(obj.coordinates[0]);
+      if (ring) candidates.push({ ring, area: ringShoelaceArea(ring), name: inheritedName });
+    } else if (kind === 'MultiPolygon' && Array.isArray(obj.coordinates)) {
+      for (const poly of obj.coordinates) {
+        if (!Array.isArray(poly)) continue;
+        const ring = normalizeGeoJsonRing(poly[0]);
+        if (ring) candidates.push({ ring, area: ringShoelaceArea(ring), name: inheritedName });
+      }
+    }
+  };
+
+  visit(root);
+  if (candidates.length === 0) {
+    throw new Error('GeoJSON 中未找到有效 Polygon / MultiPolygon 流域闭合边界。');
+  }
+  candidates.sort((a, b) => b.area - a.area);
+  const best = candidates[0];
+  const cap = Math.max(3, Math.floor(maxVertices));
+  const polygon =
+    best.ring.length <= cap
+      ? best.ring
+      : Array.from({ length: cap }, (_, i) => best.ring[Math.floor((i * best.ring.length) / cap)]);
+  const lats = polygon.map(([la]) => la);
+  const lons = polygon.map(([, lo]) => lo);
+  const bbox: [number, number, number, number] = [
+    Math.min(...lats),
+    Math.min(...lons),
+    Math.max(...lats),
+    Math.max(...lons),
+  ];
+  return { polygon, bbox, suggestedName: best.name };
+}
+
+export type RegionalFlowEdge = {
+  from: RegionalCellSummary;
+  to: RegionalCellSummary;
+  widthRatio: number;
+};
+
+export interface CellHydroTopology {
+  downstreamEdgeKeys: Set<string>;
+  downstreamPathCells: RegionalCellSummary[];
+  directUpstreamCells: RegionalCellSummary[];
+  upstreamCellKeys: Set<string>;
+  upstreamEdgeKeys: Set<string>;
+}
+
+/** Trace both downstream routing chain (to outlet) and upstream contributing sub-catchment for `target`. */
+export function traceCellHydroTopology(
+  cells: readonly RegionalCellSummary[],
+  target: RegionalCellSummary | null,
+): CellHydroTopology {
+  const downstreamEdgeKeys = new Set<string>();
+  const downstreamPathCells: RegionalCellSummary[] = [];
+  const directUpstreamCells: RegionalCellSummary[] = [];
+  const upstreamCellKeys = new Set<string>();
+  const upstreamEdgeKeys = new Set<string>();
+  if (!target || !cells.length) {
+    return {
+      downstreamEdgeKeys,
+      downstreamPathCells,
+      directUpstreamCells,
+      upstreamCellKeys,
+      upstreamEdgeKeys,
+    };
+  }
+
+  const byKey = new Map<string, RegionalCellSummary>();
+  const inflows = new Map<string, RegionalCellSummary[]>();
+  for (const c of cells) {
+    byKey.set(`${c.iy},${c.ix}`, c);
+  }
+  for (const c of cells) {
+    if (c.flow_to_iy == null || c.flow_to_ix == null) continue;
+    const toKey = `${c.flow_to_iy},${c.flow_to_ix}`;
+    if (!byKey.has(toKey)) continue;
+    const list = inflows.get(toKey) ?? [];
+    list.push(c);
+    inflows.set(toKey, list);
+  }
+  for (const list of inflows.values()) {
+    list.sort((a, b) => b.overall_score - a.overall_score);
+  }
+
+  // Downstream walk from target to terminal outlet
+  const visitedDown = new Set<string>();
+  let curr: RegionalCellSummary | undefined = target;
+  while (curr) {
+    const key = `${curr.iy},${curr.ix}`;
+    if (visitedDown.has(key)) break;
+    visitedDown.add(key);
+    downstreamPathCells.push(curr);
+    if (curr.flow_to_iy == null || curr.flow_to_ix == null) break;
+    const nextKey = `${curr.flow_to_iy},${curr.flow_to_ix}`;
+    const nextCell = byKey.get(nextKey);
+    if (!nextCell || visitedDown.has(nextKey)) break;
+    downstreamEdgeKeys.add(`${key}->${nextKey}`);
+    curr = nextCell;
+  }
+
+  const targetKey = `${target.iy},${target.ix}`;
+  const direct = inflows.get(targetKey) ?? [];
+  directUpstreamCells.push(...direct);
+
+  // Reverse BFS over contributing tributaries
+  const seenUp = new Set<string>([targetKey]);
+  const queue: RegionalCellSummary[] = [target];
+  while (queue.length > 0) {
+    const node = queue.shift()!;
+    const nodeKey = `${node.iy},${node.ix}`;
+    for (const up of inflows.get(nodeKey) ?? []) {
+      const upKey = `${up.iy},${up.ix}`;
+      upstreamEdgeKeys.add(`${upKey}->${nodeKey}`);
+      if (!seenUp.has(upKey)) {
+        seenUp.add(upKey);
+        upstreamCellKeys.add(upKey);
+        queue.push(up);
+      }
+    }
+  }
+
+  return {
+    downstreamEdgeKeys,
+    downstreamPathCells,
+    directUpstreamCells,
+    upstreamCellKeys,
+    upstreamEdgeKeys,
+  };
+}
+
+/** Return localized regional metric options ordered consistently across map & heatmap controls. */
+export function regionalMetricOptions(
+  hasProb: boolean,
+  hydroCoupled: boolean,
+  en: boolean,
+  hasElevation = false,
+): { id: RegionalMetricKey; label: string }[] {
+  const keys: RegionalMetricKey[] = [
+    'overall_score',
+    'forecast_precip_total_mm',
+    'colm_runoff_total_mm',
+    'soil_sat_peak_pct',
+    'colm_scv_peak_mm',
+    ...(hasElevation ? (['elevation_m'] as RegionalMetricKey[]) : []),
+    ...(hasProb ? (['prob_24h_ge25_pct'] as RegionalMetricKey[]) : []),
+    ...(hydroCoupled
+      ? (['drainage_area_km2', 'routed_discharge_peak_m3s', 'slope_fos_min'] as RegionalMetricKey[])
+      : []),
+  ];
+  return keys.map((id) => ({ id, label: regionalMetricLabel(id, en) }));
+}
+
+/** Sort comparator for regional cell tables: by severity score descending or by selected metric (FoS ascending). */
+export function compareRegionalCells(
+  a: RegionalCellSummary,
+  b: RegionalCellSummary,
+  metric: RegionalMetricKey,
+): number {
+  if (metric === 'overall_score') {
+    return b.overall_score - a.overall_score;
+  }
+  const va = regionalCellMetricValue(a, metric);
+  const vb = regionalCellMetricValue(b, metric);
+  const diff = metric === 'slope_fos_min' ? va - vb : vb - va;
+  return diff !== 0 ? diff : b.overall_score - a.overall_score;
+}
+
+/** Resolve active cell-to-downstream D8 flow network links with normalized discharge weight. */
+export function regionalFlowEdges(cells: RegionalCellSummary[]): RegionalFlowEdge[] {
+  if (!cells.length) return [];
+  const byCoord = new Map<string, RegionalCellSummary>();
+  let maxFlowQ = 0;
+  for (const c of cells) {
+    byCoord.set(`${c.iy},${c.ix}`, c);
+    const q = c.routed_discharge_peak_m3s ?? 0;
+    if (q > maxFlowQ) maxFlowQ = q;
+  }
+  const edges: RegionalFlowEdge[] = [];
+  for (const from of cells) {
+    if (from.flow_to_iy == null || from.flow_to_ix == null) continue;
+    const to = byCoord.get(`${from.flow_to_iy},${from.flow_to_ix}`);
+    if (!to) continue;
+    const q = from.routed_discharge_peak_m3s ?? 0;
+    const widthRatio = maxFlowQ > 0 ? Math.max(0.08, Math.min(1, q / maxFlowQ)) : 0.25;
+    edges.push({ from, to, widthRatio });
+  }
+  return edges;
+}
+
+export function regionalMetricLabel(metric: RegionalMetricKey, en: boolean): string {
+  switch (metric) {
+    case 'overall_score':
+      return en ? 'Overall Risk Score' : '综合致灾指数';
+    case 'forecast_precip_total_mm':
+      return en ? 'Total Precip (mm)' : '累计降水 (mm)';
+    case 'colm_runoff_total_mm':
+      return en ? 'CoLM Runoff (mm)' : 'CoLM 径流 (mm)';
+    case 'soil_sat_peak_pct':
+      return en ? 'Soil Sat Peak (%)' : '土壤饱和度 (%)';
+    case 'colm_scv_peak_mm':
+      return en ? 'Peak SWE (mm)' : '积雪当量 (mm)';
+    case 'elevation_m':
+      return en ? 'Elevation (m)' : '高程 DEM (m)';
+    case 'prob_24h_ge25_pct':
+      return en ? 'P(24h≥25mm)%' : '24h≥25mm 概率%';
+    case 'drainage_area_km2':
+      return en ? 'Drainage Area (km²)' : '汇水面积 (km²)';
+    case 'routed_discharge_peak_m3s':
+      return en ? 'Routed Q (m³/s)' : '汇流峰值流量 (m³/s)';
+    case 'slope_fos_min':
+      return en ? 'Min Slope FoS' : '边坡安全系数 FoS';
+  }
+}
+
+export function formatRegionalGeoJson(report: ForecastReport): string | null {
+  const reg = report.regional;
+  if (!reg || reg.cells.length === 0) return null;
+  const half = 0.5 * reg.step_deg;
+  const features: Record<string, unknown>[] = [];
+
+  const boundaryPoly = reg.polygon;
+  if (reg.spatial_mode === 'watershed' && boundaryPoly && boundaryPoly.length >= 3) {
+    const ringLonLat = boundaryPoly.map(([la, lo]) => [lo, la]);
+    const [lon0, lat0] = ringLonLat[0];
+    const [lonLast, latLast] = ringLonLat[ringLonLat.length - 1];
+    if (lon0 !== lonLast || lat0 !== latLast) {
+      ringLonLat.push([lon0, lat0]);
+    }
+    features.push({
+      type: 'Feature',
+      geometry: { type: 'Polygon', coordinates: [ringLonLat] },
+      properties: {
+        feature_kind: 'watershed_boundary',
+        site_name: report.site_name,
+        source_id: report.source_id,
+        spatial_mode: reg.spatial_mode,
+        active_cells: reg.active_cells,
+        area_km2: reg.area_km2,
+        area_at_risk_pct: reg.area_at_risk_pct,
+        hotspot_level: reg.hotspot_level,
+        hotspot_score: reg.hotspot_score,
+        outlet_discharge_peak_m3s: reg.outlet_discharge_peak_m3s,
+        min_slope_fos: reg.min_slope_fos ?? null,
+      },
+    });
+  }
+
+  for (const c of reg.cells) {
+    const w = c.lon - half;
+    const e = c.lon + half;
+    const s = c.lat - half;
+    const n = c.lat + half;
+    features.push({
+      type: 'Feature',
+      geometry: {
+        type: 'Polygon',
+        coordinates: [
+          [
+            [w, s],
+            [e, s],
+            [e, n],
+            [w, n],
+            [w, s],
+          ],
+        ],
+      },
+      properties: {
+        feature_kind: 'grid_cell',
+        iy: c.iy,
+        ix: c.ix,
+        lat: c.lat,
+        lon: c.lon,
+        elevation_m: c.elevation_m ?? null,
+        forecast_precip_total_mm: c.forecast_precip_total_mm,
+        max_precip_1h_mm: c.max_precip_1h_mm,
+        colm_runoff_total_mm: c.colm_runoff_total_mm,
+        colm_runoff_peak_mm_h: c.colm_runoff_peak_mm_h,
+        soil_sat_peak_pct: c.soil_sat_peak_pct,
+        colm_scv_peak_mm: c.colm_scv_peak_mm,
+        overall_level: c.overall_level,
+        overall_score: c.overall_score,
+        flood_score: c.flood_score,
+        landslide_score: c.landslide_score,
+        snowmelt_score: c.snowmelt_score,
+        drought_score: c.drought_score,
+        slope_deg: c.slope_deg ?? null,
+        drainage_area_km2: c.drainage_area_km2 ?? null,
+        routed_discharge_peak_m3s: c.routed_discharge_peak_m3s ?? null,
+        slope_fos_min: c.slope_fos_min ?? null,
+        flow_to_iy: c.flow_to_iy ?? null,
+        flow_to_ix: c.flow_to_ix ?? null,
+        ensemble_precip_p10_mm: c.ensemble_precip_p10_mm ?? null,
+        ensemble_precip_p50_mm: c.ensemble_precip_p50_mm ?? null,
+        ensemble_precip_p90_mm: c.ensemble_precip_p90_mm ?? null,
+        prob_24h_ge25_pct: c.prob_24h_ge25_pct ?? null,
+        prob_24h_ge50_pct: c.prob_24h_ge50_pct ?? null,
+      },
+    });
+  }
+
+  for (const edge of regionalFlowEdges(reg.cells)) {
+    features.push({
+      type: 'Feature',
+      geometry: {
+        type: 'LineString',
+        coordinates: [
+          [edge.from.lon, edge.from.lat],
+          [edge.to.lon, edge.to.lat],
+        ],
+      },
+      properties: {
+        feature_kind: 'flow_reach',
+        from_iy: edge.from.iy,
+        from_ix: edge.from.ix,
+        to_iy: edge.to.iy,
+        to_ix: edge.to.ix,
+        routed_discharge_peak_m3s: edge.from.routed_discharge_peak_m3s ?? null,
+        drainage_area_km2: edge.from.drainage_area_km2 ?? null,
+      },
+    });
+  }
+
+  if (reg.hydro_coupled && reg.outlet_lat != null && reg.outlet_lon != null) {
+    features.push({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [reg.outlet_lon, reg.outlet_lat] },
+      properties: {
+        feature_kind: 'basin_outlet',
+        site_name: report.site_name,
+        outlet_discharge_peak_m3s: reg.outlet_discharge_peak_m3s,
+        min_slope_fos: reg.min_slope_fos ?? null,
+      },
+    });
+  }
+
+  return JSON.stringify(
+    {
+      type: 'FeatureCollection',
+      name: `${report.site_name}_regional_hazards`,
+      bbox: [reg.bbox[1], reg.bbox[0], reg.bbox[3], reg.bbox[2]],
+      features,
+    },
+    null,
+    2,
+  );
+}

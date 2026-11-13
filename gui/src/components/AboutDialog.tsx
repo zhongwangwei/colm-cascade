@@ -34,7 +34,7 @@ export default function AboutDialog({ fallbackVersion }: { fallbackVersion: stri
   }, [fallbackVersion]);
   return (
     <Dialog
-      title="CoLM Desktop"
+      title={en ? 'CoLM Disaster' : 'CoLM Disaster · 灾害模拟系统'}
       open={version !== null}
       onOpenChange={(open) => {
         if (!open) setVersion(null);

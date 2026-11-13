@@ -45,7 +45,7 @@ export default function StartCover() {
     >
       <div className="start-cover-panel">
         <img className="start-cover-logo" src="assets/colm-logo.png" alt="CoLM" />
-        <h1>CoLM Desktop</h1>
+        <h1>CoLM Disaster</h1>
         <p className="start-cover-version">v{appManifest.version}</p>
         {failed ? (
           <>

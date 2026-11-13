@@ -1,0 +1,254 @@
+//! Open-Meteo API client for ECMWF IFS forecasts and past transition data.
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+
+/// Raw hourly output from Open-Meteo forecast API.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HourlyData {
+    pub time: Vec<String>,
+    #[serde(default)]
+    pub temperature_2m: Vec<Option<f64>>,
+    #[serde(default)]
+    pub dew_point_2m: Vec<Option<f64>>,
+    #[serde(default)]
+    pub surface_pressure: Vec<Option<f64>>,
+    #[serde(default)]
+    pub precipitation: Vec<Option<f64>>,
+    #[serde(default)]
+    pub wind_speed_10m: Vec<Option<f64>>,
+    #[serde(default)]
+    pub shortwave_radiation: Vec<Option<f64>>,
+    #[serde(default)]
+    pub cloud_cover: Vec<Option<f64>>,
+    #[serde(default)]
+    pub soil_temperature_0_to_7cm: Vec<Option<f64>>,
+    #[serde(default)]
+    pub soil_temperature_7_to_28cm: Vec<Option<f64>>,
+    #[serde(default)]
+    pub soil_temperature_28_to_100cm: Vec<Option<f64>>,
+    #[serde(default)]
+    pub soil_moisture_0_to_7cm: Vec<Option<f64>>,
+    #[serde(default)]
+    pub soil_moisture_7_to_28cm: Vec<Option<f64>>,
+    #[serde(default)]
+    pub soil_moisture_28_to_100cm: Vec<Option<f64>>,
+    #[serde(default)]
+    pub snow_depth: Vec<Option<f64>>,
+    /// Direct surface downward longwave radiation [W/m^2] when supplied by NWP (e.g. ECMWF `strd`).
+    #[serde(default)]
+    pub longwave_radiation: Vec<Option<f64>>,
+    /// Elevation reported at the grid cell (meters), when returned.
+    #[serde(skip)]
+    pub elevation_m: Option<f64>,
+    /// Number of ensemble members when sourced from a probabilistic ensemble (e.g. 51 for IFS-ENS).
+    #[serde(skip)]
+    pub ensemble_member_count: Option<u32>,
+    /// Index of forecast initialization `T0` in `time` when leading archive nulls were trimmed.
+    #[serde(skip)]
+    pub t0_index_hint: Option<usize>,
+    /// Hourly precipitation quantiles across ensemble members [mm/h].
+    #[serde(skip)]
+    pub precip_p10: Vec<Option<f64>>,
+    #[serde(skip)]
+    pub precip_p50: Vec<Option<f64>>,
+    #[serde(skip)]
+    pub precip_p90: Vec<Option<f64>>,
+    /// Hourly 2m temperature P10 / P90 bounds across ensemble members [°C].
+    #[serde(skip)]
+    pub temp_p10: Vec<Option<f64>>,
+    #[serde(skip)]
+    pub temp_p90: Vec<Option<f64>>,
+    /// Hourly exceedance probability (%) of precipitation >= 3 mm/h across ensemble members.
+    #[serde(skip)]
+    pub precip_prob_ge3_pct: Vec<Option<f64>>,
+    /// Hourly exceedance probability (%) of precipitation >= 10 mm/h across ensemble members.
+    #[serde(skip)]
+    pub precip_prob_ge10_pct: Vec<Option<f64>>,
+    /// Member-by-member forecast-window cumulative precipitation quantiles `(P10, P50, P90)` [mm].
+    #[serde(skip)]
+    pub total_precip_quantiles_mm: Option<(f64, f64, f64)>,
+    /// Probability (%) across ensemble members that forecast max 24h precipitation >= 25 mm.
+    #[serde(skip)]
+    pub prob_24h_ge25_pct: Option<f64>,
+    /// Probability (%) across ensemble members that forecast max 24h precipitation >= 50 mm.
+    #[serde(skip)]
+    pub prob_24h_ge50_pct: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiResponse {
+    #[serde(default)]
+    error: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    elevation: Option<f64>,
+    hourly: Option<HourlyData>,
+}
+
+/// Fetch combined past transition + future forecast for ECMWF IFS 0.25 deg model.
+///
+/// `past_days`: number of days prior to current date (e.g. 5 to fill the ERA5 latency gap).
+/// `forecast_days`: number of days of forward prediction (e.g. 7 or 14).
+pub fn fetch_open_meteo_ifs(
+    lat: f64,
+    lon: f64,
+    past_days: u32,
+    forecast_days: u32,
+) -> Result<HourlyData> {
+    let url = format!(
+        "https://api.open-meteo.com/v1/forecast?\
+        latitude={lat}&longitude={lon}&timezone=GMT&\
+        past_days={past_days}&forecast_days={forecast_days}&wind_speed_unit=ms&\
+        models=ecmwf_ifs025&\
+        hourly=temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,shortwave_radiation,cloud_cover,\
+        soil_temperature_0_to_7cm,soil_temperature_7_to_28cm,soil_temperature_28_to_100cm,\
+        soil_moisture_0_to_7cm,soil_moisture_7_to_28cm,soil_moisture_28_to_100cm,snow_depth"
+    );
+
+    let resp_str = ureq::get(&url)
+        .call()
+        .context("Failed to connect to Open-Meteo API")?
+        .body_mut()
+        .read_to_string()
+        .context("Failed to read response body from Open-Meteo")?;
+
+    parse_open_meteo_response(&resp_str)
+}
+
+/// Parse an Open-Meteo forecast JSON payload and propagate grid elevation onto `HourlyData`.
+pub fn parse_open_meteo_response(resp_str: &str) -> Result<HourlyData> {
+    let resp: ApiResponse =
+        serde_json::from_str(resp_str).context("Failed to parse Open-Meteo JSON response")?;
+
+    if resp.error.unwrap_or(false) {
+        let reason = resp
+            .reason
+            .unwrap_or_else(|| "Unknown API error".to_string());
+        bail!("Open-Meteo API error: {reason}");
+    }
+
+    let mut hourly = resp
+        .hourly
+        .context("No hourly data present in Open-Meteo response")?;
+    hourly.elevation_m = resp.elevation;
+    Ok(hourly)
+}
+
+/// Parse an Open-Meteo single or batch JSON payload into `Vec<HourlyData>`.
+pub fn parse_open_meteo_batch_response(
+    resp_str: &str,
+    expected_count: usize,
+) -> Result<Vec<HourlyData>> {
+    if expected_count == 1 && resp_str.trim_start().starts_with('{') {
+        return Ok(vec![parse_open_meteo_response(resp_str)?]);
+    }
+    let trimmed = resp_str.trim_start();
+    if trimmed.starts_with('[') {
+        let items: Vec<ApiResponse> = serde_json::from_str(trimmed)
+            .context("Failed to parse Open-Meteo batch JSON array response")?;
+        if items.len() != expected_count {
+            bail!(
+                "Open-Meteo batch returned {} locations, expected {expected_count}",
+                items.len()
+            );
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for resp in items {
+            if resp.error.unwrap_or(false) {
+                let reason = resp
+                    .reason
+                    .unwrap_or_else(|| "Unknown API error".to_string());
+                bail!("Open-Meteo API error: {reason}");
+            }
+            let mut hourly = resp
+                .hourly
+                .context("No hourly data present in Open-Meteo batch item")?;
+            hourly.elevation_m = resp.elevation;
+            out.push(hourly);
+        }
+        Ok(out)
+    } else {
+        Ok(vec![parse_open_meteo_response(trimmed)?])
+    }
+}
+
+/// Fetch Open-Meteo ECMWF IFS 0.25 deg hourly series across every active cell in `spec`
+/// using batched multi-coordinate API queries.
+pub fn fetch_open_meteo_ifs_grid(
+    spec: &crate::region::RegionalGridSpec,
+    past_days: u32,
+    forecast_days: u32,
+) -> Result<crate::region::RegionalHourlyGrid> {
+    let active = spec.active_cells();
+    let mut all_series = Vec::with_capacity(active.len());
+    const BATCH_LIMIT: usize = 25;
+    for chunk in active.chunks(BATCH_LIMIT) {
+        let lats_csv: String = chunk
+            .iter()
+            .map(|&(_, _, lat, _)| format!("{lat:.4}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let lons_csv: String = chunk
+            .iter()
+            .map(|&(_, _, _, lon)| format!("{lon:.4}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let url = format!(
+            "https://api.open-meteo.com/v1/forecast?\
+            latitude={lats_csv}&longitude={lons_csv}&timezone=GMT&\
+            past_days={past_days}&forecast_days={forecast_days}&wind_speed_unit=ms&\
+            models=ecmwf_ifs025&\
+            hourly=temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,shortwave_radiation,cloud_cover,\
+            soil_temperature_0_to_7cm,soil_temperature_7_to_28cm,soil_temperature_28_to_100cm,\
+            soil_moisture_0_to_7cm,soil_moisture_7_to_28cm,soil_moisture_28_to_100cm,snow_depth"
+        );
+        let resp_str = ureq::get(&url)
+            .call()
+            .context("Failed to connect to Open-Meteo batch API")?
+            .body_mut()
+            .read_to_string()
+            .context("Failed reading Open-Meteo batch response")?;
+        all_series.extend(parse_open_meteo_batch_response(&resp_str, chunk.len())?);
+    }
+    crate::region::RegionalHourlyGrid::from_active_series(spec.clone(), all_series)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_open_meteo_response_attaches_elevation_and_soil() {
+        let json = r#"{
+            "elevation": 147.0,
+            "hourly": {
+                "time": ["2026-11-12T00:00", "2026-11-12T01:00"],
+                "temperature_2m": [5.2, 4.9],
+                "precipitation": [0.0, 0.4],
+                "soil_temperature_0_to_7cm": [-2.5, -2.3],
+                "soil_moisture_0_to_7cm": [0.27, 0.27],
+                "snow_depth": [0.01, 0.01]
+            }
+        }"#;
+        let parsed = parse_open_meteo_response(json).expect("valid response");
+        assert_eq!(parsed.elevation_m, Some(147.0));
+        assert_eq!(parsed.time.len(), 2);
+        assert_eq!(parsed.temperature_2m, vec![Some(5.2), Some(4.9)]);
+        assert_eq!(
+            parsed.soil_temperature_0_to_7cm,
+            vec![Some(-2.5), Some(-2.3)]
+        );
+        assert_eq!(parsed.soil_moisture_0_to_7cm, vec![Some(0.27), Some(0.27)]);
+        assert_eq!(parsed.snow_depth, vec![Some(0.01), Some(0.01)]);
+        assert!(parsed.soil_moisture_28_to_100cm.is_empty());
+    }
+
+    #[test]
+    fn parse_open_meteo_response_surfaces_api_error() {
+        let json = r#"{"error": true, "reason": "Invalid coordinate"}"#;
+        let err = parse_open_meteo_response(json).expect_err("should fail");
+        assert!(err.to_string().contains("Invalid coordinate"));
+    }
+}

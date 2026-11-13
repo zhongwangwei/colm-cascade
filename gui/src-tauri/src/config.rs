@@ -4632,7 +4632,7 @@ fn write_files_atomic_untracked(done: &[(std::path::PathBuf, String)]) -> Result
     static BACKUP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let _guard = WRITE_LOCK
         .lock()
-        .map_err(|_| "配置写入锁已损坏；请重启 CoLM Desktop".to_string())?;
+        .map_err(|_| "配置写入锁已损坏；请重启 CoLM Disaster".to_string())?;
     let tag = format!(
         "{}.{}",
         std::process::id(),

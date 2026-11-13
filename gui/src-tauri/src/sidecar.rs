@@ -768,6 +768,7 @@ pub(crate) fn sidecar_command(program: impl AsRef<OsStr>) -> std::process::Comma
     let mut command = std::process::Command::new(program);
     colm_kernel::run::no_console(&mut command);
     command.env("COLM_AUDIT_BY_PARENT", "1");
+    command.env("HDF5_USE_FILE_LOCKING", "FALSE");
     command
 }
 

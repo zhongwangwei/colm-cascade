@@ -150,7 +150,7 @@ export function guideState() {
     ...execution,
     screen: 'workbench',
     step: page?.step ?? state?.route ?? 'loading',
-    title: page?.title ?? 'CoLM Desktop',
+    title: page?.title ?? 'CoLM Disaster',
     busy: pending || state?.busy || false,
     case: state?.selectedCase
       ? { name: state.selectedCase.name, dir: state.selectedCase.dir }

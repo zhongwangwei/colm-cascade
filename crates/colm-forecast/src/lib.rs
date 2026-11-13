@@ -1,0 +1,65 @@
+//! colm-forecast: Real-time meteorological forecast ingestion and pipeline for CoLM.
+//!
+//! Provides API clients for Open-Meteo (ECMWF IFS, GFS, etc.),
+//! pure-Rust radiation and humidity conversions, and NetCDF output
+//! compliant with CoLM point/regional forcing specifications.
+
+pub mod cds_era5;
+pub mod client;
+pub mod ecmwf_open_data;
+pub mod ensemble;
+pub mod grib_http;
+pub mod hazard;
+pub mod hydro_routing;
+pub mod ifs_ens;
+pub mod model_run;
+pub mod nc_writer;
+pub mod noaa_gfs;
+pub mod pipeline;
+pub mod radiation;
+pub mod region;
+
+pub use cds_era5::{
+    cds_api_config_help, default_cdsapirc_path, download_era5land_timeseries,
+    load_cds_api_config_at, CdsApiConfig,
+};
+pub use client::{
+    fetch_open_meteo_ifs, fetch_open_meteo_ifs_grid, parse_open_meteo_response, HourlyData,
+};
+pub use ecmwf_open_data::{
+    fetch_ecmwf_aifs_025, fetch_ecmwf_aifs_025_grid, fetch_ecmwf_open_data_ifs,
+    fetch_ecmwf_open_data_ifs_grid,
+};
+pub use ensemble::{fetch_multi_model_ensemble, fetch_multi_model_ensemble_grid};
+pub use hazard::{
+    apply_point_hydro_coupling, build_forecast_report, build_forecast_report_with_model,
+    build_regional_forecast_report, build_regional_forecast_report_with_options, ForecastReport,
+    ForecastSeries, ForecastSummary, HazardAssessment, RiskWindow,
+};
+pub use hydro_routing::{
+    compute_infinite_slope_fos, solve_regional_hydro_coupling, RegionalHydroSolution,
+};
+pub use ifs_ens::{
+    fetch_ecmwf_ifs_ens, fetch_ecmwf_ifs_ens_grid, parse_ifs_ens_batch_response,
+    parse_ifs_ens_response,
+};
+pub use model_run::{
+    epochs_from_hourly, initial_soil_profile, resolve_sidecar_binary, run_regional_colm,
+    run_single_point_colm, ColmHourlyOutputs, ColmRunMetadata, ColmRunRequest, InitialSoilProfile,
+    RegionalColmOutputs,
+};
+pub use nc_writer::{
+    write_point_forcing_nc, write_point_forcing_nc_with_meta, write_regional_forcing_nc_with_meta,
+};
+pub use noaa_gfs::{fetch_noaa_gfs_025, fetch_noaa_gfs_025_grid};
+pub use pipeline::{
+    build_forcing_filename, build_regional_forcing_filename, fetch_hourly_for_source,
+    fetch_regional_for_source, run_forecast_pipeline, source_file_slug, source_spatial_slug,
+    ForecastArtifacts, ForecastConfig,
+};
+pub use radiation::{calculate_forcing_step, ForcingStep};
+pub use region::{
+    decimate_polygon_lat_lon, parse_geojson_polygon_lat_lon, point_in_polygon, BoundingBox,
+    RegionalCellSeries, RegionalCellSummary, RegionalGridSpec, RegionalHourlyGrid, RegionalSummary,
+    SpatialDomainKind,
+};

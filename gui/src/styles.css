@@ -4159,3 +4159,105 @@ table input {
   vertical-align: middle;
   white-space: nowrap;
 }
+
+/* 模式选择页：双工作台入口（深色实时预警驾驶舱 vs 科研浅色主界面）。 */
+.mode-select-panel {
+  width: min(840px, 92vw);
+  padding: 28px;
+  text-align: left;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.1);
+}
+.mode-select-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 22px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.mode-select-logo {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+}
+.mode-select-heading {
+  margin: 0;
+  font-size: 1.35rem;
+  font-weight: 700;
+}
+.mode-select-sub {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.mode-select-cards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+}
+.mode-select-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--background);
+}
+.mode-select-card.is-forecast {
+  background: linear-gradient(155deg, #071324 0%, #0d213d 100%);
+  border-color: #1e3a5f;
+  color: #e6f0ff;
+}
+.mode-select-card.is-forecast .mode-select-desc {
+  color: #93b0d6;
+}
+.mode-select-badge {
+  align-self: flex-start;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: var(--elevated);
+  color: var(--muted);
+}
+.mode-select-card.is-forecast .mode-select-badge {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+.mode-select-big {
+  min-height: 92px;
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--foreground);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+}
+.mode-select-big.primary {
+  color: #fff;
+  background: linear-gradient(135deg, #0284c7, #0369a1);
+  border-color: rgba(56, 189, 248, 0.45);
+  box-shadow: 0 8px 22px rgba(2, 132, 199, 0.28);
+}
+.mode-select-big:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.mode-select-desc {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.86rem;
+  line-height: 1.58;
+}
+.mode-select-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}

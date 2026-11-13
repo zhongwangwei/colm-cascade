@@ -753,7 +753,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       );
       const answer = reasons.length
         ? askConfirm(
-            `${bilingual('现在关闭 CoLM Desktop？', 'Close CoLM Desktop now?')}\n\n${reasons.join('\n')}`,
+            `${bilingual('现在关闭 CoLM Disaster？', 'Close CoLM Disaster now?')}\n\n${reasons.join('\n')}`,
             {
               confirmLabel: bilingual('仍然关闭', 'Close anyway'),
               cancelLabel: bilingual('取消', 'Cancel'),

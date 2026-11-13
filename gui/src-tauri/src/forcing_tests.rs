@@ -320,3 +320,30 @@ fn an_existing_product_is_overwritten_only_on_request() {
     assert!(refuse_existing(&dst, Some(true)).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn forecast_utc_hour_stamp_and_slug_match_schema() {
+    assert_eq!(super::utc_hour_stamp_from_unix(0), "19700101T00Z");
+    assert_eq!(
+        super::utc_hour_stamp_from_unix(86_400 + 7 * 3_600 + 123),
+        "19700102T07Z"
+    );
+    // 1970(365) + 1971(365) + Jan(31) + Feb29 index(28) = 789 days since epoch -> 1972-02-29T18Z
+    assert_eq!(
+        super::utc_hour_stamp_from_unix(789 * 86_400 + 18 * 3_600),
+        "19720229T18Z"
+    );
+    assert_eq!(
+        super::forecast_source_file_slug("ecmwf_ifs025"),
+        "openmeteo-ifs"
+    );
+    assert_eq!(
+        super::forecast_source_spatial_slug("ecmwf_ifs025"),
+        "0.25deg"
+    );
+    assert_eq!(
+        super::forecast_source_file_slug("ecmwf_ifs_official"),
+        "ecmwf-ifs"
+    );
+    assert_eq!(super::forecast_source_spatial_slug("cma_cldas"), "0.05deg");
+}

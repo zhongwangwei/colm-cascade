@@ -2,9 +2,12 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Component, type ReactNode } from 'react';
 import App from './App';
+import ModeSelect from './components/ModeSelect';
 import { AppProvider } from './lib/app-state';
 import { BenchTasksProvider } from './lib/bench-task-context';
+import 'uplot/dist/uPlot.min.css';
 import './styles.css';
+import './features/forecast/forecast.css';
 import { normalizeBrowserLocale } from './lib/browser-locale';
 import { readStored } from './lib/storage';
 // Run before React loads any lazy chart module. Preserve valid browser locales.
@@ -31,7 +34,9 @@ createRoot(document.getElementById('root')!).render(
     <ErrorBoundary>
       <AppProvider>
         <BenchTasksProvider>
-          <App />
+          <ModeSelect>
+            <App />
+          </ModeSelect>
         </BenchTasksProvider>
       </AppProvider>
     </ErrorBoundary>

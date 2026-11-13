@@ -1,7 +1,7 @@
 # colm-history
 
 A NetCDF-free, append-only SQLite operation ledger. `History::open_default()` uses
-`CoLM-Desktop/history.sqlite3` under the OS application-data directory. Use
+`CoLM-Disaster/history.sqlite3` under the OS application-data directory. Use
 `History::open(path)` for explicit databases and `:memory:` for unit tests.
 CLI and GUI should both use `default_db_path()` (or the same explicitly selected
 path); do not substitute a different Tauri application-data root.

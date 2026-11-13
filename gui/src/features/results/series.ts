@@ -285,7 +285,7 @@ function markdownCell(value: unknown) {
     .replace(/\r\n|[\r\n]/g, '<br>');
 }
 const title = (en: boolean) =>
-  en ? 'CoLM Desktop Results Analysis Report' : 'CoLM Desktop 结果分析报告';
+  en ? 'CoLM Disaster Results Analysis Report' : 'CoLM Disaster 结果分析报告';
 function reportDetails(data: ResultReport) {
   return {
     conditions: data.conditions,

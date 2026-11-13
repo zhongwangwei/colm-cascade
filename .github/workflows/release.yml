@@ -377,7 +377,7 @@ jobs:
         shell: bash
         working-directory: gui/src-tauri
         run: |
-          app='target/release/bundle/macos/CoLM Desktop.app'
+          app='target/release/bundle/macos/CoLM Disaster.app'
           for p in $(cat ../../oracle/scripts/kernel-presets.config); do
             test -x "$app/Contents/Resources/kernels/$p/colm.x"
             test -f "$app/Contents/Resources/kernels/$p/manifest.json"
@@ -442,7 +442,7 @@ jobs:
           path: dist
       - uses: softprops/action-gh-release@v2
         with:
-          name: CoLM Desktop ${{ needs.prepare.outputs.tag }}
+          name: CoLM Disaster ${{ needs.prepare.outputs.tag }}
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ github.sha }}
           prerelease: ${{ needs.prepare.outputs.prerelease }}

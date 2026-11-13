@@ -1,4 +1,4 @@
-//! CoLM Desktop 的 Tauri 后端。
+//! CoLM Disaster (CoLM 灾害模拟系统) 的 Tauri 后端。
 //!
 //! **这个进程不链接 netcdf/hdf5。** 凡要读 NetCDF 的一律走 `colm-cli` sidecar ——
 //! 窗口进程不该为了画一条曲线把整个静态 HDF5 拖进来。实测各层的 netcdf 依赖
@@ -103,7 +103,7 @@ pub fn run() {
 
             let menu = Menu::default(app)?;
             let about =
-                MenuItem::with_id(app, "about-colm", "About CoLM Desktop", true, None::<&str>)?;
+                MenuItem::with_id(app, "about-colm", "About CoLM Disaster", true, None::<&str>)?;
 
             #[cfg(target_os = "macos")]
             let parent = menu
@@ -181,6 +181,9 @@ pub fn run() {
             probe_forcing_gaps,
             repair_forcing,
             download_era5land,
+            fetch_forecast,
+            run_forecast_analysis,
+            import_forecast_watershed,
             convert_forcing,
             configure_cbl_batch,
             configure_ozone_batch,
@@ -424,7 +427,7 @@ pub fn run() {
             live_runs::live_runs_swept,
         ])
         .build(tauri::generate_context!())
-        .expect("error building CoLM Desktop")
+        .expect("error building CoLM Disaster")
         .run(|app, event| match event {
             // ⌘Q 与关窗一样先问前端；`code` 不为空的是程序自己要退出（`app_close` 确认后），直接放行。
             tauri::RunEvent::ExitRequested { api, code, .. } => {

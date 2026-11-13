@@ -5,7 +5,7 @@
 resolver = "3"
 exclude = ["vendor/lopdf", "vendor/netcdf-src"]
 members = ["crates/colm-agent", "crates/colm-bench", "crates/colm-case", "crates/colm-model", "crates/colm-history",
-    "crates/colm-cli", "crates/colm-core", "crates/colm-forcing", "crates/colm-h5chunk", "crates/colm-hist", "crates/colm-hybrid", "crates/colm-init", "crates/colm-kernel", "crates/colm-lapack", "crates/colm-numeric", "crates/colm-namelist", "crates/colm-ncchar", "crates/colm-remote", "crates/colm-runtime", "crates/colm-schema", "crates/colm-spmd", "crates/colm-srfdata", "crates/colm-workspace", "oracle", "xtask"]
+    "crates/colm-cli", "crates/colm-core", "crates/colm-forcing", "crates/colm-h5chunk", "crates/colm-hist", "crates/colm-hybrid", "crates/colm-init", "crates/colm-kernel", "crates/colm-lapack", "crates/colm-numeric", "crates/colm-namelist", "crates/colm-ncchar", "crates/colm-remote", "crates/colm-runtime", "crates/colm-schema", "crates/colm-spmd", "crates/colm-srfdata", "crates/colm-workspace", "crates/colm-forecast", "oracle", "xtask"]
 
 [workspace.package]
 version = "0.3.0-beta.8"

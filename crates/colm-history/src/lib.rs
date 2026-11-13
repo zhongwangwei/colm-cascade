@@ -239,7 +239,7 @@ pub fn default_db_path() -> Result<PathBuf> {
             .or_else(|| env_path("HOME").map(|p| p.join(".local/share")))
             .context("no application data directory")?
     };
-    Ok(base.join("CoLM-Desktop/history.sqlite3"))
+    Ok(base.join("CoLM-Disaster/history.sqlite3"))
 }
 
 fn event_payload(event: &Event) -> Result<(Event, String)> {

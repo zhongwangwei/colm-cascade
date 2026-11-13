@@ -403,7 +403,7 @@ jobs:
           mkdir -p ../../kernels
           command -v cargo-tauri >/dev/null 2>&1 || cargo install tauri-cli --version '^2' --locked
           cargo tauri build --config tauri.bundle.conf.json --config tauri.bundle-smoke.conf.json
-          app='target/release/bundle/macos/CoLM Desktop.app'
+          app='target/release/bundle/macos/CoLM Disaster.app'
           test -x "$app/Contents/MacOS/colm-desktop-gui"
           # 这一行是重点。sidecar 曾经被找去 Contents/Resources/，那里只有图标，
           # 而开发机上仓库的 target/ 产物永远兜得住，所以本地跑不出问题。

@@ -954,6 +954,108 @@ export const commandContract = {
       "rust_type": "Option<String>"
     }
   },
+  "fetch_forecast": {
+    "dst": {
+      "required": true,
+      "rust_type": "String"
+    },
+    "siteName": {
+      "required": true,
+      "rust_type": "String"
+    },
+    "latitude": {
+      "required": true,
+      "rust_type": "f64"
+    },
+    "longitude": {
+      "required": true,
+      "rust_type": "f64"
+    },
+    "pastDays": {
+      "required": false,
+      "rust_type": "Option<u32>"
+    },
+    "forecastDays": {
+      "required": false,
+      "rust_type": "Option<u32>"
+    }
+  },
+  "run_forecast_analysis": {
+    "dst": {
+      "required": true,
+      "rust_type": "String"
+    },
+    "siteName": {
+      "required": true,
+      "rust_type": "String"
+    },
+    "latitude": {
+      "required": true,
+      "rust_type": "f64"
+    },
+    "longitude": {
+      "required": true,
+      "rust_type": "f64"
+    },
+    "pastDays": {
+      "required": false,
+      "rust_type": "Option<u32>"
+    },
+    "forecastDays": {
+      "required": false,
+      "rust_type": "Option<u32>"
+    },
+    "sourceId": {
+      "required": false,
+      "rust_type": "Option<String>"
+    },
+    "sourceLabel": {
+      "required": false,
+      "rust_type": "Option<String>"
+    },
+    "landtype": {
+      "required": false,
+      "rust_type": "Option<i32>"
+    },
+    "initMode": {
+      "required": false,
+      "rust_type": "Option<String>"
+    },
+    "restartPath": {
+      "required": false,
+      "rust_type": "Option<String>"
+    },
+    "physicsOverrides": {
+      "required": false,
+      "rust_type": "Option<std::collections::BTreeMap<String, String>>"
+    },
+    "spatialMode": {
+      "required": false,
+      "rust_type": "Option<String>"
+    },
+    "bbox": {
+      "required": false,
+      "rust_type": "Option<Vec<f64>>"
+    },
+    "polygon": {
+      "required": false,
+      "rust_type": "Option<Vec<Vec<f64>>>"
+    },
+    "gridStepDeg": {
+      "required": false,
+      "rust_type": "Option<f64>"
+    },
+    "hydroCoupled": {
+      "required": false,
+      "rust_type": "Option<bool>"
+    }
+  },
+  "import_forecast_watershed": {
+    "path": {
+      "required": true,
+      "rust_type": "String"
+    }
+  },
   "history_list": {
     "filter": {
       "required": false,

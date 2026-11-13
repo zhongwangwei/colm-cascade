@@ -313,10 +313,18 @@ usage:
                            [--era5 FILE_OR_DIR] [--min-overlap N] [--json 1]
                            # 写一份带逐时 QC 的修复中间文件，原文件不动
   colm-cli era5land-download <dst-dir> --lat LAT --lon LON --start YYYY-MM-DD --end YYYY-MM-DD
-                           # 用本机 Python cdsapi 和 ~/.cdsapirc 下载对应 0.1° 格点
+                           # 用纯 Rust CDS REST 客户端和 ~/.cdsapirc 下载对应 0.1° 格点
+  colm-cli forecast-fetch <dst-file> --site NAME [--lat LAT --lon LON | --bbox S,W,N,E | --shp BASIN.shp | --geojson BASIN.geojson]
+                           [--past-days D] [--forecast-days D] [--source-id ID] [--source-label LABEL] [--json 1]
+                           # 拉取气象预报强迫并输出诊断前兆指标 JSON
+  colm-cli forecast-parse-boundary <file.shp|file.geojson> [--max-vertices N] [--json 1]
+                           # 解析流域边界文件（ESRI SHP+PRJ 或 GeoJSON），返回抽稀后边界多边形与外接框 JSON
 ";
 
 fn main() -> Result<()> {
+    if std::env::var_os("HDF5_USE_FILE_LOCKING").is_none() {
+        std::env::set_var("HDF5_USE_FILE_LOCKING", "FALSE");
+    }
     if let Some(code) = colm_remote::auth::run_askpass_if_requested() {
         std::process::exit(code);
     }
@@ -1146,6 +1154,137 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 println!("wrote {}", dst.display());
                 print_repair_summary(&summary, false)?;
             }
+        }
+        "forecast-fetch" => {
+            let run_model = matches!(
+                opts.get("--run-model").as_deref(),
+                Some("1" | "true" | "TRUE")
+            );
+            let hydro_coupled = matches!(
+                opts.get("--hydro-coupled").as_deref(),
+                Some("1" | "true" | "TRUE")
+            );
+            let case_dir = opts.get("--case-dir").map(PathBuf::from);
+            let landtype = opts
+                .get("--landtype")
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(10);
+            let init_mode = opts
+                .get("--init-mode")
+                .unwrap_or_else(|| "warm_spinup".to_string());
+            let restart_path = opts.get("--restart-path").map(PathBuf::from);
+            let physics_overrides: std::collections::BTreeMap<String, String> = opts
+                .get("--physics-json")
+                .map(|raw| {
+                    serde_json::from_str(&raw).context("Invalid JSON passed to --physics-json")
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let shp_path = opts.get("--shp").map(PathBuf::from);
+            let geojson_path = opts.get("--geojson").map(PathBuf::from);
+            let poly_json = opts.get("--polygon-json");
+            let boundary_sources = usize::from(poly_json.is_some())
+                + usize::from(shp_path.is_some())
+                + usize::from(geojson_path.is_some());
+            if boundary_sources > 1 {
+                bail!("Pass at most one of --polygon-json, --shp, or --geojson");
+            }
+            let polygon: Option<Vec<[f64; 2]>> = if let Some(raw) = poly_json {
+                Some(serde_json::from_str(&raw).context(
+                    "Invalid JSON passed to --polygon-json (expected [[lat, lon], ...])",
+                )?)
+            } else if let Some(ref path) = shp_path {
+                Some(parse_forecast_boundary_file(path, 160)?.0)
+            } else if let Some(ref path) = geojson_path {
+                Some(parse_forecast_boundary_file(path, 160)?.0)
+            } else {
+                None
+            };
+            let spatial_mode = opts.get("--spatial-mode").unwrap_or_else(|| {
+                if polygon.is_some() {
+                    "watershed".to_string()
+                } else {
+                    "point".to_string()
+                }
+            });
+            if (shp_path.is_some() || geojson_path.is_some()) && spatial_mode == "point" {
+                bail!("--shp / --geojson cannot be combined with --spatial-mode point");
+            }
+            let bbox: Option<[f64; 4]> = opts
+                .get("--bbox")
+                .map(|raw| {
+                    let parts: Vec<f64> = raw
+                        .split(',')
+                        .map(|s| s.trim().parse::<f64>())
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .context("--bbox must be 4 comma-separated floats: south,west,north,east")?;
+                    if parts.len() != 4 {
+                        bail!("--bbox requires exactly 4 comma-separated values: south,west,north,east");
+                    }
+                    Ok([parts[0], parts[1], parts[2], parts[3]])
+                })
+                .transpose()?;
+            let grid_step_deg = opts
+                .get("--grid-step")
+                .map(|s| s.parse::<f64>().context("--grid-step must be a number"))
+                .transpose()?;
+
+            let (lat, lon) = match (opts.get("--lat"), opts.get("--lon")) {
+                (Some(la), Some(lo)) => (
+                    la.parse::<f64>().context("--lat must be a finite number")?,
+                    lo.parse::<f64>().context("--lon must be a finite number")?,
+                ),
+                _ => {
+                    if let Some([s, w, n, e]) = bbox {
+                        (0.5 * (s + n), 0.5 * (w + e))
+                    } else if let Some(ref poly) = polygon {
+                        let bb = colm_forecast::BoundingBox::from_polygon(poly)?;
+                        bb.center()
+                    } else {
+                        bail!("forecast-fetch requires --lat/--lon, --bbox, --shp, --geojson, or --polygon-json");
+                    }
+                }
+            };
+            cmd_forecast_fetch(
+                &opts.positional_at(0, "a NetCDF destination file path")?,
+                opts.get("--site").unwrap_or_else(|| "Site".to_string()),
+                lat,
+                lon,
+                opts.get("--past-days")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(5),
+                opts.get("--forecast-days")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(14),
+                opts.get("--source-id")
+                    .unwrap_or_else(|| "ecmwf_ifs025".to_string()),
+                opts.get("--source-label")
+                    .unwrap_or_else(|| "ECMWF IFS 0.25° (Open-Meteo)".to_string()),
+                run_model,
+                case_dir.as_deref(),
+                landtype,
+                &init_mode,
+                restart_path.as_deref(),
+                &physics_overrides,
+                &spatial_mode,
+                bbox,
+                grid_step_deg,
+                polygon,
+                hydro_coupled,
+                opts.get("--json").is_some(),
+            )?;
+        }
+        "forecast-parse-boundary" => {
+            let max_vertices = opts
+                .get("--max-vertices")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(160)
+                .clamp(3, 512);
+            cmd_forecast_parse_boundary(
+                &opts.positional_at(0, "a watershed boundary file (.shp or .geojson/.json)")?,
+                max_vertices,
+                opts.get("--json").is_some(),
+            )?;
         }
         "era5land-download" => {
             cmd_era5land_download(
@@ -8058,108 +8197,10 @@ fn cmd_era5land_download(
     start: &str,
     end: &str,
 ) -> Result<()> {
-    if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
-        bail!("ERA5-Land point is outside the valid latitude/longitude range");
-    }
-    let start_date = parse_date(start)?;
-    let end_date = parse_date(end)?;
-    if start_date > end_date {
-        bail!("ERA5-Land start date {start} is after end date {end}");
-    }
-    require_cds_api_config()?;
-    std::fs::create_dir_all(destination)
-        .with_context(|| format!("cannot create {}", destination.display()))?;
-    let script = destination.join("download_era5land.py");
-    std::fs::write(&script, ERA5LAND_DOWNLOADER)
-        .with_context(|| format!("cannot write {}", script.display()))?;
-
-    let (python, python_args) = python_candidates(cfg!(windows))
-        .into_iter()
-        .find(|(program, prefix)| {
-            std::process::Command::new(program)
-                .args(*prefix)
-                .arg("-c")
-                .arg("import cdsapi")
-                .status()
-                .is_ok_and(|status| status.success())
-        })
-        .context(
-            "Python cdsapi is unavailable. Install it with `python -m pip install cdsapi`, \
-             configure ~/.cdsapirc, and accept the ERA5-Land dataset terms in CDS",
-        )?;
-    let grid_lat = (latitude * 10.0).round() / 10.0;
-    let grid_lon = (longitude * 10.0).round() / 10.0;
-    let point_cache = destination.join(colm_forcing::era5_point_cache_name(grid_lat, grid_lon));
-    let output = std::process::Command::new(python)
-        .args(python_args)
-        .arg(&script)
-        .arg(point_cache)
-        .arg(format!("{grid_lat:.1}"))
-        .arg(format!("{grid_lon:.1}"))
-        .arg(start)
-        .arg(end)
-        .output()
-        .with_context(|| format!("cannot launch {python}"))?;
-    if !output.status.success() {
-        bail!(
-            "ERA5-Land download failed. Check ~/.cdsapirc and accept the dataset terms at \
-             https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land-timeseries\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    print!("{}", String::from_utf8_lossy(&output.stdout));
+    let _ = parse_date(start)?;
+    let _ = parse_date(end)?;
+    colm_forecast::download_era5land_timeseries(destination, latitude, longitude, start, end)?;
     Ok(())
-}
-
-fn python_candidates(windows: bool) -> Vec<(&'static str, &'static [&'static str])> {
-    if windows {
-        vec![("py", &["-3"]), ("python", &[]), ("python3", &[])]
-    } else {
-        vec![("python3", &[]), ("python", &[])]
-    }
-}
-
-fn require_cds_api_config() -> Result<()> {
-    let variables = if cfg!(windows) {
-        ["USERPROFILE", "HOME"]
-    } else {
-        ["HOME", "USERPROFILE"]
-    };
-    let home = variables
-        .into_iter()
-        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
-        .context("无法确定用户主目录，不能查找 ~/.cdsapirc")?;
-    require_cds_api_config_at(&PathBuf::from(home).join(".cdsapirc"))
-}
-
-fn require_cds_api_config_at(path: &Path) -> Result<()> {
-    let metadata = std::fs::metadata(path).with_context(|| cds_api_config_help(path))?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        bail!(cds_api_config_help(path));
-    }
-    std::fs::File::open(path).with_context(|| cds_api_config_help(path))?;
-    Ok(())
-}
-
-fn cds_api_config_help(path: &Path) -> String {
-    let install = if cfg!(windows) {
-        "py -m pip install cdsapi"
-    } else {
-        "python -m pip install cdsapi"
-    };
-    format!(
-        "没有找到可用的 CDS API 配置：{}\n\
-         请按以下步骤配置：\n\
-         1. 登录 https://cds.climate.copernicus.eu/how-to-api\n\
-         2. 将该页面提供的配置内容原样保存到 {}\n\
-         3. 运行 `{install}` 安装客户端\n\
-         4. 打开 https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land-timeseries 并接受数据许可\n\
-         5. 返回 CoLM Desktop，再次点击 ERA5-Land 下载。\n\
-         软件只检查该文件是否存在、非空且可读，不会显示或上传其中的凭据。",
-        path.display(),
-        path.display()
-    )
 }
 
 #[cfg(test)]
@@ -8172,181 +8213,37 @@ mod era5land_download_tests {
             "colm-cdsapi-missing-{}-.cdsapirc",
             std::process::id()
         ));
-        let message = require_cds_api_config_at(&path).unwrap_err().to_string();
-        let install = if cfg!(windows) {
-            "py -m pip install cdsapi"
-        } else {
-            "python -m pip install cdsapi"
-        };
+        let message = colm_forecast::load_cds_api_config_at(&path)
+            .unwrap_err()
+            .to_string();
         for expected in [
             path.to_string_lossy().as_ref(),
             "https://cds.climate.copernicus.eu/how-to-api",
-            install,
-            "reanalysis-era5-land",
-            "不会显示或上传",
+            "reanalysis-era5-land-timeseries",
+            "纯 Rust",
         ] {
             assert!(
                 message.contains(expected),
                 "missing {expected:?}: {message}"
             );
         }
+        assert!(!message.contains("pip install cdsapi"));
     }
 
     #[test]
-    fn point_download_uses_one_long_timeseries_request() {
-        assert!(ERA5LAND_DOWNLOADER.contains("reanalysis-era5-land-timeseries"));
-        assert!(
-            ERA5LAND_DOWNLOADER.contains(r#""date": [f"{start.isoformat()}/{end.isoformat()}"]"#)
-        );
-        assert!(!ERA5LAND_DOWNLOADER.contains("for (year, month)"));
-        assert!(ERA5LAND_DOWNLOADER.contains("saved_start <= start and saved_end >= end"));
-        assert!(ERA5LAND_DOWNLOADER.contains("fcntl.flock"));
-        assert!(ERA5LAND_DOWNLOADER.contains("msvcrt.locking"));
-        assert!(ERA5LAND_DOWNLOADER.contains("errno.EACCES, errno.EAGAIN"));
-        assert!(!ERA5LAND_DOWNLOADER.contains("21600"));
-    }
-
-    #[test]
-    fn windows_python_launcher_is_supported() {
-        assert!(python_candidates(true).contains(&("py", &["-3"])));
+    fn cli_rejects_invalid_date_order_before_network() {
+        let err = cmd_era5land_download(
+            Path::new("unused"),
+            41.79,
+            115.75,
+            "2026-05-10",
+            "2026-05-01",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("after end date"));
     }
 }
-
-const ERA5LAND_DOWNLOADER: &str = r#"#!/usr/bin/env python3
-import json
-import errno
-import os
-import shutil
-import sys
-import time
-from datetime import date, timedelta
-from pathlib import Path
-from zipfile import ZipFile, is_zipfile
-
-import cdsapi
-
-cache = Path(sys.argv[1])
-lat = float(sys.argv[2])
-lon = float(sys.argv[3])
-start = date.fromisoformat(sys.argv[4]) - timedelta(days=1)
-end = date.fromisoformat(sys.argv[5]) + timedelta(days=1)
-
-variables = [
-    "2m_temperature",
-    "2m_dewpoint_temperature",
-    "surface_pressure",
-    "total_precipitation",
-    "10m_u_component_of_wind",
-    "10m_v_component_of_wind",
-    "surface_solar_radiation_downwards",
-    "surface_thermal_radiation_downwards",
-]
-
-cache.mkdir(parents=True, exist_ok=True)
-key = f"era5land_timeseries_{start.isoformat()}_{end.isoformat()}"
-manifest_path = cache / f"{key}.json"
-request = {
-    "variable": variables,
-    "location": {"longitude": lon, "latitude": lat},
-    "date": [f"{start.isoformat()}/{end.isoformat()}"],
-    "data_format": "netcdf",
-}
-
-def cached_files_cover_request():
-    for candidate in cache.glob("era5land_timeseries_*.json"):
-        try:
-            manifest = json.loads(candidate.read_text(encoding="utf-8"))
-            saved = manifest.get("request", {})
-            saved_dates = saved.get("date", [])
-            if (saved.get("variable") != variables
-                    or saved.get("location") != request["location"]
-                    or len(saved_dates) != 1):
-                continue
-            saved_start, saved_end = map(date.fromisoformat, saved_dates[0].split("/"))
-            files = [cache / name for name in manifest.get("files", [])]
-            if saved_start <= start and saved_end >= end and files \
-                    and all(path.stat().st_size > 0 for path in files):
-                return files
-        except (AttributeError, FileNotFoundError, OSError, TypeError, ValueError):
-            continue
-    return []
-
-if cached_files_cover_request():
-    print(f"cached {cache}", flush=True)
-    print(f"ERA5-Land cache ready: {cache}")
-    raise SystemExit(0)
-
-# One point cache has one writer. OS advisory locks are released automatically
-# when a downloader exits or crashes, so a long CDS queue can never be mistaken
-# for a stale writer and two processes cannot install the same cache together.
-lock = cache / ".download.lock"
-lock_handle = lock.open("a+b")
-lock_handle.seek(0, os.SEEK_END)
-if lock_handle.tell() == 0:
-    lock_handle.write(b"0")
-    lock_handle.flush()
-while True:
-    try:
-        lock_handle.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        break
-    except OSError as error:
-        if error.errno not in (errno.EACCES, errno.EAGAIN):
-            raise
-        print("another ERA5-Land request is writing this shared point cache; waiting…", flush=True)
-        time.sleep(2)
-
-download = cache / f".{key}.{os.getpid()}.download"
-created = []
-try:
-    if cached_files_cover_request():
-        print(f"cached {cache}", flush=True)
-        raise SystemExit(0)
-    print(f"submitting {lat:.1f}, {lon:.1f}: {start} to {end}; CDS may queue the request", flush=True)
-    cdsapi.Client().retrieve("reanalysis-era5-land-timeseries", request).download(str(download))
-    if is_zipfile(download):
-        with ZipFile(download) as archive:
-            members = [member for member in archive.infolist()
-                       if not member.is_dir() and Path(member.filename).suffix.lower() == ".nc"]
-            if not members:
-                raise RuntimeError("ERA5-Land response contains no NetCDF file")
-            for index, member in enumerate(members):
-                target = cache / f"{key}_{index:02d}_{Path(member.filename).name}"
-                part = target.with_suffix(target.suffix + ".part")
-                with archive.open(member) as source, part.open("wb") as destination:
-                    shutil.copyfileobj(source, destination)
-                part.replace(target)
-                created.append(target)
-    else:
-        target = cache / f"{key}.nc"
-        download.replace(target)
-        created.append(target)
-    if not created or any(path.stat().st_size == 0 for path in created):
-        raise RuntimeError("ERA5-Land download produced an empty NetCDF file")
-    manifest = {
-        "dataset": "reanalysis-era5-land-timeseries",
-        "request": request,
-        "files": [path.name for path in created],
-    }
-    temporary_manifest = manifest_path.with_suffix(".json.part")
-    temporary_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    temporary_manifest.replace(manifest_path)
-    print(f"ERA5-Land cache ready: {cache}")
-finally:
-    if download.exists():
-        download.unlink()
-    lock_handle.seek(0)
-    if os.name == "nt":
-        msvcrt.locking(lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
-    else:
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
-    lock_handle.close()
-"#;
 
 /// 删掉一个算例已有的 history 文件，返回删了几个。
 ///
@@ -8947,5 +8844,288 @@ mod option_boundary_tests {
         );
         assert!(Opts::parse(&args(&["--directive"])).is_err());
         assert!(Opts::parse(&args(&["--root", "--host", "server"])).is_err());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_forecast_fetch(
+    destination: &Path,
+    site_name: String,
+    latitude: f64,
+    longitude: f64,
+    past_days: u32,
+    forecast_days: u32,
+    source_id: String,
+    source_label: String,
+    run_model: bool,
+    case_dir: Option<&Path>,
+    landtype: i32,
+    init_mode: &str,
+    restart_path: Option<&Path>,
+    physics_overrides: &std::collections::BTreeMap<String, String>,
+    spatial_mode: &str,
+    bbox_opt: Option<[f64; 4]>,
+    grid_step_deg: Option<f64>,
+    polygon_opt: Option<Vec<[f64; 2]>>,
+    hydro_coupled: bool,
+    json_mode: bool,
+) -> Result<()> {
+    let domain_kind = colm_forecast::SpatialDomainKind::parse(spatial_mode)?;
+    if domain_kind != colm_forecast::SpatialDomainKind::Point {
+        let bbox = match (bbox_opt, polygon_opt.as_ref()) {
+            (Some([s, w, n, e]), _) => colm_forecast::BoundingBox::validated(s, w, n, e)?,
+            (None, Some(poly)) => colm_forecast::BoundingBox::from_polygon(poly)?,
+            (None, None) => {
+                bail!("Regional/watershed forecast mode requires --bbox south,west,north,east")
+            }
+        };
+        let grid_spec =
+            colm_forecast::RegionalGridSpec::build(domain_kind, bbox, grid_step_deg, polygon_opt)?;
+        if !json_mode {
+            println!(
+                "[*] Fetching regional forecast ({}, {}x{}, {} active cells, step {:.2}°) from '{}'...",
+                domain_kind.as_str(),
+                grid_spec.ny(),
+                grid_spec.nx(),
+                grid_spec.active_count(),
+                grid_spec.step_deg,
+                source_id
+            );
+        }
+        let (grid, source_attr, history_attr) = colm_forecast::fetch_regional_for_source(
+            &source_id,
+            &grid_spec,
+            past_days,
+            forecast_days,
+        )?;
+        colm_forecast::write_regional_forcing_nc_with_meta(
+            &grid,
+            destination,
+            source_attr,
+            history_attr,
+        )?;
+
+        let regional_colm = if run_model {
+            let default_case = destination
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("colm_regional_case");
+            let resolved_case = case_dir.unwrap_or(&default_case);
+            if !json_mode {
+                println!(
+                    "[*] Running parallel regional CoLM-rs across {} active grid cells (IGBP={})...",
+                    grid.spec.active_count(),
+                    landtype
+                );
+            }
+            let mean_hourly = grid.domain_mean_hourly()?;
+            let expected_epochs = colm_forecast::epochs_from_hourly(&mean_hourly);
+            let sidecar_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(PathBuf::from));
+            Some(colm_forecast::run_regional_colm(
+                resolved_case,
+                &site_name,
+                &grid,
+                landtype,
+                &expected_epochs,
+                init_mode,
+                physics_overrides,
+                restart_path,
+                sidecar_dir.as_deref(),
+                source_attr,
+                history_attr,
+            )?)
+        } else {
+            None
+        };
+
+        let report = colm_forecast::build_regional_forecast_report_with_options(
+            &grid,
+            &site_name,
+            &source_id,
+            &source_label,
+            past_days,
+            forecast_days,
+            &destination.display().to_string(),
+            regional_colm.as_ref(),
+            hydro_coupled,
+        )?;
+        if json_mode {
+            println!("{}", serde_json::to_string(&report)?);
+        } else {
+            println!("wrote regional {}", destination.display());
+        }
+        return Ok(());
+    }
+
+    if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+        bail!("Point is outside valid latitude/longitude range");
+    }
+    if !json_mode {
+        println!("[*] Fetching forecast source '{source_id}'...");
+    }
+    let (hourly, source_attr, history_attr) = colm_forecast::fetch_hourly_for_source(
+        &source_id,
+        latitude,
+        longitude,
+        past_days,
+        forecast_days,
+    )?;
+    if !json_mode {
+        println!(
+            "[+] Got {} hourly records, writing NetCDF to {}...",
+            hourly.time.len(),
+            destination.display()
+        );
+    }
+    colm_forecast::write_point_forcing_nc_with_meta(
+        &hourly,
+        latitude as f32,
+        longitude as f32,
+        destination,
+        source_attr,
+        history_attr,
+    )?;
+
+    let colm_outputs = if run_model {
+        let default_case = destination
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("colm_case");
+        let resolved_case = case_dir.unwrap_or(&default_case);
+        if !json_mode {
+            println!(
+                "[*] Running CoLM-rs single-point pipeline in {} (IGBP={})...",
+                resolved_case.display(),
+                landtype
+            );
+        }
+        let expected_epochs = colm_forecast::epochs_from_hourly(&hourly);
+        let initial_soil = colm_forecast::initial_soil_profile(&hourly);
+        let sidecar_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from));
+        Some(colm_forecast::run_single_point_colm(
+            &colm_forecast::ColmRunRequest {
+                case_dir: resolved_case,
+                site_name: &site_name,
+                latitude,
+                longitude,
+                elevation_m: hourly.elevation_m,
+                landtype,
+                forcing_nc: destination,
+                expected_epochs_s: &expected_epochs,
+                init_mode,
+                physics_overrides,
+                initial_soil: Some(initial_soil),
+                restart_path,
+                sidecar_dir: sidecar_dir.as_deref(),
+            },
+        )?)
+    } else {
+        None
+    };
+
+    let mut report = colm_forecast::build_forecast_report_with_model(
+        &hourly,
+        &site_name,
+        &source_id,
+        &source_label,
+        latitude,
+        longitude,
+        past_days,
+        forecast_days,
+        &destination.display().to_string(),
+        colm_outputs.as_ref(),
+    )?;
+    if hydro_coupled {
+        colm_forecast::apply_point_hydro_coupling(&mut report);
+    }
+    if json_mode {
+        println!("{}", serde_json::to_string(&report)?);
+    } else {
+        println!("wrote {}", destination.display());
+    }
+    Ok(())
+}
+
+fn parse_forecast_boundary_file(
+    path: &Path,
+    max_vertices: usize,
+) -> Result<(Vec<[f64; 2]>, colm_forecast::BoundingBox, &'static str)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let (poly, fmt) = if ext == "shp" {
+        let domain = colm_srfdata::shapefile::PolygonDomain::read(path)
+            .with_context(|| format!("Failed to parse ESRI Shapefile {}", path.display()))?;
+        (domain.largest_outer_ring_lat_lon(max_vertices)?, "shp")
+    } else if matches!(ext.as_str(), "geojson" | "json") {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("Cannot read GeoJSON file {}", path.display()))?;
+        (
+            colm_forecast::parse_geojson_polygon_lat_lon(&raw, max_vertices)?,
+            "geojson",
+        )
+    } else {
+        bail!(
+            "Unsupported watershed boundary extension for {} (expected .shp, .geojson, or .json)",
+            path.display()
+        );
+    };
+    let bbox = colm_forecast::BoundingBox::from_polygon(&poly)?;
+    Ok((poly, bbox, fmt))
+}
+
+fn cmd_forecast_parse_boundary(path: &Path, max_vertices: usize, json_mode: bool) -> Result<()> {
+    let (polygon, bbox, source_format) = parse_forecast_boundary_file(path, max_vertices)?;
+    if json_mode {
+        let payload = serde_json::json!({
+            "polygon": polygon,
+            "bbox": [bbox.south, bbox.west, bbox.north, bbox.east],
+            "vertex_count": polygon.len(),
+            "source_format": source_format,
+            "file_name": path.file_name().and_then(|s| s.to_str()).unwrap_or("boundary"),
+        });
+        println!("{}", serde_json::to_string(&payload)?);
+    } else {
+        println!(
+            "parsed {} boundary ({} vertices, bbox=[{:.3}, {:.3}, {:.3}, {:.3}])",
+            source_format,
+            polygon.len(),
+            bbox.south,
+            bbox.west,
+            bbox.north,
+            bbox.east
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod forecast_boundary_cli_tests {
+    use super::*;
+
+    #[test]
+    fn parses_geojson_boundary_file_to_polygon_and_bbox() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("colm-cli-gj-{nonce}.geojson"));
+        std::fs::write(
+            &path,
+            r#"{"type":"Feature","properties":{"name":"ZhouquBasin"},"geometry":{"type":"Polygon","coordinates":[[[104.0,33.2],[104.8,33.2],[104.8,33.9],[104.0,33.9],[104.0,33.2]]]}}"#,
+        )
+        .unwrap();
+        let (poly, bbox, fmt) = parse_forecast_boundary_file(&path, 160).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(fmt, "geojson");
+        assert_eq!(poly.len(), 4);
+        assert!((bbox.south - 33.2).abs() < 1e-9);
+        assert!((bbox.east - 104.8).abs() < 1e-9);
     }
 }

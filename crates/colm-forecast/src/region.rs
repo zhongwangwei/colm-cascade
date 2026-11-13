@@ -1,0 +1,833 @@
+//! Regional & watershed spatial domain modeling, adaptive grid construction,
+//! point-in-polygon catchment masking, and spatial hazard aggregation.
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::client::HourlyData;
+
+const EARTH_RADIUS_KM: f64 = 6371.0088;
+const DEFAULT_MAX_CELLS: usize = 36;
+const HARD_MAX_CELLS: usize = 64;
+
+/// Supported spatial domain geometries for forecast execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpatialDomainKind {
+    Point,
+    Bbox,
+    Watershed,
+}
+
+impl SpatialDomainKind {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "point" | "site" => Ok(Self::Point),
+            "bbox" | "box" | "grid" | "region" => Ok(Self::Bbox),
+            "watershed" | "catchment" | "basin" => Ok(Self::Watershed),
+            other => {
+                bail!("Invalid spatial mode '{other}'; expected 'point', 'bbox', or 'watershed'")
+            }
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Point => "point",
+            Self::Bbox => "bbox",
+            Self::Watershed => "watershed",
+        }
+    }
+}
+
+/// Geographic bounding box in WGS84 degrees `[south, west, north, east]`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BoundingBox {
+    pub south: f64,
+    pub west: f64,
+    pub north: f64,
+    pub east: f64,
+}
+
+impl BoundingBox {
+    pub fn validated(south: f64, west: f64, north: f64, east: f64) -> Result<Self> {
+        if ![south, west, north, east].into_iter().all(f64::is_finite) {
+            bail!("Bounding box contains non-finite coordinates");
+        }
+        if south < -90.0 || north > 90.0 || south >= north {
+            bail!("Invalid latitude bounds [{south}, {north}]; require -90 <= south < north <= 90");
+        }
+        if west < -180.0 || east > 180.0 || west >= east {
+            bail!("Invalid longitude bounds [{west}, {east}]; require -180 <= west < east <= 180");
+        }
+        let dlat = north - south;
+        let dlon = east - west;
+        if dlat < 0.05 || dlon < 0.05 {
+            bail!("Bounding box span ({dlat:.3} deg x {dlon:.3} deg) must be at least 0.05 deg");
+        }
+        Ok(Self {
+            south,
+            west,
+            north,
+            east,
+        })
+    }
+
+    /// Derive a validated bounding box covering a polygon `[lat, lon][]`.
+    pub fn from_polygon(poly: &[[f64; 2]]) -> Result<Self> {
+        if poly.len() < 3 {
+            bail!("Watershed polygon requires at least 3 vertices");
+        }
+        let mut south = f64::INFINITY;
+        let mut north = f64::NEG_INFINITY;
+        let mut west = f64::INFINITY;
+        let mut east = f64::NEG_INFINITY;
+        for &[lat, lon] in poly {
+            if !lat.is_finite() || !lon.is_finite() {
+                bail!("Watershed polygon contains non-finite coordinate");
+            }
+            south = south.min(lat);
+            north = north.max(lat);
+            west = west.min(lon);
+            east = east.max(lon);
+        }
+        Self::validated(south, west, north, east)
+    }
+
+    pub fn center(self) -> (f64, f64) {
+        (
+            0.5 * (self.south + self.north),
+            0.5 * (self.west + self.east),
+        )
+    }
+
+    pub fn approx_area_km2(self) -> f64 {
+        let dlon_rad = (self.east - self.west).to_radians();
+        let sin_diff = (self.north.to_radians().sin() - self.south.to_radians().sin()).abs();
+        EARTH_RADIUS_KM * EARTH_RADIUS_KM * dlon_rad * sin_diff
+    }
+}
+
+fn point_on_segment(py: f64, px: f64, ay: f64, ax: f64, by: f64, bx: f64) -> bool {
+    const EPS: f64 = 1e-9;
+    let cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    let len = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+    if cross.abs() > EPS * len.max(1.0) {
+        return false;
+    }
+    py >= ay.min(by) - EPS
+        && py <= ay.max(by) + EPS
+        && px >= ax.min(bx) - EPS
+        && px <= ax.max(bx) + EPS
+}
+
+/// Ray-casting point-in-polygon check (inclusive of boundary edges/vertices) where polygon vertices are `[lat, lon]`.
+pub fn point_in_polygon(lat: f64, lon: f64, poly: &[[f64; 2]]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (yi, xi) = (poly[i][0], poly[i][1]);
+        let (yj, xj) = (poly[j][0], poly[j][1]);
+        if point_on_segment(lat, lon, yi, xi, yj, xj) {
+            return true;
+        }
+        let crosses_lat = (yi > lat) != (yj > lat);
+        if crosses_lat {
+            let x_intersect = (xj - xi) * (lat - yi) / (yj - yi) + xi;
+            if lon < x_intersect {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Decimate a polygon ring `[[lat, lon], ...]` uniformly to at most `max_vertices` (>= 3).
+pub fn decimate_polygon_lat_lon(ring: &[[f64; 2]], max_vertices: usize) -> Vec<[f64; 2]> {
+    let cap = max_vertices.max(3);
+    if ring.len() <= cap {
+        return ring.to_vec();
+    }
+    let mut out = Vec::with_capacity(cap);
+    for i in 0..cap {
+        let idx = (i * ring.len()) / cap;
+        out.push(ring[idx]);
+    }
+    out
+}
+
+fn ring_area_deg2(poly: &[[f64; 2]]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..poly.len() {
+        let [lat_a, lon_a] = poly[i];
+        let [lat_b, lon_b] = poly[(i + 1) % poly.len()];
+        sum += lon_a * lat_b - lon_b * lat_a;
+    }
+    (sum * 0.5).abs()
+}
+
+fn parse_geojson_ring(ring_val: &Value) -> Option<Vec<[f64; 2]>> {
+    let arr = ring_val.as_array()?;
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let pair = item.as_array()?;
+        let lon = pair.first()?.as_f64()?;
+        let lat = pair.get(1)?.as_f64()?;
+        if !lat.is_finite()
+            || !lon.is_finite()
+            || !(-90.0..=90.0).contains(&lat)
+            || !(-180.0..=180.0).contains(&lon)
+        {
+            continue;
+        }
+        if let Some(prev) = pts.last() {
+            if (prev[0] - lat).abs() < 1e-9 && (prev[1] - lon).abs() < 1e-9 {
+                continue;
+            }
+        }
+        pts.push([lat, lon]);
+    }
+    if pts.len() >= 4 {
+        if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+            if (first[0] - last[0]).abs() < 1e-9 && (first[1] - last[1]).abs() < 1e-9 {
+                pts.pop();
+            }
+        }
+    }
+    if pts.len() >= 3 {
+        Some(pts)
+    } else {
+        None
+    }
+}
+
+fn collect_geojson_outer_rings(node: &Value, out: &mut Vec<Vec<[f64; 2]>>) {
+    let Some(kind) = node.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match kind {
+        "FeatureCollection" => {
+            if let Some(features) = node.get("features").and_then(Value::as_array) {
+                for feat in features {
+                    collect_geojson_outer_rings(feat, out);
+                }
+            }
+        }
+        "Feature" => {
+            if let Some(geom) = node.get("geometry") {
+                collect_geojson_outer_rings(geom, out);
+            }
+        }
+        "GeometryCollection" => {
+            if let Some(geoms) = node.get("geometries").and_then(Value::as_array) {
+                for geom in geoms {
+                    collect_geojson_outer_rings(geom, out);
+                }
+            }
+        }
+        "Polygon" => {
+            if let Some(outer) = node
+                .get("coordinates")
+                .and_then(Value::as_array)
+                .and_then(|rings| rings.first())
+                .and_then(parse_geojson_ring)
+            {
+                out.push(outer);
+            }
+        }
+        "MultiPolygon" => {
+            if let Some(polys) = node.get("coordinates").and_then(Value::as_array) {
+                for poly in polys {
+                    if let Some(outer) = poly
+                        .as_array()
+                        .and_then(|rings| rings.first())
+                        .and_then(parse_geojson_ring)
+                    {
+                        out.push(outer);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract the largest Polygon outer ring from a GeoJSON `Polygon`, `MultiPolygon`,
+/// `Feature`, or `FeatureCollection` as `[lat, lon]` WGS84 coordinates.
+pub fn parse_geojson_polygon_lat_lon(json_str: &str, max_vertices: usize) -> Result<Vec<[f64; 2]>> {
+    let root: Value = serde_json::from_str(json_str).context("Invalid GeoJSON payload")?;
+    let mut rings = Vec::new();
+    collect_geojson_outer_rings(&root, &mut rings);
+    let best = rings
+        .into_iter()
+        .max_by(|a, b| ring_area_deg2(a).total_cmp(&ring_area_deg2(b)))
+        .context("GeoJSON contains no valid Polygon or MultiPolygon outer ring")?;
+    BoundingBox::from_polygon(&best)?;
+    Ok(decimate_polygon_lat_lon(&best, max_vertices))
+}
+
+/// Regular lat-lon evaluation mesh covering a regional bounding box or masked watershed.
+#[derive(Debug, Clone)]
+pub struct RegionalGridSpec {
+    pub mode: SpatialDomainKind,
+    pub bbox: BoundingBox,
+    pub step_deg: f64,
+    pub lats: Vec<f64>,
+    pub lons: Vec<f64>,
+    /// Row-major (`iy * nx + ix`) active-cell mask (`true` = simulated land/catchment cell).
+    pub active_mask: Vec<bool>,
+    pub polygon: Vec<[f64; 2]>,
+}
+
+fn round_grid_coord(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
+fn build_axis(min_v: f64, max_v: f64, step: f64) -> Vec<f64> {
+    let span = (max_v - min_v).max(0.0);
+    let count = ((span / step).floor() as usize) + 1;
+    let n = count.clamp(1, 32);
+    if n == 1 {
+        return vec![round_grid_coord(0.5 * (min_v + max_v))];
+    }
+    // Distribute evenly if bbox isn't an exact multiple of step, anchored inside bbox.
+    let actual_step = span / ((n - 1) as f64);
+    (0..n)
+        .map(|i| round_grid_coord(min_v + (i as f64) * actual_step))
+        .collect()
+}
+
+impl RegionalGridSpec {
+    /// Construct an evaluation mesh cleanly quantized around NWP 0.25 deg grid increments.
+    pub fn build(
+        mode: SpatialDomainKind,
+        bbox: BoundingBox,
+        requested_step_deg: Option<f64>,
+        polygon: Option<Vec<[f64; 2]>>,
+    ) -> Result<Self> {
+        if mode == SpatialDomainKind::Point {
+            bail!("RegionalGridSpec::build requires bbox or watershed mode");
+        }
+        let poly = polygon.unwrap_or_default();
+        if mode == SpatialDomainKind::Watershed && poly.len() < 3 {
+            bail!("Watershed spatial mode requires a polygon with at least 3 vertices");
+        }
+
+        let candidates = [0.25_f64, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0];
+        let mut chosen_step = if let Some(req) = requested_step_deg {
+            if !req.is_finite() || req < 0.05 {
+                bail!("Requested grid step must be >= 0.05 deg");
+            }
+            req
+        } else {
+            let mut picked = *candidates.last().unwrap();
+            for &c in &candidates {
+                let ny = (((bbox.north - bbox.south) / c).floor() as usize) + 1;
+                let nx = (((bbox.east - bbox.west) / c).floor() as usize) + 1;
+                if ny * nx <= DEFAULT_MAX_CELLS {
+                    picked = c;
+                    break;
+                }
+            }
+            picked
+        };
+
+        let mut lats = build_axis(bbox.south, bbox.north, chosen_step);
+        let mut lons = build_axis(bbox.west, bbox.east, chosen_step);
+
+        // Enforce hard safety cap so interactive browser/desktop runs remain bounded.
+        while lats.len() * lons.len() > HARD_MAX_CELLS {
+            chosen_step *= 1.5;
+            lats = build_axis(bbox.south, bbox.north, chosen_step);
+            lons = build_axis(bbox.west, bbox.east, chosen_step);
+        }
+
+        let ny = lats.len();
+        let nx = lons.len();
+        let mut active_mask = Vec::with_capacity(ny * nx);
+
+        if mode == SpatialDomainKind::Watershed {
+            for &lat in &lats {
+                for &lon in &lons {
+                    active_mask.push(point_in_polygon(lat, lon, &poly));
+                }
+            }
+            // Guarantee at least one active cell inside very thin/narrow catchments
+            if !active_mask.iter().any(|&v| v) {
+                let (c_lat, c_lon) = if !poly.is_empty() {
+                    let n = poly.len() as f64;
+                    (
+                        poly.iter().map(|p| p[0]).sum::<f64>() / n,
+                        poly.iter().map(|p| p[1]).sum::<f64>() / n,
+                    )
+                } else {
+                    bbox.center()
+                };
+                let mut best_idx = 0usize;
+                let mut best_d2 = f64::INFINITY;
+                for (iy, &lat) in lats.iter().enumerate() {
+                    for (ix, &lon) in lons.iter().enumerate() {
+                        let d2 = (lat - c_lat).powi(2) + (lon - c_lon).powi(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_idx = iy * nx + ix;
+                        }
+                    }
+                }
+                if !active_mask.is_empty() {
+                    active_mask[best_idx] = true;
+                }
+            }
+        } else {
+            active_mask.resize(ny * nx, true);
+        }
+
+        Ok(Self {
+            mode,
+            bbox,
+            step_deg: round_grid_coord(chosen_step),
+            lats,
+            lons,
+            active_mask,
+            polygon: poly,
+        })
+    }
+
+    pub fn ny(&self) -> usize {
+        self.lats.len()
+    }
+
+    pub fn nx(&self) -> usize {
+        self.lons.len()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active_mask.iter().filter(|&&v| v).count()
+    }
+
+    /// Ordered `(iy, ix, lat, lon)` tuples for all active cells.
+    pub fn active_cells(&self) -> Vec<(usize, usize, f64, f64)> {
+        let nx = self.nx();
+        let mut out = Vec::with_capacity(self.active_count());
+        for (iy, &lat) in self.lats.iter().enumerate() {
+            for (ix, &lon) in self.lons.iter().enumerate() {
+                if self.active_mask[iy * nx + ix] {
+                    out.push((iy, ix, lat, lon));
+                }
+            }
+        }
+        out
+    }
+
+    /// Cosine-latitude weighted active domain area in km^2.
+    pub fn active_area_km2(&self) -> f64 {
+        let total = (self.ny() * self.nx()).max(1) as f64;
+        let active = self.active_count() as f64;
+        self.bbox.approx_area_km2() * (active / total)
+    }
+}
+
+/// Complete NWP forcing grid across all `(iy, ix)` cells (`Some` iff `active_mask[iy*nx + ix]`).
+#[derive(Debug, Clone)]
+pub struct RegionalHourlyGrid {
+    pub spec: RegionalGridSpec,
+    /// Row-major `ny * nx`.
+    pub cell_data: Vec<Option<HourlyData>>,
+}
+
+fn mean_opt_slice(
+    series_list: &[(&HourlyData, f64)],
+    get: impl Fn(&HourlyData) -> &[Option<f64>],
+    t: usize,
+) -> Option<f64> {
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for &(h, w) in series_list {
+        if let Some(Some(v)) = get(h).get(t) {
+            if v.is_finite() {
+                num += w * v;
+                den += w;
+            }
+        }
+    }
+    if den > 0.0 {
+        Some(num / den)
+    } else {
+        None
+    }
+}
+
+fn mean_opt_scalar(
+    series_list: &[(&HourlyData, f64)],
+    get: impl Fn(&HourlyData) -> Option<f64>,
+) -> Option<f64> {
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for &(h, w) in series_list {
+        if let Some(v) = get(h).filter(|x| x.is_finite()) {
+            num += w * v;
+            den += w;
+        }
+    }
+    if den > 0.0 {
+        Some((num / den * 10.0).round() / 10.0)
+    } else {
+        None
+    }
+}
+
+impl RegionalHourlyGrid {
+    pub fn from_active_series(
+        spec: RegionalGridSpec,
+        active_series: Vec<HourlyData>,
+    ) -> Result<Self> {
+        let expected = spec.active_count();
+        if active_series.len() != expected {
+            bail!(
+                "Expected {expected} active regional cell series, got {}",
+                active_series.len()
+            );
+        }
+        let mut iter = active_series.into_iter();
+        let mut cell_data = Vec::with_capacity(spec.ny() * spec.nx());
+        for &active in &spec.active_mask {
+            if active {
+                cell_data.push(iter.next());
+            } else {
+                cell_data.push(None);
+            }
+        }
+        Ok(Self { spec, cell_data })
+    }
+
+    /// Area (`cos(lat)`) weighted mean hourly series across all active cells.
+    pub fn domain_mean_hourly(&self) -> Result<HourlyData> {
+        let nx = self.nx();
+        let mut weighted: Vec<(&HourlyData, f64)> = Vec::new();
+        for (idx, cell) in self.cell_data.iter().enumerate() {
+            if let Some(h) = cell.as_ref() {
+                let iy = idx / nx;
+                let w = self.spec.lats[iy].to_radians().cos().abs().max(0.1);
+                weighted.push((h, w));
+            }
+        }
+        if weighted.is_empty() {
+            bail!("Cannot compute domain mean from empty active grid");
+        }
+        let template = weighted[0].0;
+        let n_t = template.time.len();
+        let mut out = HourlyData {
+            time: template.time.clone(),
+            elevation_m: None,
+            ensemble_member_count: weighted
+                .iter()
+                .filter_map(|(h, _)| h.ensemble_member_count)
+                .max(),
+            t0_index_hint: template.t0_index_hint,
+            ..Default::default()
+        };
+
+        let mut elev_num = 0.0;
+        let mut elev_den = 0.0;
+        for &(h, w) in &weighted {
+            if let Some(el) = h.elevation_m.filter(|v| v.is_finite()) {
+                elev_num += w * el;
+                elev_den += w;
+            }
+        }
+        if elev_den > 0.0 {
+            out.elevation_m = Some(elev_num / elev_den);
+        }
+
+        for t in 0..n_t {
+            out.temperature_2m
+                .push(mean_opt_slice(&weighted, |h| &h.temperature_2m, t));
+            out.dew_point_2m
+                .push(mean_opt_slice(&weighted, |h| &h.dew_point_2m, t));
+            out.surface_pressure
+                .push(mean_opt_slice(&weighted, |h| &h.surface_pressure, t));
+            out.precipitation
+                .push(mean_opt_slice(&weighted, |h| &h.precipitation, t));
+            out.wind_speed_10m
+                .push(mean_opt_slice(&weighted, |h| &h.wind_speed_10m, t));
+            out.shortwave_radiation
+                .push(mean_opt_slice(&weighted, |h| &h.shortwave_radiation, t));
+            out.cloud_cover
+                .push(mean_opt_slice(&weighted, |h| &h.cloud_cover, t));
+            out.longwave_radiation
+                .push(mean_opt_slice(&weighted, |h| &h.longwave_radiation, t));
+            out.soil_temperature_0_to_7cm.push(mean_opt_slice(
+                &weighted,
+                |h| &h.soil_temperature_0_to_7cm,
+                t,
+            ));
+            out.soil_temperature_7_to_28cm.push(mean_opt_slice(
+                &weighted,
+                |h| &h.soil_temperature_7_to_28cm,
+                t,
+            ));
+            out.soil_temperature_28_to_100cm.push(mean_opt_slice(
+                &weighted,
+                |h| &h.soil_temperature_28_to_100cm,
+                t,
+            ));
+            out.soil_moisture_0_to_7cm.push(mean_opt_slice(
+                &weighted,
+                |h| &h.soil_moisture_0_to_7cm,
+                t,
+            ));
+            out.soil_moisture_7_to_28cm.push(mean_opt_slice(
+                &weighted,
+                |h| &h.soil_moisture_7_to_28cm,
+                t,
+            ));
+            out.soil_moisture_28_to_100cm.push(mean_opt_slice(
+                &weighted,
+                |h| &h.soil_moisture_28_to_100cm,
+                t,
+            ));
+            out.snow_depth
+                .push(mean_opt_slice(&weighted, |h| &h.snow_depth, t));
+            if out.ensemble_member_count.is_some() {
+                out.precip_p10
+                    .push(mean_opt_slice(&weighted, |h| &h.precip_p10, t));
+                out.precip_p50
+                    .push(mean_opt_slice(&weighted, |h| &h.precip_p50, t));
+                out.precip_p90
+                    .push(mean_opt_slice(&weighted, |h| &h.precip_p90, t));
+                out.temp_p10
+                    .push(mean_opt_slice(&weighted, |h| &h.temp_p10, t));
+                out.temp_p90
+                    .push(mean_opt_slice(&weighted, |h| &h.temp_p90, t));
+                out.precip_prob_ge3_pct.push(mean_opt_slice(
+                    &weighted,
+                    |h| &h.precip_prob_ge3_pct,
+                    t,
+                ));
+                out.precip_prob_ge10_pct.push(mean_opt_slice(
+                    &weighted,
+                    |h| &h.precip_prob_ge10_pct,
+                    t,
+                ));
+            }
+        }
+
+        if let (Some(q10), Some(q50), Some(q90)) = (
+            mean_opt_scalar(&weighted, |h| h.total_precip_quantiles_mm.map(|v| v.0)),
+            mean_opt_scalar(&weighted, |h| h.total_precip_quantiles_mm.map(|v| v.1)),
+            mean_opt_scalar(&weighted, |h| h.total_precip_quantiles_mm.map(|v| v.2)),
+        ) {
+            out.total_precip_quantiles_mm = Some((q10, q50, q90));
+        }
+        out.prob_24h_ge25_pct = mean_opt_scalar(&weighted, |h| h.prob_24h_ge25_pct);
+        out.prob_24h_ge50_pct = mean_opt_scalar(&weighted, |h| h.prob_24h_ge50_pct);
+
+        Ok(out)
+    }
+
+    pub fn ny(&self) -> usize {
+        self.spec.ny()
+    }
+
+    pub fn nx(&self) -> usize {
+        self.spec.nx()
+    }
+}
+
+/// Compact hourly hydro-meteorological response trajectory for an individual active grid cell.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegionalCellSeries {
+    pub precip_mm_h: Vec<f64>,
+    pub runoff_mm_h: Vec<f64>,
+    pub soil_sat_pct: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routed_discharge_m3s: Vec<f64>,
+}
+
+/// Per-cell physical and multi-hazard diagnostic summary for spatial choropleth & hotspot tables.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegionalCellSummary {
+    pub iy: usize,
+    pub ix: usize,
+    pub lat: f64,
+    pub lon: f64,
+    pub elevation_m: Option<f64>,
+    pub forecast_precip_total_mm: f64,
+    pub max_precip_1h_mm: f64,
+    pub colm_runoff_total_mm: f64,
+    pub colm_runoff_peak_mm_h: f64,
+    pub soil_sat_peak_pct: f64,
+    pub colm_scv_peak_mm: f64,
+    pub overall_level: String,
+    pub overall_score: f64,
+    pub flood_score: f64,
+    pub landslide_score: f64,
+    pub snowmelt_score: f64,
+    pub drought_score: f64,
+    #[serde(default)]
+    pub slope_deg: f64,
+    #[serde(default)]
+    pub drainage_area_km2: f64,
+    #[serde(default)]
+    pub routed_discharge_peak_m3s: f64,
+    #[serde(default)]
+    pub slope_fos_min: f64,
+    #[serde(default)]
+    pub flow_to_iy: Option<usize>,
+    #[serde(default)]
+    pub flow_to_ix: Option<usize>,
+    #[serde(default)]
+    pub ensemble_precip_p10_mm: Option<f64>,
+    #[serde(default)]
+    pub ensemble_precip_p50_mm: Option<f64>,
+    #[serde(default)]
+    pub ensemble_precip_p90_mm: Option<f64>,
+    #[serde(default)]
+    pub prob_24h_ge25_pct: Option<f64>,
+    #[serde(default)]
+    pub prob_24h_ge50_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_series: Option<RegionalCellSeries>,
+}
+
+/// Spatial domain diagnostics and cell-level hazard summary attached to regional reports.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegionalSummary {
+    pub spatial_mode: String,
+    /// `[south, west, north, east]`
+    pub bbox: [f64; 4],
+    pub step_deg: f64,
+    pub ny: usize,
+    pub nx: usize,
+    pub active_cells: usize,
+    pub area_km2: f64,
+    pub area_at_risk_pct: f64,
+    pub hotspot_lat: f64,
+    pub hotspot_lon: f64,
+    pub hotspot_level: String,
+    pub hotspot_score: f64,
+    #[serde(default)]
+    pub polygon: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub hydro_coupled: bool,
+    #[serde(default)]
+    pub outlet_lat: Option<f64>,
+    #[serde(default)]
+    pub outlet_lon: Option<f64>,
+    #[serde(default)]
+    pub outlet_discharge_peak_m3s: f64,
+    #[serde(default)]
+    pub min_slope_fos: Option<f64>,
+    #[serde(default)]
+    pub max_prob_24h_ge25_pct: Option<f64>,
+    #[serde(default)]
+    pub max_prob_24h_ge50_pct: Option<f64>,
+    pub cells: Vec<RegionalCellSummary>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_adaptive_grid_for_large_bbox_and_native_025_for_basin() {
+        let small = BoundingBox::validated(28.5, 115.75, 29.5, 116.75).unwrap();
+        let grid_small =
+            RegionalGridSpec::build(SpatialDomainKind::Bbox, small, None, None).unwrap();
+        assert_eq!(grid_small.step_deg, 0.25);
+        assert_eq!(grid_small.ny(), 5);
+        assert_eq!(grid_small.nx(), 5);
+        assert_eq!(grid_small.active_count(), 25);
+
+        let large = BoundingBox::validated(25.0, 110.0, 31.0, 118.0).unwrap();
+        let grid_large =
+            RegionalGridSpec::build(SpatialDomainKind::Bbox, large, None, None).unwrap();
+        assert!(grid_large.ny() * grid_large.nx() <= HARD_MAX_CELLS);
+        assert!(grid_large.step_deg >= 0.75);
+    }
+
+    #[test]
+    fn masks_watershed_polygon_and_computes_area_weighted_mean() {
+        let poly = vec![[29.0, 116.0], [29.0, 116.8], [29.8, 116.8], [29.8, 116.0]];
+        assert!(point_in_polygon(29.0, 116.0, &poly));
+        assert!(point_in_polygon(29.0, 116.4, &poly));
+        assert!(point_in_polygon(29.8, 116.8, &poly));
+        assert!(!point_in_polygon(28.75, 115.75, &poly));
+
+        let bbox = BoundingBox::validated(28.75, 115.75, 30.0, 117.0).unwrap();
+        let spec =
+            RegionalGridSpec::build(SpatialDomainKind::Watershed, bbox, Some(0.25), Some(poly))
+                .unwrap();
+        assert!(spec.active_count() > 0);
+        assert!(spec.active_count() < spec.ny() * spec.nx());
+
+        let n_active = spec.active_count();
+        let mut active_series = Vec::with_capacity(n_active);
+        for i in 0..n_active {
+            active_series.push(HourlyData {
+                time: vec!["2026-11-13T00:00".to_string()],
+                temperature_2m: vec![Some(10.0 + (i as f64))],
+                dew_point_2m: vec![Some(5.0)],
+                surface_pressure: vec![Some(1005.0)],
+                precipitation: vec![Some(2.0)],
+                wind_speed_10m: vec![Some(3.0)],
+                shortwave_radiation: vec![Some(150.0)],
+                cloud_cover: vec![Some(50.0)],
+                elevation_m: Some(120.0),
+                ..Default::default()
+            });
+        }
+        let grid = RegionalHourlyGrid::from_active_series(spec, active_series).unwrap();
+        let mean = grid.domain_mean_hourly().unwrap();
+        assert_eq!(mean.time.len(), 1);
+        assert!(mean.temperature_2m[0].unwrap() > 10.0);
+        assert!((mean.precipitation[0].unwrap() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_geojson_feature_collection_selects_largest_polygon_and_decimates() {
+        let gj = r#"{
+          "type": "FeatureCollection",
+          "features": [
+            {
+              "type": "Feature",
+              "properties": { "name": "SmallIsland" },
+              "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[104.0, 33.0], [104.2, 33.0], [104.2, 33.2], [104.0, 33.2], [104.0, 33.0]]]
+              }
+            },
+            {
+              "type": "Feature",
+              "properties": { "name": "MainBasin" },
+              "geometry": {
+                "type": "MultiPolygon",
+                "coordinates": [
+                  [[[104.0, 33.0], [105.0, 33.0], [105.0, 34.0], [104.5, 34.2], [104.0, 34.0], [104.0, 33.0]]]
+                ]
+              }
+            }
+          ]
+        }"#;
+        let ring = parse_geojson_polygon_lat_lon(gj, 16).unwrap();
+        assert_eq!(ring.len(), 5);
+        assert!((ring[0][0] - 33.0).abs() < 1e-9);
+        assert!((ring[0][1] - 104.0).abs() < 1e-9);
+        let dec = parse_geojson_polygon_lat_lon(gj, 4).unwrap();
+        assert_eq!(dec.len(), 4);
+
+        let err =
+            parse_geojson_polygon_lat_lon(r#"{"type":"Point","coordinates":[104.0,33.0]}"#, 16)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("no valid Polygon"), "{err}");
+    }
+}

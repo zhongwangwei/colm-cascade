@@ -148,7 +148,7 @@ export function ShellNavigation({
       <div className="sidebar-bottom">
         <nav className="sidebar-links">{navigation.slice(6).map(navButton)}</nav>
         <div className="app-version" title={betaNote(language === 'en')}>
-          <span>CoLM Desktop</span>
+          <span>CoLM Disaster</span>
           <span>v{appManifest.version}</span>
           <span className="beta-badge">{tr('测试版', 'Beta')}</span>
         </div>
@@ -214,7 +214,7 @@ export function AppShell({
         <header className="app-toolbar" aria-label={tr('窗口操作', 'Window actions')}>
           <div className="brand">
             <img src="assets/colm-icon.png" alt="" />
-            <strong>CoLM Desktop</strong>
+            <strong>CoLM Disaster</strong>
           </div>
           <div className="toolbar-actions">
             <Button
@@ -398,7 +398,7 @@ export default function App() {
   };
   const toggleAssistant = () => update({ assistantOpen: !state.assistantOpen });
   usePageContract({
-    title: 'CoLM Desktop',
+    title: 'CoLM Disaster',
     step: state.route,
     scope: 'shell',
     fields: [],

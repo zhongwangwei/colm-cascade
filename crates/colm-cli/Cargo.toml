@@ -28,6 +28,7 @@ colm-remote = { path = "../colm-remote" }
 colm-bench = { path = "../colm-bench" }
 # 开发工作区（ws-*）：助手改源码、编译、测试、对照、登记实验内核。
 colm-workspace = { path = "../colm-workspace" }
+colm-forecast = { path = "../colm-forecast" }
 anyhow.workspace = true
 # forcing-probe 要读猜到的槽位变量各自的 `units` 属性——colm-forcing
 # 已经把 static netcdf + HDF5 拉进了这颗二进制（forcing-convert 那条路

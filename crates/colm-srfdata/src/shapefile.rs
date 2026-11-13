@@ -97,6 +97,60 @@ impl PolygonDomain {
         self.bounds
     }
 
+    /// Extract the largest outer shell as `[lat, lon]` WGS84 coordinates, removing
+    /// duplicate closing vertices and decimating down to at most `max_vertices`.
+    pub fn largest_outer_ring_lat_lon(&self, max_vertices: usize) -> Result<Vec<[f64; 2]>> {
+        let mut best_ring: Option<(&Vec<Point>, f64)> = None;
+        for rings in &self.records {
+            for ring in rings {
+                if ring.len() < 3 {
+                    continue;
+                }
+                let area = signed_area(ring).abs();
+                if best_ring
+                    .map(|(_, best_area)| area > best_area)
+                    .unwrap_or(true)
+                {
+                    best_ring = Some((ring, area));
+                }
+            }
+        }
+        let (ring, _) = best_ring.context("shapefile contains no valid polygon ring")?;
+        let mut pts: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
+        for pt in ring {
+            if !pt.x.is_finite() || !pt.y.is_finite() {
+                continue;
+            }
+            let coord = [pt.y, pt.x];
+            if let Some(prev) = pts.last() {
+                if (prev[0] - coord[0]).abs() < 1e-9 && (prev[1] - coord[1]).abs() < 1e-9 {
+                    continue;
+                }
+            }
+            pts.push(coord);
+        }
+        if pts.len() >= 4 {
+            if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+                if (first[0] - last[0]).abs() < 1e-9 && (first[1] - last[1]).abs() < 1e-9 {
+                    pts.pop();
+                }
+            }
+        }
+        if pts.len() < 3 {
+            bail!("shapefile polygon ring collapsed to fewer than 3 distinct vertices");
+        }
+        let cap = max_vertices.max(3);
+        if pts.len() <= cap {
+            return Ok(pts);
+        }
+        let mut sampled = Vec::with_capacity(cap);
+        for i in 0..cap {
+            let idx = (i * pts.len()) / cap;
+            sampled.push(pts[idx]);
+        }
+        Ok(sampled)
+    }
+
     /// ESRI 同一 record 内多 ring 用奇偶规则表达 shell/hole；
     /// 多 record 取 union。点在任一 ring 边界上时视为域内。
     pub fn contains(&self, lon: f64, lat: f64) -> bool {
@@ -486,6 +540,14 @@ mod tests {
         assert_eq!(mesh.window.nlon, 4);
         assert_eq!(mesh.window.nlat, 4);
         assert_eq!(mesh.summary().unwrap().active_cells, 12);
+
+        let outer_ring = domain.largest_outer_ring_lat_lon(32).unwrap();
+        assert_eq!(outer_ring.len(), 4);
+        assert!(outer_ring
+            .iter()
+            .all(|&[lat, lon]| (lat.abs() - 2.0).abs() < 1e-9 && (lon.abs() - 2.0).abs() < 1e-9));
+        let decimated = domain.largest_outer_ring_lat_lon(3).unwrap();
+        assert_eq!(decimated.len(), 3);
     }
 
     #[test]

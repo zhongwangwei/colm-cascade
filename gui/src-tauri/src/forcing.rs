@@ -866,3 +866,297 @@ pub fn configure_ozone_batch(
 #[cfg(test)]
 #[path = "forcing_tests.rs"]
 mod forcing_tests;
+
+#[tauri::command]
+pub async fn fetch_forecast(
+    dst: String,
+    site_name: String,
+    latitude: f64,
+    longitude: f64,
+    past_days: Option<u32>,
+    forecast_days: Option<u32>,
+) -> Result<String, String> {
+    let args = vec![
+        "forecast-fetch".into(),
+        dst.clone(),
+        "--site".into(),
+        site_name,
+        "--lat".into(),
+        latitude.to_string(),
+        "--lon".into(),
+        longitude.to_string(),
+        "--past-days".into(),
+        past_days.unwrap_or(5).to_string(),
+        "--forecast-days".into(),
+        forecast_days.unwrap_or(14).to_string(),
+    ];
+    crate::sidecar::capture_preparation_async(args)
+        .await
+        .map_err(|error| format!("预报数据拉取与转换异常：{error}"))?;
+    Ok(dst)
+}
+
+fn utc_hour_stamp_from_unix(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let hour = (secs % 86_400) / 3_600;
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}{m:02}{d:02}T{hour:02}Z")
+}
+
+fn forecast_source_file_slug(source_id: &str) -> &str {
+    match source_id.trim() {
+        "ecmwf_ifs025" => "openmeteo-ifs",
+        "ecmwf_ifs_official" => "ecmwf-ifs",
+        "ecmwf_ifs_ens" => "ecmwf-ifs-ens",
+        "noaa_gfs" => "noaa-gfs",
+        "ecmwf_aifs" | "ecmwf_aifs025" => "ecmwf-aifs",
+        "cma_gfs" => "cma-gfs",
+        "cma_cldas" => "cma-cldas",
+        "multi_model" => "multi-model",
+        _ => "openmeteo-ifs",
+    }
+}
+
+fn forecast_source_spatial_slug(source_id: &str) -> &str {
+    match source_id.trim() {
+        "cma_gfs" => "0.125deg",
+        "cma_cldas" => "0.05deg",
+        "multi_model" => "hybrid",
+        _ => "0.25deg",
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_forecast_analysis(
+    dst: String,
+    site_name: String,
+    latitude: f64,
+    longitude: f64,
+    past_days: Option<u32>,
+    forecast_days: Option<u32>,
+    source_id: Option<String>,
+    source_label: Option<String>,
+    landtype: Option<i32>,
+    init_mode: Option<String>,
+    restart_path: Option<String>,
+    physics_overrides: Option<std::collections::BTreeMap<String, String>>,
+    spatial_mode: Option<String>,
+    bbox: Option<Vec<f64>>,
+    polygon: Option<Vec<Vec<f64>>>,
+    grid_step_deg: Option<f64>,
+    hydro_coupled: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let src_id = source_id.unwrap_or_else(|| "ecmwf_ifs025".to_string());
+    let past = past_days.unwrap_or(5);
+    let forward = forecast_days.unwrap_or(14);
+    let mode_str = spatial_mode.unwrap_or_else(|| "point".to_string());
+    let is_regional = mode_str == "bbox" || mode_str == "watershed";
+    let base_runs_dir = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("CoLM-disaster-runs");
+    let slug: String = site_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('_');
+    let safe_slug = if slug.is_empty() {
+        format!("site_{:.2}_{:.2}", latitude.abs(), longitude.abs()).replace('.', "_")
+    } else {
+        slug.chars().take(48).collect()
+    };
+    let case_dir = base_runs_dir.join(&safe_slug);
+
+    let dst_path = {
+        let trimmed = dst.trim();
+        let raw = std::path::Path::new(trimmed);
+        if trimmed.is_empty() {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let init_stamp = utc_hour_stamp_from_unix(now_secs);
+            let src_slug = forecast_source_file_slug(&src_id);
+
+            if is_regional && bbox.as_ref().map(|b| b.len() == 4).unwrap_or(false) {
+                let b = bbox.as_ref().unwrap();
+                let (s, w, n, e) = (b[0], b[1], b[2], b[3]);
+                let s_tok = if s < 0.0 {
+                    format!("{:.2}S", s.abs())
+                } else {
+                    format!("{:.2}N", s.abs())
+                };
+                let n_tok = if n < 0.0 {
+                    format!("{:.2}S", n.abs())
+                } else {
+                    format!("{:.2}N", n.abs())
+                };
+                let w_tok = if w < 0.0 {
+                    format!("{:.2}W", w.abs())
+                } else {
+                    format!("{:.2}E", w.abs())
+                };
+                let e_tok = if e < 0.0 {
+                    format!("{:.2}W", e.abs())
+                } else {
+                    format!("{:.2}E", e.abs())
+                };
+                let step_val = grid_step_deg.unwrap_or(0.25);
+                let mode_slug = format!("{}-{:.2}deg", mode_str, step_val);
+                case_dir.join("forcing").join(format!(
+                    "{safe_slug}_{s_tok}-{n_tok}_{w_tok}-{e_tok}_{src_slug}_{mode_slug}_1h_init{init_stamp}_p{past}d_f{forward}d_forcing.nc",
+                ))
+            } else {
+                let lat_tok = if latitude < 0.0 {
+                    format!("{:.2}S", latitude.abs())
+                } else {
+                    format!("{:.2}N", latitude.abs())
+                };
+                let lon_tok = if longitude < 0.0 {
+                    format!("{:.2}W", longitude.abs())
+                } else {
+                    format!("{:.2}E", longitude.abs())
+                };
+                let res_slug = forecast_source_spatial_slug(&src_id);
+                case_dir.join("forcing").join(format!(
+                    "{safe_slug}_{lat_tok}_{lon_tok}_{src_slug}_{res_slug}_1h_init{init_stamp}_p{past}d_f{forward}d_forcing.nc",
+                ))
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("~/") {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join(rest)
+        } else if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            case_dir.join(raw)
+        }
+    };
+    if let Some(parent) = dst_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let mut args = vec![
+        "forecast-fetch".into(),
+        dst_path.display().to_string(),
+        "--site".into(),
+        site_name,
+        "--lat".into(),
+        latitude.to_string(),
+        "--lon".into(),
+        longitude.to_string(),
+        "--past-days".into(),
+        past.to_string(),
+        "--forecast-days".into(),
+        forward.to_string(),
+        "--source-id".into(),
+        src_id,
+        "--source-label".into(),
+        source_label.unwrap_or_else(|| "ECMWF IFS 0.25° (Open-Meteo)".to_string()),
+        "--run-model".into(),
+        "1".into(),
+        "--case-dir".into(),
+        case_dir.display().to_string(),
+        "--landtype".into(),
+        landtype.unwrap_or(10).clamp(1, 17).to_string(),
+        "--init-mode".into(),
+        init_mode.unwrap_or_else(|| "warm_spinup".to_string()),
+        "--spatial-mode".into(),
+        mode_str.clone(),
+        "--json".into(),
+        "1".into(),
+    ];
+    if let Some(b) = bbox {
+        if b.len() == 4 {
+            args.push("--bbox".into());
+            args.push(format!("{},{},{},{}", b[0], b[1], b[2], b[3]));
+        }
+    }
+    if let Some(step) = grid_step_deg {
+        args.push("--grid-step".into());
+        args.push(step.to_string());
+    }
+    if let Some(poly) = polygon {
+        if !poly.is_empty() {
+            let encoded = serde_json::to_string(&poly)
+                .map_err(|error| format!("流域多边形数据序列化失败：{error}"))?;
+            args.push("--polygon-json".into());
+            args.push(encoded);
+        }
+    }
+    if let Some(raw_rst) = restart_path {
+        let trimmed_rst = raw_rst.trim();
+        if !trimmed_rst.is_empty() {
+            let expanded = if let Some(rest) = trimmed_rst.strip_prefix("~/") {
+                std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(rest)
+                    .display()
+                    .to_string()
+            } else {
+                trimmed_rst.to_string()
+            };
+            args.push("--restart-path".into());
+            args.push(expanded);
+        }
+    }
+    if let Some(overrides) = physics_overrides {
+        if !overrides.is_empty() {
+            let encoded = serde_json::to_string(&overrides)
+                .map_err(|error| format!("物理方案覆盖参数序列化失败：{error}"))?;
+            args.push("--physics-json".into());
+            args.push(encoded);
+        }
+    }
+
+    if hydro_coupled.unwrap_or(false) {
+        args.push("--hydro-coupled".into());
+        args.push("1".into());
+    }
+
+    let json = crate::sidecar::capture_preparation_async(args)
+        .await
+        .map_err(|error| format!("实时预报拉取与 CoLM-rs 运行异常：{error}"))?;
+    serde_json::from_str(&json)
+        .map_err(|error| format!("colm-cli forecast-fetch 输出解析失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn import_forecast_watershed(path: String) -> Result<serde_json::Value, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("请选择有效的流域边界文件（.shp / .geojson / .json）。".into());
+    }
+    let args = vec![
+        "forecast-parse-boundary".into(),
+        trimmed.into(),
+        "--max-vertices".into(),
+        "160".into(),
+        "--json".into(),
+        "1".into(),
+    ];
+    let json = crate::sidecar::capture_preparation_async(args)
+        .await
+        .map_err(|error| format!("流域边界解析失败：{error}"))?;
+    serde_json::from_str(&json)
+        .map_err(|error| format!("colm-cli forecast-parse-boundary 输出解析失败：{error}"))
+}

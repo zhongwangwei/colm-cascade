@@ -95,7 +95,7 @@ fn validate_date(s: &str) -> Result<()> {
     let y: u32 = s.get(..4).context("date")?.parse()?;
     let m: usize = s.get(5..7).context("date")?.parse()?;
     let d: u32 = s.get(8..).context("date")?.parse()?;
-    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let leap = y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
     let days = [
         31,
         if leap { 29 } else { 28 },

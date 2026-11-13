@@ -581,7 +581,7 @@ pub fn encode_f64s(values: &[f64]) -> Vec<u8> {
 /// [`encode_f64s`] 的逆操作。
 pub fn decode_f64s(bytes: &[u8]) -> Result<Vec<f64>> {
     ensure!(
-        bytes.len() % 8 == 0,
+        bytes.len().is_multiple_of(8),
         "f64 payload of {} bytes is not a multiple of 8",
         bytes.len()
     );
@@ -603,7 +603,7 @@ pub fn encode_u64s(values: &[u64]) -> Vec<u8> {
 /// [`encode_u64s`] 的逆操作。
 pub fn decode_u64s(bytes: &[u8]) -> Result<Vec<u64>> {
     ensure!(
-        bytes.len() % 8 == 0,
+        bytes.len().is_multiple_of(8),
         "u64 payload of {} bytes is not a multiple of 8",
         bytes.len()
     );

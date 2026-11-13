@@ -1137,11 +1137,13 @@ fn validate_site_variable(
         }
         "LAI_monthly" | "SAI_monthly" | "LAI_pfts_monthly" | "SAI_pfts_monthly" | "TREE_LAI"
         | "TREE_SAI"
-            if values.len() % 12 != 0 || values.iter().any(|v| *v < 0.0 || *v > 30.0) =>
+            if !values.len().is_multiple_of(12) || values.iter().any(|v| *v < 0.0 || *v > 30.0) =>
         {
             Some("monthly canopy values must be 12-month groups within 0..30")
         }
-        "LAI_8day" if values.len() % 46 != 0 || values.iter().any(|v| *v < 0.0 || *v > 30.0) => {
+        "LAI_8day"
+            if !values.len().is_multiple_of(46) || values.iter().any(|v| *v < 0.0 || *v > 30.0) =>
+        {
             Some("eight-day LAI must be 46-record groups within 0..30")
         }
         "LAI_year" if !integers_in(&values, 1800..=2300) => Some("years must be integer years"),

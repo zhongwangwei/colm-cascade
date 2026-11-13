@@ -110,10 +110,16 @@ def test_spmd_lifecycle_mpi_smoke(tmp_path: Path, extra_flags: list[str], body: 
     built = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     assert built.returncode == 0, built.stdout + built.stderr
 
+    import os
+
+    env = os.environ.copy()
+    env.setdefault("PRTE_MCA_rmaps_default_mapping_policy", ":oversubscribe")
+    env.setdefault("OMPI_MCA_rmaps_base_oversubscribe", "1")
     ran = subprocess.run(
         [mpiexec, "-n", "2", str(exe)],
         capture_output=True,
         text=True,
+        env=env,
         timeout=30,
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr

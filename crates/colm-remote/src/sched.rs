@@ -78,7 +78,9 @@ impl Parallelism {
         );
         let per_node = match engine {
             "rust" => (1..=cores_per_node)
-                .find(|ranks| cores_per_node % ranks == 0 && cores_per_node / ranks <= 256)
+                .find(|ranks| {
+                    cores_per_node.is_multiple_of(*ranks) && cores_per_node / ranks <= 256
+                })
                 .expect("one thread per core always fits"),
             "fortran" => cores_per_node,
             _ => bail!("engine must be rust or fortran"),
@@ -164,7 +166,7 @@ impl Resources {
         // Never more than twice the minimum: a prime rank count would otherwise end up one per node.
         let first = total.div_ceil(per_node);
         (first..=ranks.min(first.saturating_mul(2)))
-            .find(|nodes| ranks % nodes == 0)
+            .find(|nodes| ranks.is_multiple_of(*nodes))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "the {ranks} MPI ranks cannot be spread evenly over nodes of {per_node} cores"
@@ -176,7 +178,7 @@ impl Resources {
         ensure!(self.cpus >= 1, "cpus must be at least 1");
         self.planned_nodes()?;
         ensure!(
-            self.nodes == 0 || self.ranks.max(1) % self.nodes == 0,
+            self.nodes == 0 || self.ranks.max(1).is_multiple_of(self.nodes),
             "the {} MPI ranks cannot be spread evenly over {} nodes",
             self.ranks.max(1),
             self.nodes

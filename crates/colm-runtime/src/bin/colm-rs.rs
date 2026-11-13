@@ -54,8 +54,27 @@ use colm_runtime::physics::land_physics_parameters;
 use colm_runtime::{read_point_runtime_config, PatchStepOutput, PointRuntime, PointRuntimeConfig};
 use rayon::prelude::*;
 
+const MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn main() -> ExitCode {
-    match run() {
+    // Windows MSVC executables default to a 1 MiB main-thread stack, which is too
+    // small for full single-column CoLM state stacks. Run on an explicit 16 MiB stack.
+    let handle = match std::thread::Builder::new()
+        .name("colm-rs-main".to_string())
+        .stack_size(MAIN_STACK_BYTES)
+        .spawn(run)
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            eprintln!("colm-rs: failed to start runtime thread: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = match handle.join() {
+        Ok(result) => result,
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // `{:#}` 打出 anyhow 的整条 context 链：这一层最需要的是"哪个文件/

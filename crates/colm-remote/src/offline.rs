@@ -263,7 +263,7 @@ fn fetch_many(
                 match fetch(&url, &sha, &dest) {
                     Ok(()) => {
                         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        if n % 25 == 0 || n == total {
+                        if n.is_multiple_of(25) || n == total {
                             say(&format!("{label}: {n}/{total}"));
                         }
                     }

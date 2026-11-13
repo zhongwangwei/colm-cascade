@@ -112,7 +112,7 @@ pub(crate) fn area_mean_series(
     let file = netcdf::open(first).with_context(|| format!("cannot open {}", first.display()))?;
     let lat = latitudes(&file, &lat_dim, nlat);
     ensure!(
-        values.len() % (nlat * nlon) == 0,
+        values.len().is_multiple_of(nlat * nlon),
         "{name} has {} values, not a whole number of {nlat}×{nlon} grids",
         values.len()
     );

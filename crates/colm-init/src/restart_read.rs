@@ -361,7 +361,7 @@ impl RestartFile {
                     "{name} has its {dim} dimension inside ({dims:?}); only the outermost can be selected"
                 );
                 ensure!(
-                    count > 0 && total % count == 0,
+                    count > 0 && total.is_multiple_of(count),
                     "{name} does not divide by its {dim} dimension"
                 );
                 let chunk = total / count;

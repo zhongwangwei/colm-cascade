@@ -2068,7 +2068,7 @@ fn write_urban_diagnostic_dimension(
         return Ok(());
     }
     ensure!(
-        values.len() % land_urban.len() == 0,
+        !land_urban.is_empty() && values.len().is_multiple_of(land_urban.len()),
         "urban diagnostic {variable} has {} values for {} urban tiles",
         values.len(),
         land_urban.len()

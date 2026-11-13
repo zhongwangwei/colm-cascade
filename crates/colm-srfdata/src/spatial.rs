@@ -2196,7 +2196,7 @@ fn read_mesh_tiled_raster_pft_at_times(
 ) -> Result<Vec<Vec<f64>>> {
     ensure!(pft_count > 0, "PFT tile needs at least one PFT class");
     ensure!(
-        raw_grid.nlon % 72 == 0 && raw_grid.nlat % 36 == 0,
+        raw_grid.nlon.is_multiple_of(72) && raw_grid.nlat.is_multiple_of(36),
         "5 degree tiling requires a global grid divisible by 72x36"
     );
     ensure!(!suffix.is_empty(), "5 degree tile suffix must not be empty");
@@ -3629,7 +3629,7 @@ fn read_mesh_tiled_raster_at_time<T: NcTypeDescriptor + Copy>(
     raw_grid: Grid,
 ) -> Result<Vec<T>> {
     ensure!(
-        raw_grid.nlon % 72 == 0 && raw_grid.nlat % 36 == 0,
+        raw_grid.nlon.is_multiple_of(72) && raw_grid.nlat.is_multiple_of(36),
         "5 degree tiling requires a global grid divisible by 72x36"
     );
     ensure!(!suffix.is_empty(), "5 degree tile suffix must not be empty");

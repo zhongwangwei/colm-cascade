@@ -415,7 +415,7 @@ impl FlatPatches {
             "topographic-wetness source needs at least one layer"
         );
         ensure!(
-            raw_twi.len() % layers == 0,
+            raw_twi.len().is_multiple_of(layers),
             "topographic-wetness source must be layer-major"
         );
         let cells = raw_twi.len() / layers;

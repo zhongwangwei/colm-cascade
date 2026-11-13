@@ -17,7 +17,9 @@ edition = "2021"
 # `field.workspace = true` 才会继承。不写的话这些声明和它们要替换掉的那个 rustup
 # 文件一样完全无效 —— 实测：MSRV 写 1.99 而成员未 opt-in 时，1.97.1 上照样编译成功。
 # 本项目在同一轮里被这个机制咬了两次（rust-version，以及一个失效的 netcdf-sys 钉子）。
-rust-version = "1.85.1"
+# colm-forecast 依赖的 grib-template-helpers 使用 Rust 1.88 才稳定的 let-chains，
+# 因此工作区 MSRV 与桌面 GUI 对齐到 1.88.0。
+rust-version = "1.88.0"
 license = "MIT OR Apache-2.0"
 authors = ["魏忠旺 <weizhw6@mail.sysu.edu.cn>"]
 description = "CoLM single-site simulation and evaluation desktop application"

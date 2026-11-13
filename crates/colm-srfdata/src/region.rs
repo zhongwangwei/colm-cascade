@@ -239,7 +239,9 @@ fn mesh_selection(file: &Path, pixel: &PixelAxes, bounds: SpatialBounds) -> Resu
             file.display()
         );
         let contains = coordinates[offset..offset + width]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .any(|coordinate| {
                 let longitude = usize::try_from(coordinate[0])
                     .ok()

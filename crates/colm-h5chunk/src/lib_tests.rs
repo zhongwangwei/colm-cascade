@@ -39,16 +39,22 @@ fn edge_chunks_are_padded_to_the_full_chunk() {
     let data: Vec<f64> = (0..15).map(f64::from).collect();
     let bytes = chunk_bytes(&data, &[1, 3, 5], &[1, 2, 4], &[0, 2, 4]);
     let values: Vec<f64> = bytes
-        .chunks_exact(8)
-        .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .copied()
+        .map(f64::from_le_bytes)
         .collect();
     assert_eq!(values.len(), 8);
     assert_eq!(values[0], 14.0);
     // 中间那块：第 0、1 行的第 4 列开始。
     let bytes = chunk_bytes(&data, &[1, 3, 5], &[1, 2, 4], &[0, 0, 4]);
     let values: Vec<f64> = bytes
-        .chunks_exact(8)
-        .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .copied()
+        .map(f64::from_le_bytes)
         .collect();
     assert_eq!((values[0], values[4]), (4.0, 9.0));
 }

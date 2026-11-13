@@ -80,8 +80,11 @@ fn read_section(bytes: &[u8], pos: &mut usize) -> Result<Vec<(String, Vec<f64>)>
             .with_context(|| format!("truncated values of {name}"))?;
         *pos += 8 * n;
         let values = raw
-            .chunks_exact(8)
-            .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("eight bytes")))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(f64::from_le_bytes)
             .collect();
         fields.push((name, values));
     }

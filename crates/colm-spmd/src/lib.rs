@@ -586,8 +586,11 @@ pub fn decode_f64s(bytes: &[u8]) -> Result<Vec<f64>> {
         bytes.len()
     );
     Ok(bytes
-        .chunks_exact(8)
-        .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("8 bytes")))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .copied()
+        .map(f64::from_le_bytes)
         .collect())
 }
 
@@ -608,8 +611,11 @@ pub fn decode_u64s(bytes: &[u8]) -> Result<Vec<u64>> {
         bytes.len()
     );
     Ok(bytes
-        .chunks_exact(8)
-        .map(|chunk| u64::from_le_bytes(chunk.try_into().expect("8 bytes")))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .copied()
+        .map(u64::from_le_bytes)
         .collect())
 }
 

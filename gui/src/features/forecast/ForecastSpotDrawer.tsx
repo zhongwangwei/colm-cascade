@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type uPlot from 'uplot';
 import { ForecastLineChart, type ForecastSeriesSpec, type ThresholdLine } from './ForecastCharts';
 import {
@@ -7,6 +7,7 @@ import {
   buildWindyStripColumns,
   extractSpotSoilProfile,
   findOutletCell,
+  formatLayerValue,
   formatSignedDelta,
   igbpLandtypeLabel,
   severityLabel,
@@ -14,11 +15,15 @@ import {
   type ForecastReport,
   type ForecastSeries,
   type RegionalCellSummary,
+  type SpatialLayerId,
+  type SpatialTransectProfile,
+  type SpatialValueMode,
   type WindyWeatherIcon,
 } from './forecast-model';
 import { exportForecastText } from './forecast-api';
 
-export type SpotChartTab = 'hydro' | 'soil_fos' | 'soil_profile' | 'energy_snow' | 'forcing';
+export type SpotChartTab =
+  'hydro' | 'soil_fos' | 'soil_profile' | 'transect' | 'energy_snow' | 'forcing';
 export type SpotTargetKind = 'cell' | 'outlet' | 'domain';
 
 function soilMoistureColor(satPct: number): string {
@@ -71,6 +76,14 @@ export type ForecastSpotDrawerProps = {
   compareReport?: ForecastReport | null;
   compareLabel?: string | null;
   compareAlignMode?: ComparisonAlignMode;
+  activeLayer?: SpatialLayerId;
+  valueMode?: SpatialValueMode;
+  transectProfile?: SpatialTransectProfile | null;
+  hoveredTransectIdx?: number | null;
+  onHoverTransectIdx?: (idx: number | null) => void;
+  onRequestAutoTransect?: () => void;
+  onStartDrawTransect?: () => void;
+  onClearTransect?: () => void;
 };
 
 export default function ForecastSpotDrawer({
@@ -86,8 +99,18 @@ export default function ForecastSpotDrawer({
   compareReport = null,
   compareLabel = null,
   compareAlignMode = 'epoch',
+  activeLayer = 'precip',
+  valueMode = 'instant',
+  transectProfile = null,
+  hoveredTransectIdx = null,
+  onHoverTransectIdx,
+  onRequestAutoTransect,
+  onStartDrawTransect,
+  onClearTransect,
 }: ForecastSpotDrawerProps) {
-  const [chartTab, setChartTab] = useState<SpotChartTab>('hydro');
+  const [chartTab, setChartTab] = useState<SpotChartTab>(() =>
+    transectProfile ? 'transect' : 'hydro',
+  );
   const [targetMode, setTargetMode] = useState<SpotTargetKind>(selectedCell ? 'cell' : 'domain');
   const [soilHeatmapMode, setSoilHeatmapMode] = useState<'moisture' | 'temp'>('moisture');
   const [hoveredProfileCell, setHoveredProfileCell] = useState<{
@@ -97,6 +120,19 @@ export default function ForecastSpotDrawer({
 
   const reg = report.regional ?? null;
   const outletCell = useMemo(() => (reg ? findOutletCell(reg) : null), [reg]);
+
+  const transectSig = transectProfile
+    ? `${transectProfile.start.lat},${transectProfile.start.lon}->${transectProfile.end.lat},${transectProfile.end.lon}`
+    : null;
+  const lastTransectSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (transectSig && transectSig !== lastTransectSigRef.current) {
+      setChartTab('transect');
+    } else if (!transectSig && lastTransectSigRef.current && chartTab === 'transect') {
+      setChartTab('hydro');
+    }
+    lastTransectSigRef.current = transectSig;
+  }, [transectSig, chartTab]);
 
   // If parent explicitly clicks a grid cell on map, focus it smoothly
   const activeTargetKind: SpotTargetKind = selectedCell
@@ -508,6 +544,52 @@ export default function ForecastSpotDrawer({
     });
   };
 
+  const handleExportTransectCsv = async () => {
+    if (!transectProfile) return;
+    const header = [
+      'station_idx',
+      'distance_km',
+      'lat',
+      'lon',
+      'elevation_m',
+      'slope_deg',
+      'precip_mm_h',
+      'runoff_mm_h',
+      'soil_sat_pct',
+      'discharge_m3s',
+      'slope_fos',
+      'risk_score',
+      'active_layer_val',
+      'baseline_layer_val',
+      'delta_val',
+    ].join(',');
+    const rows = transectProfile.stations.map((st) =>
+      [
+        st.index,
+        st.distanceKm.toFixed(2),
+        st.lat.toFixed(4),
+        st.lon.toFixed(4),
+        st.elevationM.toFixed(1),
+        st.slopeDeg.toFixed(1),
+        st.precipMmH.toFixed(2),
+        st.runoffMmH.toFixed(2),
+        st.soilSatPct.toFixed(1),
+        st.dischargeM3s != null ? st.dischargeM3s.toFixed(2) : '',
+        st.slopeFos != null ? st.slopeFos.toFixed(3) : '',
+        st.riskScore.toFixed(1),
+        st.activeLayerVal.toFixed(3),
+        st.baselineLayerVal != null ? st.baselineLayerVal.toFixed(3) : '',
+        st.deltaLayerVal != null ? st.deltaLayerVal.toFixed(3) : '',
+      ].join(','),
+    );
+    await exportForecastText({
+      suggestedName: `${report.site_name}_transect_A_B.csv`,
+      content: `${header}\n${rows.join('\n')}\n`,
+      mimeType: 'text/csv;charset=utf-8',
+      title: en ? 'Export A->B Spatial Transect CSV' : '导出 A→B 空间剖面数据 CSV',
+    });
+  };
+
   return (
     <section
       className={`wf-spot-drawer ${expanded ? 'is-expanded' : 'is-collapsed'}`}
@@ -811,6 +893,12 @@ export default function ForecastSpotDrawer({
                   ['hydro', en ? 'Hydrology & Runoff' : '水文产汇流'],
                   ['soil_fos', en ? 'Soil Moisture & FoS' : '土壤水与滑坡 FoS'],
                   ['soil_profile', en ? 'Soil Profile (z–t)' : '土壤剖面热力图'],
+                  ...(Boolean(reg && reg.cells.length >= 2) || Boolean(transectProfile)
+                    ? ([['transect', en ? 'Transect (A→B)' : '空间剖面 A→B']] as [
+                        SpotChartTab,
+                        string,
+                      ][])
+                    : []),
                   ['energy_snow', en ? 'Snow & Energy' : '融雪与地表能量'],
                   [
                     'forcing',
@@ -836,7 +924,402 @@ export default function ForecastSpotDrawer({
               ))}
             </div>
             <div className="wf-spot-uplot-wrap">
-              {chartTab === 'soil_profile' ? (
+              {chartTab === 'transect' ? (
+                <div className="wf-transect-panel" data-testid="spatial-transect-panel">
+                  {!transectProfile ? (
+                    <div className="wf-transect-empty">
+                      <p>
+                        {en
+                          ? 'Draw any A → B line across the watershed map or auto-generate the headwater-to-outlet section to inspect terrain relief, runoff, soil saturation & slope FoS along distance.'
+                          : '点击地图上任意两点 A → B，或一键沿上游高危坡面至流域出口生成「地形-水文-边坡 FoS」空间剖面切割视图。'}
+                      </p>
+                      <div className="wf-transect-actions">
+                        {onRequestAutoTransect && (
+                          <button
+                            type="button"
+                            className="wf-pill-btn is-active"
+                            data-testid="drawer-auto-transect-btn"
+                            onClick={onRequestAutoTransect}
+                          >
+                            {en ? '⚡ Auto Watershed Section' : '⚡ 自动流域剖面'}
+                          </button>
+                        )}
+                        {onStartDrawTransect && (
+                          <button
+                            type="button"
+                            className="wf-pill-btn"
+                            data-testid="drawer-draw-transect-btn"
+                            onClick={onStartDrawTransect}
+                          >
+                            {en ? '📏 Pick A → B on Map' : '📏 地图点选 A→B'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    (() => {
+                      const sts = transectProfile.stations;
+                      const padL = 44;
+                      const padR = 14;
+                      const hydTop = 12;
+                      const hydBot = 78;
+                      const terrTop = 86;
+                      const terrBot = 144;
+                      const plotW = 720 - padL - padR;
+                      const xOf = (idx: number) =>
+                        padL + (sts.length > 1 ? (idx / (sts.length - 1)) * plotW : plotW * 0.5);
+
+                      const eLo = transectProfile.elevMinM - 20;
+                      const eSpan = Math.max(40, transectProfile.elevMaxM + 30 - eLo);
+                      const yElev = (elev: number) =>
+                        terrBot - ((elev - eLo) / eSpan) * (terrBot - terrTop);
+
+                      const pMax = Math.max(5, transectProfile.maxPrecipMmH * 1.15);
+                      const qMax = Math.max(10, (transectProfile.maxDischargeM3s ?? 10) * 1.15);
+                      const rMax = Math.max(1.5, transectProfile.maxRunoffMmH * 1.15);
+                      const yNorm = (frac: number) =>
+                        hydBot - Math.max(0, Math.min(1, frac)) * (hydBot - hydTop);
+
+                      const terrainArea = `${padL},${terrBot} ${sts
+                        .map(
+                          (st) => `${xOf(st.index).toFixed(1)},${yElev(st.elevationM).toFixed(1)}`,
+                        )
+                        .join(' ')} ${xOf(sts.length - 1).toFixed(1)},${terrBot}`;
+
+                      const precipLine = sts
+                        .map(
+                          (st) =>
+                            `${xOf(st.index).toFixed(1)},${yNorm(st.precipMmH / pMax).toFixed(1)}`,
+                        )
+                        .join(' ');
+                      const satLine = sts
+                        .map(
+                          (st) =>
+                            `${xOf(st.index).toFixed(1)},${yNorm(st.soilSatPct / 100).toFixed(1)}`,
+                        )
+                        .join(' ');
+                      const thirdLine = sts
+                        .map((st) => {
+                          const f =
+                            hasHydro && st.dischargeM3s != null
+                              ? st.dischargeM3s / qMax
+                              : st.runoffMmH / rMax;
+                          return `${xOf(st.index).toFixed(1)},${yNorm(f).toFixed(1)}`;
+                        })
+                        .join(' ');
+
+                      const hasBaselineLine =
+                        Boolean(compareReport) &&
+                        sts.every(
+                          (st) =>
+                            st.baselineLayerVal != null && Number.isFinite(st.baselineLayerVal),
+                        );
+                      const activeMaxSpan = hasBaselineLine
+                        ? Math.max(
+                            1e-3,
+                            ...sts.map((st) => Math.abs(st.activeLayerVal)),
+                            ...sts.map((st) => Math.abs(st.baselineLayerVal ?? 0)),
+                          )
+                        : 1;
+                      const baselineLine = hasBaselineLine
+                        ? sts
+                            .map(
+                              (st) =>
+                                `${xOf(st.index).toFixed(1)},${yNorm(Math.max(0, st.baselineLayerVal ?? 0) / activeMaxSpan).toFixed(1)}`,
+                            )
+                            .join(' ')
+                        : null;
+
+                      const probeIdx =
+                        hoveredTransectIdx != null
+                          ? Math.max(0, Math.min(sts.length - 1, hoveredTransectIdx))
+                          : Math.floor(sts.length / 2);
+                      const probe = sts[probeIdx] ?? sts[0];
+                      const bandW = plotW / Math.max(1, sts.length);
+
+                      return (
+                        <>
+                          <div className="wf-transect-head">
+                            <div className="wf-transect-summary">
+                              <strong>
+                                📏 A({transectProfile.start.lat.toFixed(2)}°N,{' '}
+                                {transectProfile.start.lon.toFixed(2)}°E) → B(
+                                {transectProfile.end.lat.toFixed(2)}°N,{' '}
+                                {transectProfile.end.lon.toFixed(2)}°E)
+                              </strong>
+                              <span>{transectProfile.totalDistanceKm.toFixed(1)} km</span>
+                              <span>
+                                {valueMode === 'peak'
+                                  ? en
+                                    ? 'Peak'
+                                    : '极值'
+                                  : en
+                                    ? 'Hourly'
+                                    : '逐时'}
+                              </span>
+                              <span>
+                                ⛰ {transectProfile.elevMinM.toFixed(0)}–
+                                {transectProfile.elevMaxM.toFixed(0)} m
+                              </span>
+                              <span>max P {transectProfile.maxPrecipMmH.toFixed(1)} mm/h</span>
+                              {transectProfile.maxDischargeM3s != null && (
+                                <span>max Q {transectProfile.maxDischargeM3s.toFixed(1)} m³/s</span>
+                              )}
+                              {transectProfile.minSlopeFos != null && (
+                                <span
+                                  className={
+                                    transectProfile.minSlopeFos < 1.3 ? 'is-crit-text' : ''
+                                  }
+                                >
+                                  min FoS {transectProfile.minSlopeFos.toFixed(2)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="wf-transect-actions">
+                              {onRequestAutoTransect && (
+                                <button
+                                  type="button"
+                                  className="wf-pill-btn"
+                                  data-testid="drawer-auto-transect-btn"
+                                  onClick={onRequestAutoTransect}
+                                >
+                                  {en ? '⚡ Auto' : '⚡ 自动剖面'}
+                                </button>
+                              )}
+                              {onStartDrawTransect && (
+                                <button
+                                  type="button"
+                                  className="wf-pill-btn"
+                                  onClick={onStartDrawTransect}
+                                >
+                                  {en ? '📏 Redraw' : '📏 重绘'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="wf-pill-btn"
+                                data-testid="export-transect-csv-btn"
+                                onClick={() => void handleExportTransectCsv()}
+                              >
+                                {en ? '⬇ CSV' : '⬇ 剖面 CSV'}
+                              </button>
+                              {onClearTransect && (
+                                <button
+                                  type="button"
+                                  className="wf-callout-close"
+                                  aria-label={en ? 'Clear transect' : '清除剖面'}
+                                  onClick={onClearTransect}
+                                >
+                                  ×
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <svg
+                            viewBox="0 0 720 166"
+                            className="wf-transect-svg"
+                            data-testid="spatial-transect-svg"
+                            onMouseLeave={() => onHoverTransectIdx?.(null)}
+                          >
+                            {/* Baseline separator */}
+                            <line
+                              x1={padL}
+                              y1={hydBot}
+                              x2={padL + plotW}
+                              y2={hydBot}
+                              stroke="var(--border)"
+                              strokeDasharray="3 3"
+                            />
+                            <text
+                              x={padL - 5}
+                              y={hydTop + 7}
+                              textAnchor="end"
+                              className="wf-soil-axis-text"
+                            >
+                              100%
+                            </text>
+                            <text
+                              x={padL - 5}
+                              y={terrTop + 6}
+                              textAnchor="end"
+                              className="wf-soil-axis-text"
+                            >
+                              {transectProfile.elevMaxM.toFixed(0)}m
+                            </text>
+                            <text
+                              x={padL - 5}
+                              y={terrBot}
+                              textAnchor="end"
+                              className="wf-soil-axis-text"
+                            >
+                              {transectProfile.elevMinM.toFixed(0)}m
+                            </text>
+
+                            {/* Hydrometeorological curves */}
+                            <polyline
+                              fill="none"
+                              stroke="#38bdf8"
+                              strokeWidth={1.8}
+                              points={precipLine}
+                            />
+                            <polyline
+                              fill="none"
+                              stroke="#2dd4bf"
+                              strokeWidth={1.6}
+                              points={satLine}
+                            />
+                            <polyline
+                              fill="none"
+                              stroke="#fbbf24"
+                              strokeWidth={1.9}
+                              points={thirdLine}
+                            />
+                            {baselineLine && (
+                              <polyline
+                                fill="none"
+                                stroke="#c084fc"
+                                strokeWidth={1.5}
+                                strokeDasharray="4 3"
+                                points={baselineLine}
+                              />
+                            )}
+
+                            {/* Terrain Elevation Silhouette + FoS/Risk Crest Ribbon */}
+                            <polygon points={terrainArea} fill="rgba(100, 116, 139, 0.34)" />
+                            {sts.slice(0, -1).map((st, idx) => {
+                              const next = sts[idx + 1];
+                              const fosVal = st.slopeFos;
+                              const crestStroke =
+                                fosVal != null
+                                  ? fosVal < 1.05
+                                    ? '#ef4444'
+                                    : fosVal < 1.3
+                                      ? '#f97316'
+                                      : fosVal < 1.6
+                                        ? '#eab308'
+                                        : '#22c55e'
+                                  : st.riskScore >= 70
+                                    ? '#ef4444'
+                                    : st.riskScore >= 45
+                                      ? '#f97316'
+                                      : st.riskScore >= 22
+                                        ? '#eab308'
+                                        : '#10b981';
+                              return (
+                                <line
+                                  key={st.index}
+                                  x1={xOf(st.index)}
+                                  y1={yElev(st.elevationM)}
+                                  x2={xOf(next.index)}
+                                  y2={yElev(next.elevationM)}
+                                  stroke={crestStroke}
+                                  strokeWidth={3.2}
+                                  strokeLinecap="round"
+                                />
+                              );
+                            })}
+
+                            {/* Probe Crosshair & A/B Labels */}
+                            <line
+                              x1={xOf(probe.index)}
+                              y1={hydTop}
+                              x2={xOf(probe.index)}
+                              y2={terrBot}
+                              stroke={theme === 'light' ? '#0f172a' : '#f8fafc'}
+                              strokeWidth={1.3}
+                              strokeDasharray="3 2"
+                              pointerEvents="none"
+                            />
+                            <circle
+                              cx={xOf(probe.index)}
+                              cy={yElev(probe.elevationM)}
+                              r={4}
+                              fill="#ffffff"
+                              stroke="#0f172a"
+                              strokeWidth={1.4}
+                              pointerEvents="none"
+                            />
+                            <text x={padL} y={159} textAnchor="start" className="wf-soil-axis-text">
+                              A · 0 km
+                            </text>
+                            <text
+                              x={padL + plotW * 0.5}
+                              y={159}
+                              textAnchor="middle"
+                              className="wf-soil-axis-text"
+                            >
+                              {(transectProfile.totalDistanceKm * 0.5).toFixed(1)} km
+                            </text>
+                            <text
+                              x={padL + plotW}
+                              y={159}
+                              textAnchor="end"
+                              className="wf-soil-axis-text"
+                            >
+                              {transectProfile.totalDistanceKm.toFixed(1)} km · B
+                            </text>
+
+                            {/* Interactive Hover & Click Station Columns */}
+                            {sts.map((st) => (
+                              <rect
+                                key={st.index}
+                                x={xOf(st.index) - bandW * 0.5}
+                                y={hydTop}
+                                width={Math.max(4, bandW)}
+                                height={terrBot - hydTop}
+                                fill="transparent"
+                                style={{ cursor: 'crosshair' }}
+                                onMouseEnter={() => onHoverTransectIdx?.(st.index)}
+                                onClick={() => {
+                                  onHoverTransectIdx?.(st.index);
+                                  if (st.nearestCellKey && reg) {
+                                    const match = reg.cells.find(
+                                      (c) => `${c.iy},${c.ix}` === st.nearestCellKey,
+                                    );
+                                    if (match) onSelectCell(match);
+                                  }
+                                }}
+                              />
+                            ))}
+                          </svg>
+
+                          <div className="wf-transect-legend">
+                            <span className="is-p">━ {en ? 'Precip' : '降水'}</span>
+                            <span className="is-sat">━ {en ? 'Soil Sat%' : '土壤饱和度'}</span>
+                            <span className="is-q">
+                              ━ {hasHydro ? (en ? 'Routed Q' : '汇流 Q') : en ? 'Runoff' : '产流'}
+                            </span>
+                            {baselineLine && (
+                              <span className="is-base">
+                                ┄ {en ? 'Baseline' : '对比基准'} (
+                                {formatLayerValue(activeLayer, probe.baselineLayerVal ?? 0)})
+                              </span>
+                            )}
+                            <span className="is-elev">
+                              ▬ {en ? 'Terrain & FoS Crest' : '地形与边坡稳定线'}
+                            </span>
+                            <span
+                              className="wf-transect-probe"
+                              data-testid="transect-station-readout"
+                            >
+                              {probe.distanceKm.toFixed(1)} km · {probe.lat.toFixed(2)}°N,{' '}
+                              {probe.lon.toFixed(2)}°E · ⛰ {probe.elevationM.toFixed(0)}m (∠
+                              {probe.slopeDeg.toFixed(0)}°) · P {probe.precipMmH.toFixed(1)}mm/h ·
+                              Sat {probe.soilSatPct.toFixed(0)}%
+                              {probe.dischargeM3s != null &&
+                                ` · Q ${probe.dischargeM3s.toFixed(1)}m³/s`}
+                              {probe.slopeFos != null && ` · FoS ${probe.slopeFos.toFixed(2)}`}
+                              {probe.deltaLayerVal != null &&
+                                ` · Δ ${formatSignedDelta(activeLayer, probe.deltaLayerVal)}`}
+                            </span>
+                          </div>
+                        </>
+                      );
+                    })()
+                  )}
+                </div>
+              ) : chartTab === 'soil_profile' ? (
                 (() => {
                   const rows = soilProfile.layerLabels.length;
                   const cols = Math.max(1, targetSeries.time_iso.length);

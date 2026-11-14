@@ -30,7 +30,9 @@ import {
   appendWatershedVertexPatch,
   buildForecastModelCatalog,
   buildScheduleJobSpecFromConfig,
+  buildSpatialTransect,
   compareRegionalCells,
+  computeDefaultTransectEndpoints,
   DEFAULT_FORECAST_CONFIG,
   DEFAULT_SCHEDULE_CONFIG,
   estimateRegionalMesh,
@@ -66,6 +68,7 @@ import {
   type SavedForecastRun,
   type SpatialLayerId,
   type SpatialValueMode,
+  type TransectEndpoint,
 } from './forecast-model';
 
 const STAGE_LABELS_ZH = ['拉取气象强迫', '写强迫 NetCDF', 'CoLM-rs / 水文演进', '风险评估与汇流'];
@@ -139,6 +142,12 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
   const [selectedCell, setSelectedCell] = useState<RegionalCellSummary | null>(null);
   const [adhocPoint, setAdhocPoint] = useState<{ lat: number; lon: number } | null>(null);
   const [spotExpanded, setSpotExpanded] = useState(false);
+  const [transectMode, setTransectMode] = useState(false);
+  const [transectDraftStart, setTransectDraftStart] = useState<TransectEndpoint | null>(null);
+  const [transectEndpoints, setTransectEndpoints] = useState<
+    [TransectEndpoint, TransectEndpoint] | null
+  >(null);
+  const [hoveredTransectIdx, setHoveredTransectIdx] = useState<number | null>(null);
 
   const [running, setRunning] = useState(false);
   const [progressStage, setProgressStage] = useState(0);
@@ -205,6 +214,70 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
   const compareLabel = compareRun
     ? `${compareRun.modelName} (${compareRun.createdAtIso.slice(5, 16).replace('T', ' ')})`
     : null;
+
+  const transectProfile = useMemo(() => {
+    if (!report || !transectEndpoints) return null;
+    return buildSpatialTransect({
+      report,
+      start: transectEndpoints[0],
+      end: transectEndpoints[1],
+      hourIdx: activeHourIdx,
+      activeLayer,
+      valueMode,
+      compareReport: compareRun?.report ?? null,
+      compareAlignMode,
+    });
+  }, [
+    report,
+    transectEndpoints,
+    activeHourIdx,
+    activeLayer,
+    valueMode,
+    compareRun,
+    compareAlignMode,
+  ]);
+
+  const hoveredTransectStation = useMemo(() => {
+    if (!transectProfile || hoveredTransectIdx == null) return null;
+    return transectProfile.stations[hoveredTransectIdx] ?? null;
+  }, [transectProfile, hoveredTransectIdx]);
+
+  const handleToggleTransectMode = () => {
+    setTransectDraftStart(null);
+    setHoveredTransectIdx(null);
+    setTransectMode((prev) => !prev);
+  };
+
+  const handlePickTransectPoint = (pt: TransectEndpoint) => {
+    setTransectDraftStart((prev) => {
+      if (!prev) {
+        return pt;
+      }
+      setTransectEndpoints([prev, pt]);
+      setTransectMode(false);
+      setHoveredTransectIdx(null);
+      if (report) setSpotExpanded(true);
+      return null;
+    });
+  };
+
+  const handleApplyAutoTransect = () => {
+    if (!report) return;
+    const auto = computeDefaultTransectEndpoints(report);
+    if (!auto) return;
+    setTransectEndpoints(auto);
+    setTransectDraftStart(null);
+    setTransectMode(false);
+    setHoveredTransectIdx(null);
+    setSpotExpanded(true);
+  };
+
+  const handleClearTransect = () => {
+    setTransectEndpoints(null);
+    setTransectDraftStart(null);
+    setTransectMode(false);
+    setHoveredTransectIdx(null);
+  };
 
   // Hydrate server/desktop status, model revisions, persisted run history, and scheduler/alerts
   useEffect(() => {
@@ -320,6 +393,10 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     setActiveRunId(opts?.runId ?? null);
     setPlaying(false);
     setAdhocPoint(null);
+    setTransectMode(false);
+    setTransectDraftStart(null);
+    setTransectEndpoints(null);
+    setHoveredTransectIdx(null);
     const t0 = Math.max(
       0,
       Math.min(
@@ -1604,6 +1681,14 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
             compareLabel={compareLabel}
             compareAlignMode={compareAlignMode}
             onClearCompare={() => setCompareRunId(null)}
+            transectMode={transectMode}
+            transectDraftStart={transectDraftStart}
+            transectEndpoints={transectEndpoints}
+            hoveredTransectStation={hoveredTransectStation}
+            onToggleTransectMode={handleToggleTransectMode}
+            onPickTransectPoint={handlePickTransectPoint}
+            onApplyAutoTransect={handleApplyAutoTransect}
+            onClearTransect={handleClearTransect}
           />
 
           {report && (
@@ -1626,6 +1711,17 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
               compareReport={compareRun?.report ?? null}
               compareLabel={compareLabel}
               compareAlignMode={compareAlignMode}
+              activeLayer={activeLayer}
+              valueMode={valueMode}
+              transectProfile={transectProfile}
+              hoveredTransectIdx={hoveredTransectIdx}
+              onHoverTransectIdx={setHoveredTransectIdx}
+              onRequestAutoTransect={handleApplyAutoTransect}
+              onStartDrawTransect={() => {
+                setTransectDraftStart(null);
+                setTransectMode(true);
+              }}
+              onClearTransect={handleClearTransect}
             />
           )}
         </main>

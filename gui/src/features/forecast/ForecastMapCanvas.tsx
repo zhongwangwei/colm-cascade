@@ -8,12 +8,16 @@ import {
   type WheelEvent,
 } from 'react';
 import {
+  buildRegionalScalarField,
   computeCellComparisonDelta,
+  continuousLayerRgba,
   deltaColorScale,
+  extractIsoContours,
   formatLayerValue,
   formatSignedDelta,
   getDeltaLegendStops,
   getLayerLegendStops,
+  haversineDistanceKm,
   layerColorScale,
   regionalCellValueAtHour,
   regionalFlowEdges,
@@ -27,6 +31,8 @@ import {
   type RegionalCellSummary,
   type SpatialLayerId,
   type SpatialValueMode,
+  type TransectEndpoint,
+  type TransectStation,
 } from './forecast-model';
 
 const MAX_MERC_LAT = 85.0511;
@@ -272,6 +278,14 @@ export type ForecastMapCanvasProps = {
   compareLabel?: string | null;
   compareAlignMode?: ComparisonAlignMode;
   onClearCompare?: () => void;
+  transectMode?: boolean;
+  transectDraftStart?: TransectEndpoint | null;
+  transectEndpoints?: [TransectEndpoint, TransectEndpoint] | null;
+  hoveredTransectStation?: TransectStation | null;
+  onToggleTransectMode?: () => void;
+  onPickTransectPoint?: (pt: TransectEndpoint) => void;
+  onApplyAutoTransect?: () => void;
+  onClearTransect?: () => void;
 };
 
 export default function ForecastMapCanvas({
@@ -298,12 +312,22 @@ export default function ForecastMapCanvas({
   compareLabel = null,
   compareAlignMode = 'epoch',
   onClearCompare,
+  transectMode = false,
+  transectDraftStart = null,
+  transectEndpoints = null,
+  hoveredTransectStation = null,
+  onToggleTransectMode,
+  onPickTransectPoint,
+  onApplyAutoTransect,
+  onClearTransect,
 }: ForecastMapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const windCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ width: 920, height: 560 });
   const [showWindParticles, setShowWindParticles] = useState(true);
   const [showDeltaChoropleth, setShowDeltaChoropleth] = useState(true);
+  const [smoothField, setSmoothField] = useState(true);
+  const [showContours, setShowContours] = useState(true);
 
   // Center & zoom computed from active report or draft config
   const domainTarget = useMemo(() => {
@@ -625,11 +649,17 @@ export default function ForecastMapCanvas({
     const px = e.clientX - rect.left;
     const py = e.clientY - rect.top;
     const geo = unproject(px, py);
+    const pt = { lat: Number(geo.lat.toFixed(4)), lon: Number(geo.lon.toFixed(4)) };
+
+    if (transectMode && onPickTransectPoint) {
+      onPickTransectPoint(pt);
+      return;
+    }
 
     // If user clicked directly on a rendered SVG cell button, that handler stops propagation.
     // Reaching here means click landed outside grid cells (or in pre-run / point mode):
     onSelectCell(null);
-    onPickAdhocPoint(Number(geo.lat.toFixed(4)), Number(geo.lon.toFixed(4)));
+    onPickAdhocPoint(pt.lat, pt.lon);
   };
 
   // Pin position for selected regional cell OR simulated single-point target
@@ -894,10 +924,110 @@ export default function ForecastMapCanvas({
       ? reg.polygon.map(([la, lo]) => project(la, lo).join(',')).join(' ')
       : null;
 
+  const hasSmoothRegional = Boolean(report && reg && cells.length >= 2);
+
+  const mercatorScalarField = useMemo(() => {
+    if (!report || !reg || cells.length < 2 || !smoothField) return null;
+    return buildRegionalScalarField({
+      report,
+      layer: activeLayer,
+      hourIdx: clampedHour,
+      valueMode,
+      compareReport,
+      compareAlignMode,
+      isDelta: isDeltaActive,
+      rows: 64,
+      cols: 84,
+      latDistribution: 'mercator',
+    });
+  }, [
+    report,
+    reg,
+    cells.length,
+    smoothField,
+    activeLayer,
+    clampedHour,
+    valueMode,
+    compareReport,
+    compareAlignMode,
+    isDeltaActive,
+  ]);
+
+  const smoothFieldDataUrl = useMemo(() => {
+    if (!mercatorScalarField || typeof document === 'undefined') return null;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = mercatorScalarField.cols;
+      canvas.height = mercatorScalarField.rows;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      const img = ctx.createImageData(mercatorScalarField.cols, mercatorScalarField.rows);
+      const data = img.data;
+      const { rows, cols, values, mask } = mercatorScalarField;
+      for (let py = 0; py < rows; py++) {
+        // Canvas row 0 is North (top), scalar field row 0 is South
+        const srcRow = rows - 1 - py;
+        for (let px = 0; px < cols; px++) {
+          const srcIdx = srcRow * cols + px;
+          const dstIdx = (py * cols + px) * 4;
+          if (!mask[srcIdx]) {
+            data[dstIdx + 3] = 0;
+            continue;
+          }
+          const [r, g, b, a] = continuousLayerRgba(
+            activeLayer,
+            values[srcIdx],
+            valueMode,
+            isDeltaActive,
+          );
+          data[dstIdx] = r;
+          data[dstIdx + 1] = g;
+          data[dstIdx + 2] = b;
+          data[dstIdx + 3] = a;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      return canvas.toDataURL();
+    } catch {
+      return null;
+    }
+  }, [mercatorScalarField, activeLayer, valueMode, isDeltaActive]);
+
+  const isoContours = useMemo(() => {
+    if (!report || !reg || cells.length < 2 || !showContours) return [];
+    const field = buildRegionalScalarField({
+      report,
+      layer: activeLayer,
+      hourIdx: clampedHour,
+      valueMode,
+      compareReport,
+      compareAlignMode,
+      isDelta: isDeltaActive,
+      rows: 36,
+      cols: 48,
+      latDistribution: 'linear',
+    });
+    if (!field) return [];
+    return extractIsoContours(field, activeLayer, valueMode, isDeltaActive);
+  }, [
+    report,
+    reg,
+    cells.length,
+    showContours,
+    activeLayer,
+    clampedHour,
+    valueMode,
+    compareReport,
+    compareAlignMode,
+    isDeltaActive,
+  ]);
+
+  const smoothRasterActive = Boolean(smoothField && mercatorScalarField && smoothFieldDataUrl);
+
   return (
     <div
       ref={containerRef}
-      className="wf-map-stage"
+      className={`wf-map-stage ${transectMode ? 'is-transect-mode' : ''}`}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -958,6 +1088,11 @@ export default function ForecastMapCanvas({
           >
             <path d="M0,1 L7,4 L0,7 z" fill="#fbbf24" />
           </marker>
+          {repPolyPoints && (
+            <clipPath id="wf-watershed-clip">
+              <polygon points={repPolyPoints} />
+            </clipPath>
+          )}
         </defs>
 
         {/* Bundled Local HD Geographic Raster Basemaps (warped to Mercator, zero external tile dependency) */}
@@ -1084,7 +1219,30 @@ export default function ForecastMapCanvas({
             );
           })()}
 
-        {/* Simulated Regional Active Cells Choropleth */}
+        {/* Smooth Bilinear Continuous Scalar Field Overlay */}
+        {smoothRasterActive &&
+          mercatorScalarField &&
+          smoothFieldDataUrl &&
+          (() => {
+            const [xWest, yNorth] = project(mercatorScalarField.north, mercatorScalarField.west);
+            const [xEast, ySouth] = project(mercatorScalarField.south, mercatorScalarField.east);
+            return (
+              <image
+                data-testid="map-smooth-heatmap"
+                href={smoothFieldDataUrl}
+                x={Math.min(xWest, xEast)}
+                y={Math.min(yNorth, ySouth)}
+                width={Math.max(1, Math.abs(xEast - xWest))}
+                height={Math.max(1, Math.abs(ySouth - yNorth))}
+                preserveAspectRatio="none"
+                opacity={0.84}
+                clipPath={repPolyPoints ? 'url(#wf-watershed-clip)' : undefined}
+                pointerEvents="none"
+              />
+            );
+          })()}
+
+        {/* Simulated Regional Active Cells Choropleth & Interactive Hit-Targets */}
         {reg &&
           cells.map((cell) => {
             const half = Math.max(0.02, reg.step_deg * 0.5);
@@ -1096,6 +1254,7 @@ export default function ForecastMapCanvas({
             const rh = Math.max(6, Math.abs(y2 - y1));
             const key = cellKey(cell);
             const isSelected = key === selectedCellKey;
+            const isHovered = Boolean(hoveredCell && cellKey(hoveredCell) === key);
             const isUpstream = Boolean(topology?.upstreamCellKeys.has(key));
             const isDownstream = downstreamCellKeys.has(key);
             const val = regionalCellValueAtHour(
@@ -1128,7 +1287,7 @@ export default function ForecastMapCanvas({
               <g
                 key={key}
                 data-testid={`map-cell-${cell.iy}-${cell.ix}`}
-                style={{ cursor: 'pointer' }}
+                style={{ cursor: transectMode ? 'crosshair' : 'pointer' }}
                 onMouseEnter={() => setHoveredCell(cell)}
                 onMouseLeave={() =>
                   setHoveredCell((cur) => (cur && cellKey(cur) === key ? null : cur))
@@ -1136,6 +1295,22 @@ export default function ForecastMapCanvas({
                 onClick={(ev) => {
                   ev.stopPropagation();
                   if (dragStateRef.current?.moved) return;
+                  if (transectMode && onPickTransectPoint) {
+                    const rect = containerRef.current?.getBoundingClientRect();
+                    if (rect) {
+                      const gPt = unproject(ev.clientX - rect.left, ev.clientY - rect.top);
+                      onPickTransectPoint({
+                        lat: Number(gPt.lat.toFixed(4)),
+                        lon: Number(gPt.lon.toFixed(4)),
+                      });
+                    } else {
+                      onPickTransectPoint({
+                        lat: Number(cell.lat.toFixed(4)),
+                        lon: Number(cell.lon.toFixed(4)),
+                      });
+                    }
+                    return;
+                  }
                   onSelectCell(cell);
                 }}
               >
@@ -1146,7 +1321,9 @@ export default function ForecastMapCanvas({
                   height={Math.max(4, rh - 1.2)}
                   rx={3}
                   fill={fill}
-                  fillOpacity={isSelected ? 0.92 : 0.78}
+                  fillOpacity={
+                    smoothRasterActive ? (isSelected ? 0.24 : 0.015) : isSelected ? 0.92 : 0.78
+                  }
                   stroke={
                     isSelected
                       ? '#ffffff'
@@ -1154,24 +1331,75 @@ export default function ForecastMapCanvas({
                         ? '#fbbf24'
                         : isUpstream
                           ? '#38bdf8'
-                          : 'rgba(15, 23, 42, 0.55)'
+                          : smoothRasterActive
+                            ? 'rgba(148, 163, 184, 0.22)'
+                            : 'rgba(15, 23, 42, 0.55)'
                   }
                   strokeWidth={isSelected ? 2.6 : isUpstream || isDownstream ? 1.8 : 0.8}
                 />
-                {rw >= 34 && rh >= 24 && (
-                  <text
-                    x={rx + rw / 2}
-                    y={ry + rh / 2 + 4}
-                    textAnchor="middle"
-                    className="wf-cell-num"
-                    pointerEvents="none"
-                  >
-                    {cellText}
-                  </text>
-                )}
+                {rw >= 34 &&
+                  rh >= 24 &&
+                  (!smoothRasterActive || !showContours || isSelected || isHovered) && (
+                    <text
+                      x={rx + rw / 2}
+                      y={ry + rh / 2 + 4}
+                      textAnchor="middle"
+                      className="wf-cell-num"
+                      pointerEvents="none"
+                    >
+                      {cellText}
+                    </text>
+                  )}
               </g>
             );
           })}
+
+        {/* Marching Squares Iso-Contours Overlay */}
+        {showContours && isoContours.length > 0 && (
+          <g
+            className="wf-iso-contours"
+            data-testid="map-iso-contours"
+            clipPath={repPolyPoints ? 'url(#wf-watershed-clip)' : undefined}
+            pointerEvents="none"
+          >
+            {isoContours.map((cnt) => (
+              <g key={`contour-${cnt.level}`}>
+                {cnt.polylines.map((line, pIdx) => (
+                  <polyline
+                    key={`cl-${cnt.level}-${pIdx}`}
+                    points={line.map(([la, lo]) => project(la, lo).join(',')).join(' ')}
+                    fill="none"
+                    stroke={
+                      cnt.isZero
+                        ? '#f8fafc'
+                        : cnt.isCritical
+                          ? '#fb7185'
+                          : 'rgba(241, 245, 249, 0.78)'
+                    }
+                    strokeWidth={cnt.isZero || cnt.isCritical ? 1.7 : 1.15}
+                    strokeDasharray={cnt.isZero ? '5 3' : undefined}
+                    strokeLinejoin="round"
+                    strokeLinecap="round"
+                  />
+                ))}
+                {cnt.labelPoint &&
+                  (() => {
+                    const [lx, ly] = project(cnt.labelPoint[0], cnt.labelPoint[1]);
+                    return (
+                      <text
+                        x={lx}
+                        y={ly - 3}
+                        textAnchor="middle"
+                        className={`wf-contour-label ${cnt.isCritical ? 'is-critical' : ''}`}
+                      >
+                        {cnt.label}
+                      </text>
+                    );
+                  })()}
+              </g>
+            ))}
+          </g>
+        )}
 
         {/* Reported Watershed Boundary */}
         {repPolyPoints && <polygon points={repPolyPoints} className="wf-report-poly" />}
@@ -1268,6 +1496,143 @@ export default function ForecastMapCanvas({
               </g>
             );
           })()}
+
+        {/* Interactive A -> B Spatial Transect Cross-Section Line */}
+        {(transectDraftStart || transectEndpoints) && (
+          <g className="wf-transect-layer" data-testid="map-transect-overlay" pointerEvents="none">
+            {transectDraftStart &&
+              !transectEndpoints &&
+              (() => {
+                const [ax, ay] = project(transectDraftStart.lat, transectDraftStart.lon);
+                const previewPt = cursorCoords;
+                const previewProj = previewPt ? project(previewPt.lat, previewPt.lon) : null;
+                const liveKm = previewPt
+                  ? haversineDistanceKm(
+                      transectDraftStart.lat,
+                      transectDraftStart.lon,
+                      previewPt.lat,
+                      previewPt.lon,
+                    )
+                  : 0;
+                return (
+                  <>
+                    {previewProj && (
+                      <>
+                        <line
+                          x1={ax}
+                          y1={ay}
+                          x2={previewProj[0]}
+                          y2={previewProj[1]}
+                          stroke="#facc15"
+                          strokeWidth={2.2}
+                          strokeDasharray="6 4"
+                        />
+                        <text
+                          x={(ax + previewProj[0]) / 2}
+                          y={(ay + previewProj[1]) / 2 - 8}
+                          textAnchor="middle"
+                          className="wf-contour-label is-transect"
+                        >
+                          {liveKm.toFixed(1)} km
+                        </text>
+                      </>
+                    )}
+                    <g transform={`translate(${ax}, ${ay})`}>
+                      <circle r={9} fill="#22c55e" stroke="#0f172a" strokeWidth={2} />
+                      <text y={3.5} textAnchor="middle" className="wf-transect-pin-text">
+                        A
+                      </text>
+                    </g>
+                  </>
+                );
+              })()}
+            {transectEndpoints &&
+              (() => {
+                const [ptA, ptB] = transectEndpoints;
+                const [ax, ay] = project(ptA.lat, ptA.lon);
+                const [bx, by] = project(ptB.lat, ptB.lon);
+                const distKm = haversineDistanceKm(ptA.lat, ptA.lon, ptB.lat, ptB.lon);
+                return (
+                  <>
+                    <line
+                      x1={ax}
+                      y1={ay}
+                      x2={bx}
+                      y2={by}
+                      stroke="rgba(15, 23, 42, 0.8)"
+                      strokeWidth={5.2}
+                      strokeLinecap="round"
+                    />
+                    <line
+                      x1={ax}
+                      y1={ay}
+                      x2={bx}
+                      y2={by}
+                      stroke="#facc15"
+                      strokeWidth={2.6}
+                      strokeLinecap="round"
+                    />
+                    {[0.25, 0.5, 0.75].map((f) => {
+                      const tx = ax + (bx - ax) * f;
+                      const ty = ay + (by - ay) * f;
+                      return (
+                        <circle
+                          key={f}
+                          cx={tx}
+                          cy={ty}
+                          r={2.5}
+                          fill="#fef08a"
+                          stroke="#0f172a"
+                          strokeWidth={1}
+                        />
+                      );
+                    })}
+                    <text
+                      x={(ax + bx) / 2}
+                      y={(ay + by) / 2 - 9}
+                      textAnchor="middle"
+                      className="wf-contour-label is-transect"
+                    >
+                      A→B {distKm.toFixed(1)} km
+                    </text>
+                    <g transform={`translate(${ax}, ${ay})`}>
+                      <circle r={9.5} fill="#22c55e" stroke="#ffffff" strokeWidth={1.8} />
+                      <text y={3.5} textAnchor="middle" className="wf-transect-pin-text">
+                        A
+                      </text>
+                    </g>
+                    <g transform={`translate(${bx}, ${by})`}>
+                      <circle r={9.5} fill="#f97316" stroke="#ffffff" strokeWidth={1.8} />
+                      <text y={3.5} textAnchor="middle" className="wf-transect-pin-text">
+                        B
+                      </text>
+                    </g>
+                    {hoveredTransectStation &&
+                      (() => {
+                        const [hx, hy] = project(
+                          hoveredTransectStation.lat,
+                          hoveredTransectStation.lon,
+                        );
+                        return (
+                          <g
+                            transform={`translate(${hx}, ${hy})`}
+                            data-testid="map-transect-hover-pin"
+                          >
+                            <circle
+                              r={10}
+                              fill="rgba(56, 189, 248, 0.25)"
+                              stroke="#38bdf8"
+                              strokeWidth={2}
+                            />
+                            <circle r={4} fill="#ffffff" stroke="#0f172a" strokeWidth={1.4} />
+                          </g>
+                        );
+                      })()}
+                  </>
+                );
+              })()}
+          </g>
+        )}
       </svg>
 
       {/* Dynamic 10m Wind Particle Streamlines Canvas Overlay */}
@@ -1315,6 +1680,66 @@ export default function ForecastMapCanvas({
         </div>
       )}
 
+      {/* Active Transect Cross-Section Mode Banner */}
+      {(transectMode || transectEndpoints) && (
+        <div
+          className="wf-transect-banner"
+          data-map-control="true"
+          data-testid="map-transect-banner"
+        >
+          <span>
+            📏{' '}
+            {transectMode
+              ? transectDraftStart
+                ? en
+                  ? 'Start A fixed — click map for endpoint B'
+                  : '已固定起点 A，请点击地图选取终点 B'
+                : en
+                  ? 'Click map to set A → B transect endpoints'
+                  : '剖面切割模式：请依次点击地图两点 A → B'
+              : transectEndpoints
+                ? `${en ? 'Transect A→B' : '空间剖面 A→B'} · ${haversineDistanceKm(
+                    transectEndpoints[0].lat,
+                    transectEndpoints[0].lon,
+                    transectEndpoints[1].lat,
+                    transectEndpoints[1].lon,
+                  ).toFixed(1)} km`
+                : ''}
+          </span>
+          {hasSmoothRegional && onApplyAutoTransect && (
+            <button
+              type="button"
+              className="wf-pill-btn"
+              data-testid="transect-auto-btn"
+              onClick={onApplyAutoTransect}
+            >
+              {en ? '⚡ Auto Basin Line' : '⚡ 自动流域剖面'}
+            </button>
+          )}
+          {onToggleTransectMode && !transectMode && (
+            <button
+              type="button"
+              className="wf-pill-btn"
+              data-testid="transect-redraw-btn"
+              onClick={onToggleTransectMode}
+            >
+              {en ? 'Redraw A→B' : '重绘 A→B'}
+            </button>
+          )}
+          {onClearTransect && (
+            <button
+              type="button"
+              className="wf-callout-close"
+              data-testid="transect-clear-btn"
+              aria-label={en ? 'Clear transect' : '清除剖面'}
+              onClick={onClearTransect}
+            >
+              ×
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Top-Right Basemap, Wind Toggle, Zoom & Cursor Controls */}
       <div className="wf-map-topright" data-map-control="true">
         <div className="wf-basemap-pills">
@@ -1343,6 +1768,39 @@ export default function ForecastMapCanvas({
           >
             {en ? '💨 Wind Flow' : '💨 动态风场'}
           </button>
+          {hasSmoothRegional && (
+            <>
+              <button
+                type="button"
+                data-testid="toggle-smooth-field"
+                className={`wf-pill-btn ${smoothField ? 'is-active' : ''}`}
+                onClick={() => setSmoothField((v) => !v)}
+                title={en ? 'Toggle bilinear smooth heatmap' : '切换平滑连续热力场 / 离散格网'}
+              >
+                {en ? '🌈 Smooth' : '🌈 平滑热力'}
+              </button>
+              <button
+                type="button"
+                data-testid="toggle-iso-contours"
+                className={`wf-pill-btn ${showContours ? 'is-active' : ''}`}
+                onClick={() => setShowContours((v) => !v)}
+                title={en ? 'Toggle Marching Squares iso-contours' : '开关等值线叠加'}
+              >
+                {en ? '〰 Contours' : '〰 等值线'}
+              </button>
+            </>
+          )}
+          {onToggleTransectMode && (
+            <button
+              type="button"
+              data-testid="toggle-transect-tool"
+              className={`wf-pill-btn ${transectMode || transectEndpoints ? 'is-active' : ''}`}
+              onClick={onToggleTransectMode}
+              title={en ? 'Draw A -> B spatial cross-section' : '地图 A→B 空间剖面切割'}
+            >
+              {en ? '📏 Transect' : '📏 剖面切割'}
+            </button>
+          )}
         </div>
         <div className="wf-zoom-stack">
           <button

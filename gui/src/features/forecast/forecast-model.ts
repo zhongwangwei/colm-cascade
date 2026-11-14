@@ -3533,3 +3533,1042 @@ export function formatScheduleCountdown(
     ? `in ${hours}h${mins > 0 ? ` ${mins}m` : ''}`
     : `${hours}h${mins > 0 ? ` ${mins}m` : ''} 后`;
 }
+
+// ── Smooth Continuous Scalar Field, Marching Squares Contours & A->B Transect ──
+
+export type RegionalScalarField = {
+  rows: number;
+  cols: number;
+  south: number;
+  west: number;
+  north: number;
+  east: number;
+  lats: number[];
+  lons: number[];
+  values: number[];
+  mask: boolean[];
+  minVal: number;
+  maxVal: number;
+};
+
+export type IsoContourLine = {
+  level: number;
+  label: string;
+  isZero?: boolean;
+  isCritical?: boolean;
+  polylines: [number, number][][];
+  labelPoint: [number, number] | null;
+};
+
+export type TransectEndpoint = {
+  lat: number;
+  lon: number;
+};
+
+export type TransectStation = {
+  index: number;
+  fraction: number;
+  distanceKm: number;
+  lat: number;
+  lon: number;
+  elevationM: number;
+  slopeDeg: number;
+  precipMmH: number;
+  cumPrecipMm: number;
+  runoffMmH: number;
+  soilSatPct: number;
+  dischargeM3s: number | null;
+  slopeFos: number | null;
+  tempC: number;
+  windMs: number;
+  riskScore: number;
+  activeLayerVal: number;
+  baselineLayerVal: number | null;
+  deltaLayerVal: number | null;
+  nearestCellKey: string | null;
+};
+
+export type SpatialTransectProfile = {
+  start: TransectEndpoint;
+  end: TransectEndpoint;
+  totalDistanceKm: number;
+  elevMinM: number;
+  elevMaxM: number;
+  elevGainM: number;
+  elevDropM: number;
+  maxPrecipMmH: number;
+  maxRunoffMmH: number;
+  maxSoilSatPct: number;
+  maxDischargeM3s: number | null;
+  minSlopeFos: number | null;
+  stations: TransectStation[];
+};
+
+function clampNumber(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function latToMercY(lat: number): number {
+  const c = clampNumber(lat, -85.0511, 85.0511);
+  const rad = (c * Math.PI) / 180;
+  return 0.5 - Math.log(Math.tan(Math.PI / 4 + rad / 2)) / (2 * Math.PI);
+}
+
+function mercYToLat(wy: number): number {
+  const n = Math.PI - 2 * Math.PI * wy;
+  return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+}
+
+function interpolateColorKnots(
+  value: number,
+  knots: [number, [number, number, number, number]][],
+): [number, number, number, number] {
+  if (!Number.isFinite(value)) return knots[0][1];
+  if (value <= knots[0][0]) return knots[0][1];
+  const last = knots[knots.length - 1];
+  if (value >= last[0]) return last[1];
+  for (let i = 0; i < knots.length - 1; i++) {
+    const [v0, c0] = knots[i];
+    const [v1, c1] = knots[i + 1];
+    if (value <= v1) {
+      const span = v1 - v0;
+      const t = span > 1e-9 ? clampNumber((value - v0) / span, 0, 1) : 0;
+      return [
+        Math.round(c0[0] + (c1[0] - c0[0]) * t),
+        Math.round(c0[1] + (c1[1] - c0[1]) * t),
+        Math.round(c0[2] + (c1[2] - c0[2]) * t),
+        Math.round(c0[3] + (c1[3] - c0[3]) * t),
+      ];
+    }
+  }
+  return last[1];
+}
+
+const DELTA_COLOR_KNOTS: [number, [number, number, number, number]][] = [
+  [-1.0, [29, 78, 216, 224]],
+  [-0.48, [2, 132, 199, 205]],
+  [-0.12, [56, 189, 248, 175]],
+  [0.0, [51, 65, 85, 110]],
+  [0.12, [245, 158, 11, 175]],
+  [0.48, [234, 88, 12, 205]],
+  [1.0, [220, 38, 38, 228]],
+];
+
+const FOS_COLOR_KNOTS: [number, [number, number, number, number]][] = [
+  [0.85, [220, 38, 38, 226]],
+  [1.05, [239, 68, 68, 216]],
+  [1.25, [249, 115, 22, 210]],
+  [1.55, [234, 179, 8, 200]],
+  [2.2, [34, 197, 94, 196]],
+  [3.0, [20, 184, 166, 192]],
+];
+
+const TEMP_COLOR_KNOTS: [number, [number, number, number, number]][] = [
+  [-15, [59, 130, 246, 210]],
+  [0, [6, 182, 212, 202]],
+  [12, [34, 197, 94, 196]],
+  [24, [234, 179, 8, 202]],
+  [32, [249, 115, 22, 212]],
+  [38, [239, 68, 68, 224]],
+];
+
+const RISK_COLOR_KNOTS: [number, [number, number, number, number]][] = [
+  [0, [16, 185, 129, 185]],
+  [22, [234, 179, 8, 198]],
+  [45, [249, 115, 22, 210]],
+  [70, [239, 68, 68, 222]],
+  [95, [190, 18, 60, 232]],
+];
+
+const NORM_COLOR_KNOTS: [number, [number, number, number, number]][] = [
+  [0.0, [30, 58, 95, 175]],
+  [0.18, [2, 132, 199, 192]],
+  [0.42, [16, 185, 129, 202]],
+  [0.65, [234, 179, 8, 210]],
+  [0.84, [249, 115, 22, 218]],
+  [1.0, [239, 68, 68, 228]],
+];
+
+export function continuousLayerRgba(
+  layer: SpatialLayerId,
+  value: number,
+  mode: SpatialValueMode = 'instant',
+  isDelta = false,
+): [number, number, number, number] {
+  const v = Number.isFinite(value) ? value : 0;
+  if (isDelta) {
+    let maxSpan = 10;
+    switch (layer) {
+      case 'risk':
+        maxSpan = 35;
+        break;
+      case 'precip':
+        maxSpan = mode === 'peak' ? 40 : 8;
+        break;
+      case 'runoff':
+        maxSpan = 4;
+        break;
+      case 'soil_sat':
+        maxSpan = 20;
+        break;
+      case 'discharge':
+        maxSpan = 80;
+        break;
+      case 'fos':
+        maxSpan = 0.6;
+        break;
+      case 'temp':
+        maxSpan = 6;
+        break;
+      case 'wind':
+        maxSpan = 5;
+        break;
+      case 'snow':
+        maxSpan = 25;
+        break;
+    }
+    const oriented = layer === 'fos' ? -v : v;
+    const norm = clampNumber(oriented / maxSpan, -1, 1);
+    return interpolateColorKnots(norm, DELTA_COLOR_KNOTS);
+  }
+
+  if (layer === 'fos') return interpolateColorKnots(v, FOS_COLOR_KNOTS);
+  if (layer === 'temp') return interpolateColorKnots(v, TEMP_COLOR_KNOTS);
+  if (layer === 'risk') return interpolateColorKnots(v, RISK_COLOR_KNOTS);
+
+  let t = 0;
+  switch (layer) {
+    case 'precip':
+      t = mode === 'peak' ? v / 120 : v / 20;
+      break;
+    case 'runoff':
+      t = v / 10;
+      break;
+    case 'soil_sat':
+      t = (v - 25) / 70;
+      break;
+    case 'discharge':
+      t = Math.log10(Math.max(1, v + 1)) / 3.2;
+      break;
+    case 'wind':
+      t = v / 18;
+      break;
+    case 'snow':
+      t = v / 120;
+      break;
+  }
+  return interpolateColorKnots(clampNumber(t, 0, 1), NORM_COLOR_KNOTS);
+}
+
+type RegionalSampler = {
+  reg: RegionalSummary;
+  cells: RegionalCellSummary[];
+  south: number;
+  west: number;
+  north: number;
+  east: number;
+  isInsideDomain: (lat: number, lon: number) => boolean;
+  sampleValues: (lat: number, lon: number, perCellValues: number[]) => number;
+  nearestCellIndex: (lat: number, lon: number) => number;
+};
+
+function createRegionalSampler(reg: RegionalSummary): RegionalSampler | null {
+  const cells = reg.cells;
+  if (!cells.length) return null;
+
+  const half = Math.max(0.02, reg.step_deg * 0.5);
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  const latSet = new Set<number>();
+  const lonSet = new Set<number>();
+
+  for (const c of cells) {
+    minLat = Math.min(minLat, c.lat);
+    maxLat = Math.max(maxLat, c.lat);
+    minLon = Math.min(minLon, c.lon);
+    maxLon = Math.max(maxLon, c.lon);
+    latSet.add(Number(c.lat.toFixed(5)));
+    lonSet.add(Number(c.lon.toFixed(5)));
+  }
+
+  const rowLats = Array.from(latSet).sort((a, b) => a - b);
+  const colLons = Array.from(lonSet).sort((a, b) => a - b);
+  const gridIdx = new Map<string, number>();
+
+  for (let i = 0; i < cells.length; i++) {
+    const c = cells[i];
+    const r = rowLats.indexOf(Number(c.lat.toFixed(5)));
+    const col = colLons.indexOf(Number(c.lon.toFixed(5)));
+    if (r >= 0 && col >= 0) {
+      gridIdx.set(`${r},${col}`, i);
+    }
+  }
+
+  const south = minLat - half;
+  const north = maxLat + half;
+  const west = minLon - half;
+  const east = maxLon + half;
+  const hasPolygon = Boolean(
+    reg.spatial_mode === 'watershed' && reg.polygon && reg.polygon.length >= 3,
+  );
+  const epsIdw = Math.max(1e-7, (reg.step_deg * 0.1) ** 2);
+
+  const isInsideDomain = (lat: number, lon: number): boolean => {
+    if (lat < south - 1e-6 || lat > north + 1e-6 || lon < west - 1e-6 || lon > east + 1e-6) {
+      return false;
+    }
+    if (hasPolygon && reg.polygon) {
+      return pointInPolygonLatLon(lat, lon, reg.polygon);
+    }
+    const tol = half * 1.05;
+    for (const c of cells) {
+      if (Math.abs(lat - c.lat) <= tol && Math.abs(lon - c.lon) <= tol) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const findBracket = (axis: number[], val: number): [number, number, number] => {
+    if (axis.length <= 1) return [0, 0, 0];
+    if (val <= axis[0]) return [0, 0, 0];
+    const last = axis.length - 1;
+    if (val >= axis[last]) return [last, last, 0];
+    for (let i = 0; i < last; i++) {
+      if (val <= axis[i + 1]) {
+        const span = axis[i + 1] - axis[i];
+        const t = span > 1e-9 ? clampNumber((val - axis[i]) / span, 0, 1) : 0;
+        return [i, i + 1, t];
+      }
+    }
+    return [last, last, 0];
+  };
+
+  const sampleValues = (lat: number, lon: number, perCellValues: number[]): number => {
+    const [r0, r1, ty] = findBracket(rowLats, lat);
+    const [c0, c1, tx] = findBracket(colLons, lon);
+    const i00 = gridIdx.get(`${r0},${c0}`);
+    const i10 = gridIdx.get(`${r0},${c1}`);
+    const i01 = gridIdx.get(`${r1},${c0}`);
+    const i11 = gridIdx.get(`${r1},${c1}`);
+
+    if (i00 !== undefined && i10 !== undefined && i01 !== undefined && i11 !== undefined) {
+      const v00 = perCellValues[i00] ?? 0;
+      const v10 = perCellValues[i10] ?? 0;
+      const v01 = perCellValues[i01] ?? 0;
+      const v11 = perCellValues[i11] ?? 0;
+      return v00 * (1 - tx) * (1 - ty) + v10 * tx * (1 - ty) + v01 * (1 - tx) * ty + v11 * tx * ty;
+    }
+
+    let wSum = 0;
+    let vSum = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i];
+      const d2 = (lat - c.lat) ** 2 + (lon - c.lon) ** 2;
+      const w = 1 / (d2 + epsIdw);
+      wSum += w;
+      vSum += w * (perCellValues[i] ?? 0);
+    }
+    return wSum > 0 ? vSum / wSum : (perCellValues[0] ?? 0);
+  };
+
+  const nearestCellIndex = (lat: number, lon: number): number => {
+    let best = 0;
+    let bestD2 = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < cells.length; i++) {
+      const d2 = (lat - cells[i].lat) ** 2 + (lon - cells[i].lon) ** 2;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = i;
+      }
+    }
+    return best;
+  };
+
+  return {
+    reg,
+    cells,
+    south,
+    west,
+    north,
+    east,
+    isInsideDomain,
+    sampleValues,
+    nearestCellIndex,
+  };
+}
+
+export function buildRegionalScalarField(opts: {
+  report: ForecastReport;
+  layer: SpatialLayerId;
+  hourIdx: number;
+  valueMode: SpatialValueMode;
+  compareReport?: ForecastReport | null;
+  compareAlignMode?: ComparisonAlignMode;
+  isDelta?: boolean;
+  rows?: number;
+  cols?: number;
+  latDistribution?: 'linear' | 'mercator';
+}): RegionalScalarField | null {
+  const reg = opts.report.regional;
+  if (!reg || reg.cells.length < 2) return null;
+  const sampler = createRegionalSampler(reg);
+  if (!sampler) return null;
+
+  const rows = Math.max(8, opts.rows ?? 36);
+  const cols = Math.max(8, opts.cols ?? 48);
+  const latDist = opts.latDistribution ?? 'linear';
+  const compareAlign = opts.compareAlignMode ?? 'epoch';
+  const useDelta = Boolean(opts.isDelta && opts.compareReport);
+
+  const cellVals = sampler.cells.map((cell) => {
+    if (useDelta && opts.compareReport) {
+      const cmp = computeCellComparisonDelta(
+        cell,
+        opts.report,
+        opts.compareReport,
+        opts.layer,
+        opts.hourIdx,
+        opts.valueMode,
+        compareAlign,
+      );
+      return cmp ? cmp.delta : 0;
+    }
+    return regionalCellValueAtHour(cell, opts.layer, opts.hourIdx, opts.valueMode, opts.report);
+  });
+
+  const wySouth = latToMercY(sampler.south);
+  const wyNorth = latToMercY(sampler.north);
+  const lats = Array.from({ length: rows }, (_, r) => {
+    const frac = rows > 1 ? r / (rows - 1) : 0.5;
+    if (latDist === 'mercator') {
+      return mercYToLat(wySouth + frac * (wyNorth - wySouth));
+    }
+    return sampler.south + frac * (sampler.north - sampler.south);
+  });
+  const lons = Array.from({ length: cols }, (_, c) => {
+    const frac = cols > 1 ? c / (cols - 1) : 0.5;
+    return sampler.west + frac * (sampler.east - sampler.west);
+  });
+
+  const values = new Array<number>(rows * cols);
+  const mask = new Array<boolean>(rows * cols);
+  let minVal = Number.POSITIVE_INFINITY;
+  let maxVal = Number.NEGATIVE_INFINITY;
+
+  for (let r = 0; r < rows; r++) {
+    const lat = lats[r];
+    for (let c = 0; c < cols; c++) {
+      const lon = lons[c];
+      const idx = r * cols + c;
+      const val = sampler.sampleValues(lat, lon, cellVals);
+      const inside = sampler.isInsideDomain(lat, lon);
+      values[idx] = val;
+      mask[idx] = inside;
+      if (inside && Number.isFinite(val)) {
+        if (val < minVal) minVal = val;
+        if (val > maxVal) maxVal = val;
+      }
+    }
+  }
+
+  if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
+    minVal = Math.min(...cellVals);
+    maxVal = Math.max(...cellVals);
+  }
+
+  return {
+    rows,
+    cols,
+    south: sampler.south,
+    west: sampler.west,
+    north: sampler.north,
+    east: sampler.east,
+    lats,
+    lons,
+    values,
+    mask,
+    minVal,
+    maxVal,
+  };
+}
+
+function roundContourStep(raw: number): number {
+  if (raw >= 50) return Math.round(raw / 10) * 10;
+  if (raw >= 10) return Math.round(raw / 2) * 2;
+  if (raw >= 2) return Math.round(raw * 2) / 2;
+  if (raw >= 0.4) return Math.round(raw * 5) / 5;
+  return Math.round(raw * 20) / 20;
+}
+
+export function getIsoContourLevels(
+  layer: SpatialLayerId,
+  mode: SpatialValueMode,
+  isDelta: boolean,
+  minVal: number,
+  maxVal: number,
+): number[] {
+  const span = maxVal - minVal;
+  if (!Number.isFinite(span) || span <= 1e-4) return [];
+
+  const canonical: number[] = [];
+  if (isDelta) {
+    switch (layer) {
+      case 'risk':
+        canonical.push(-25, -10, 0, 10, 25);
+        break;
+      case 'precip':
+        canonical.push(...(mode === 'peak' ? [-30, -10, 0, 10, 30] : [-6, -2, 0, 2, 6]));
+        break;
+      case 'runoff':
+        canonical.push(-3, -1, 0, 1, 3);
+        break;
+      case 'soil_sat':
+        canonical.push(-15, -5, 0, 5, 15);
+        break;
+      case 'discharge':
+        canonical.push(-60, -20, 0, 20, 60);
+        break;
+      case 'fos':
+        canonical.push(-0.4, -0.15, 0, 0.15, 0.4);
+        break;
+      case 'temp':
+        canonical.push(-4, -1.5, 0, 1.5, 4);
+        break;
+      case 'wind':
+        canonical.push(-4, -1.5, 0, 1.5, 4);
+        break;
+      case 'snow':
+        canonical.push(-20, -5, 0, 5, 20);
+        break;
+    }
+  } else {
+    switch (layer) {
+      case 'risk':
+        canonical.push(22, 45, 70, 85);
+        break;
+      case 'precip':
+        canonical.push(...(mode === 'peak' ? [15, 30, 50, 80, 120, 180] : [1, 2.5, 6, 12, 20, 35]));
+        break;
+      case 'runoff':
+        canonical.push(0.5, 1.5, 3, 6, 10);
+        break;
+      case 'soil_sat':
+        canonical.push(45, 60, 75, 85, 92);
+        break;
+      case 'discharge':
+        canonical.push(5, 15, 40, 100, 250, 600);
+        break;
+      case 'fos':
+        canonical.push(1.05, 1.3, 1.6, 2.2, 2.8);
+        break;
+      case 'temp':
+        canonical.push(-10, 0, 10, 20, 28, 35);
+        break;
+      case 'wind':
+        canonical.push(3, 6, 10, 15);
+        break;
+      case 'snow':
+        canonical.push(10, 30, 60, 100);
+        break;
+    }
+  }
+
+  const lo = minVal + span * 0.03;
+  const hi = maxVal - span * 0.03;
+  const inside = canonical.filter((lvl) => lvl > lo && lvl < hi);
+  if (inside.length >= 2) {
+    return inside.slice(0, 6);
+  }
+
+  const extra = [0.25, 0.5, 0.75]
+    .map((f) => roundContourStep(minVal + span * f))
+    .filter((lvl) => lvl > lo && lvl < hi);
+  const merged = Array.from(new Set([...inside, ...extra])).sort((a, b) => a - b);
+  return merged.slice(0, 6);
+}
+
+function stitchContourSegments(segments: [number, number, number, number][]): [number, number][][] {
+  if (!segments.length) return [];
+  const keyOf = (lat: number, lon: number) => `${Math.round(lat * 1e5)},${Math.round(lon * 1e5)}`;
+
+  const endpoints = new Map<string, number[]>();
+  const used = new Array<boolean>(segments.length).fill(false);
+
+  segments.forEach(([la1, lo1, la2, lo2], idx) => {
+    const k1 = keyOf(la1, lo1);
+    const k2 = keyOf(la2, lo2);
+    const l1 = endpoints.get(k1);
+    if (l1) l1.push(idx);
+    else endpoints.set(k1, [idx]);
+    if (k2 !== k1) {
+      const l2 = endpoints.get(k2);
+      if (l2) l2.push(idx);
+      else endpoints.set(k2, [idx]);
+    }
+  });
+
+  const polylines: [number, number][][] = [];
+  for (let startIdx = 0; startIdx < segments.length; startIdx++) {
+    if (used[startIdx]) continue;
+    used[startIdx] = true;
+    const [aLat, aLon, bLat, bLon] = segments[startIdx];
+    const line: [number, number][] = [
+      [aLat, aLon],
+      [bLat, bLon],
+    ];
+
+    const extend = (atEnd: boolean) => {
+      for (let guard = 0; guard < segments.length; guard++) {
+        const tip = atEnd ? line[line.length - 1] : line[0];
+        const adj = endpoints.get(keyOf(tip[0], tip[1]));
+        if (!adj) break;
+        const nextIdx = adj.find((idx) => !used[idx]);
+        if (nextIdx === undefined) break;
+        used[nextIdx] = true;
+        const [sLa1, sLo1, sLa2, sLo2] = segments[nextIdx];
+        const matchFirst = keyOf(sLa1, sLo1) === keyOf(tip[0], tip[1]);
+        const other: [number, number] = matchFirst ? [sLa2, sLo2] : [sLa1, sLo1];
+        if (atEnd) line.push(other);
+        else line.unshift(other);
+      }
+    };
+
+    extend(true);
+    extend(false);
+    if (line.length >= 2) {
+      polylines.push(line);
+    }
+  }
+  return polylines;
+}
+
+export function extractIsoContours(
+  field: RegionalScalarField,
+  layer: SpatialLayerId,
+  mode: SpatialValueMode,
+  isDelta = false,
+): IsoContourLine[] {
+  const levels = getIsoContourLevels(layer, mode, isDelta, field.minVal, field.maxVal);
+  if (!levels.length) return [];
+
+  const interp = (a: number, b: number, va: number, vb: number, lvl: number): number => {
+    const denom = vb - va;
+    if (Math.abs(denom) < 1e-9) return 0.5 * (a + b);
+    const t = clampNumber((lvl - va) / denom, 0, 1);
+    return a + (b - a) * t;
+  };
+
+  const out: IsoContourLine[] = [];
+  for (const level of levels) {
+    const rawSegs: [number, number, number, number][] = [];
+    for (let r = 0; r < field.rows - 1; r++) {
+      const lat0 = field.lats[r];
+      const lat1 = field.lats[r + 1];
+      for (let c = 0; c < field.cols - 1; c++) {
+        const i0 = r * field.cols + c;
+        const i1 = i0 + 1;
+        const i2 = (r + 1) * field.cols + (c + 1);
+        const i3 = (r + 1) * field.cols + c;
+        if (!field.mask[i0] || !field.mask[i1] || !field.mask[i2] || !field.mask[i3]) continue;
+
+        const v0 = field.values[i0];
+        const v1 = field.values[i1];
+        const v2 = field.values[i2];
+        const v3 = field.values[i3];
+        const mask =
+          (v0 >= level ? 1 : 0) |
+          (v1 >= level ? 2 : 0) |
+          (v2 >= level ? 4 : 0) |
+          (v3 >= level ? 8 : 0);
+        if (mask === 0 || mask === 15) continue;
+
+        const lon0 = field.lons[c];
+        const lon1 = field.lons[c + 1];
+        const bottom = (): [number, number] => [lat0, interp(lon0, lon1, v0, v1, level)];
+        const right = (): [number, number] => [interp(lat0, lat1, v1, v2, level), lon1];
+        const top = (): [number, number] => [lat1, interp(lon0, lon1, v3, v2, level)];
+        const left = (): [number, number] => [interp(lat0, lat1, v0, v3, level), lon0];
+        const pushSeg = (pA: [number, number], pB: [number, number]) => {
+          rawSegs.push([pA[0], pA[1], pB[0], pB[1]]);
+        };
+
+        switch (mask) {
+          case 1:
+          case 14:
+            pushSeg(left(), bottom());
+            break;
+          case 2:
+          case 13:
+            pushSeg(bottom(), right());
+            break;
+          case 3:
+          case 12:
+            pushSeg(left(), right());
+            break;
+          case 4:
+          case 11:
+            pushSeg(right(), top());
+            break;
+          case 5: {
+            const center = 0.25 * (v0 + v1 + v2 + v3);
+            if (center >= level) {
+              pushSeg(left(), top());
+              pushSeg(bottom(), right());
+            } else {
+              pushSeg(left(), bottom());
+              pushSeg(right(), top());
+            }
+            break;
+          }
+          case 6:
+          case 9:
+            pushSeg(bottom(), top());
+            break;
+          case 7:
+          case 8:
+            pushSeg(left(), top());
+            break;
+          case 10: {
+            const center = 0.25 * (v0 + v1 + v2 + v3);
+            if (center >= level) {
+              pushSeg(left(), bottom());
+              pushSeg(right(), top());
+            } else {
+              pushSeg(left(), top());
+              pushSeg(bottom(), right());
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    const polylines = stitchContourSegments(rawSegs);
+    if (!polylines.length) continue;
+
+    let longest = polylines[0];
+    for (const pl of polylines) {
+      if (pl.length > longest.length) longest = pl;
+    }
+    const midPt = longest[Math.floor(longest.length / 2)] ?? null;
+    const isZero = isDelta && Math.abs(level) < 1e-6;
+    const isCritical =
+      !isDelta && ((layer === 'fos' && level <= 1.31) || (layer === 'risk' && level >= 45));
+    const label = isZero
+      ? '0'
+      : isDelta
+        ? formatSignedDelta(layer, level)
+        : formatLayerValue(layer, level);
+
+    out.push({
+      level,
+      label,
+      isZero,
+      isCritical,
+      polylines,
+      labelPoint: midPt,
+    });
+  }
+  return out;
+}
+
+export function haversineDistanceKm(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number,
+): number {
+  const R = 6371.0;
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLon = (lon2 - lon1) * rad;
+  const a =
+    Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+}
+
+export function computeDefaultTransectEndpoints(
+  report: ForecastReport,
+): [TransectEndpoint, TransectEndpoint] | null {
+  const reg = report.regional;
+  if (!reg || reg.cells.length < 2) return null;
+
+  const endCell =
+    findOutletCell(reg) ??
+    [...reg.cells].sort((a, b) => (a.elevation_m ?? 500) - (b.elevation_m ?? 500))[0];
+
+  let startCell = reg.cells.find((c) => c.iy !== endCell.iy || c.ix !== endCell.ix) ?? reg.cells[0];
+  let bestScore = -Infinity;
+  for (const c of reg.cells) {
+    if (c.iy === endCell.iy && c.ix === endCell.ix) continue;
+    const dist = haversineDistanceKm(c.lat, c.lon, endCell.lat, endCell.lon);
+    const elev = c.elevation_m ?? 300;
+    const sc = elev * 0.55 + c.overall_score * 6 + dist * 1.6;
+    if (sc > bestScore) {
+      bestScore = sc;
+      startCell = c;
+    }
+  }
+
+  const dLat = endCell.lat - startCell.lat;
+  const dLon = endCell.lon - startCell.lon;
+  const mag = Math.hypot(dLat, dLon) || 1;
+  const nudge = Math.min(0.18, reg.step_deg * 0.22);
+  const [sB, wB, nB, eB] = reg.bbox;
+
+  const start: TransectEndpoint = {
+    lat: Number(clampNumber(startCell.lat - (dLat / mag) * nudge, sB, nB).toFixed(4)),
+    lon: Number(clampNumber(startCell.lon - (dLon / mag) * nudge, wB, eB).toFixed(4)),
+  };
+  const end: TransectEndpoint = {
+    lat: Number(clampNumber(endCell.lat + (dLat / mag) * nudge, sB, nB).toFixed(4)),
+    lon: Number(clampNumber(endCell.lon + (dLon / mag) * nudge, wB, eB).toFixed(4)),
+  };
+  return [start, end];
+}
+
+export function buildSpatialTransect(opts: {
+  report: ForecastReport;
+  start: TransectEndpoint;
+  end: TransectEndpoint;
+  hourIdx: number;
+  activeLayer: SpatialLayerId;
+  valueMode: SpatialValueMode;
+  compareReport?: ForecastReport | null;
+  compareAlignMode?: ComparisonAlignMode;
+  sampleCount?: number;
+}): SpatialTransectProfile {
+  const count = Math.max(8, Math.min(72, opts.sampleCount ?? 36));
+  const totalDistanceKm =
+    Math.round(
+      haversineDistanceKm(opts.start.lat, opts.start.lon, opts.end.lat, opts.end.lon) * 100,
+    ) / 100;
+  const reg = opts.report.regional;
+  const sampler = reg && reg.cells.length > 0 ? createRegionalSampler(reg) : null;
+  const align = opts.compareAlignMode ?? 'epoch';
+
+  const baseIdx = Math.max(
+    0,
+    Math.min(Math.round(opts.hourIdx), Math.max(0, opts.report.series.time_iso.length - 1)),
+  );
+  const hasHydro = Boolean(opts.report.summary.hydro_coupled || reg?.hydro_coupled);
+
+  if (!sampler) {
+    const s = opts.report.series;
+    const p = s.precip_mm_h[baseIdx] ?? 0;
+    const r = (s.colm_rnof_mm_h?.length ? s.colm_rnof_mm_h : s.runoff_proxy_mm_h)[baseIdx] ?? 0;
+    const sat =
+      (s.colm_soil_sat_pct?.length ? s.colm_soil_sat_pct : s.saturation_proxy_pct)[baseIdx] ?? 45;
+    const q = hasHydro ? (s.routed_discharge_m3s?.[baseIdx] ?? null) : null;
+    const fos = hasHydro ? (s.min_slope_fos?.[baseIdx] ?? null) : null;
+    const temp = s.temp_c[baseIdx] ?? 15;
+    const wind = s.wind_ms[baseIdx] ?? 2;
+    const scv = s.colm_scv_mm?.[baseIdx] ?? null;
+    const riskScore = stepRiskFromState(p, r, sat, fos, scv).score;
+    const cumP = s.forecast_cum_precip_mm[baseIdx] ?? opts.report.summary.forecast_precip_total_mm;
+    const stations: TransectStation[] = Array.from({ length: count }, (_, idx) => {
+      const f = count > 1 ? idx / (count - 1) : 0;
+      const elev = Math.round((480 - f * 240 + Math.sin(f * Math.PI) * 55) * 10) / 10;
+      return {
+        index: idx,
+        fraction: f,
+        distanceKm: Math.round(totalDistanceKm * f * 100) / 100,
+        lat: Number((opts.start.lat + (opts.end.lat - opts.start.lat) * f).toFixed(4)),
+        lon: Number((opts.start.lon + (opts.end.lon - opts.start.lon) * f).toFixed(4)),
+        elevationM: elev,
+        slopeDeg: 14.5,
+        precipMmH: p,
+        cumPrecipMm: cumP,
+        runoffMmH: r,
+        soilSatPct: sat,
+        dischargeM3s: q,
+        slopeFos: fos,
+        tempC: temp,
+        windMs: wind,
+        riskScore,
+        activeLayerVal: p,
+        baselineLayerVal: null,
+        deltaLayerVal: null,
+        nearestCellKey: null,
+      };
+    });
+    const elevVals = stations.map((st) => st.elevationM);
+    const elevMinM = Math.min(...elevVals);
+    const elevMaxM = Math.max(...elevVals);
+    return {
+      start: opts.start,
+      end: opts.end,
+      totalDistanceKm,
+      elevMinM,
+      elevMaxM,
+      elevGainM: Math.round((elevMaxM - stations[0].elevationM) * 10) / 10,
+      elevDropM: Math.round((stations[0].elevationM - elevMinM) * 10) / 10,
+      maxPrecipMmH: p,
+      maxRunoffMmH: r,
+      maxSoilSatPct: sat,
+      maxDischargeM3s: q,
+      minSlopeFos: fos,
+      stations,
+    };
+  }
+
+  const cells = sampler.cells;
+  const elevArr = cells.map((c) => c.elevation_m ?? Math.max(80, 950 - c.iy * 85 - c.ix * 35));
+  const slopeArr = cells.map((c) => c.slope_deg ?? 12);
+  const precipArr = cells.map((c) =>
+    regionalCellValueAtHour(c, 'precip', opts.hourIdx, opts.valueMode, opts.report),
+  );
+  const cumPrecipArr = cells.map((c) => c.forecast_precip_total_mm);
+  const runoffArr = cells.map((c) =>
+    regionalCellValueAtHour(c, 'runoff', opts.hourIdx, opts.valueMode, opts.report),
+  );
+  const satArr = cells.map((c) =>
+    regionalCellValueAtHour(c, 'soil_sat', opts.hourIdx, opts.valueMode, opts.report),
+  );
+  const qArr = cells.map((c) =>
+    hasHydro
+      ? regionalCellValueAtHour(c, 'discharge', opts.hourIdx, opts.valueMode, opts.report)
+      : 0,
+  );
+  const fosArr = cells.map((c) =>
+    hasHydro ? regionalCellValueAtHour(c, 'fos', opts.hourIdx, opts.valueMode, opts.report) : 3.5,
+  );
+  const tempArr = cells.map((c) =>
+    regionalCellValueAtHour(c, 'temp', opts.hourIdx, opts.valueMode, opts.report),
+  );
+  const windArr = cells.map((c) =>
+    regionalCellValueAtHour(c, 'wind', opts.hourIdx, opts.valueMode, opts.report),
+  );
+  const riskArr = cells.map((c) =>
+    regionalCellValueAtHour(c, 'risk', opts.hourIdx, opts.valueMode, opts.report),
+  );
+  const activeArr = cells.map((c) =>
+    regionalCellValueAtHour(c, opts.activeLayer, opts.hourIdx, opts.valueMode, opts.report),
+  );
+
+  const hasBaseline = Boolean(opts.compareReport);
+  const baseArr =
+    hasBaseline && opts.compareReport
+      ? cells.map((c) => {
+          const cmp = computeCellComparisonDelta(
+            c,
+            opts.report,
+            opts.compareReport!,
+            opts.activeLayer,
+            opts.hourIdx,
+            opts.valueMode,
+            align,
+          );
+          return cmp ? cmp.baseline : Number.NaN;
+        })
+      : [];
+
+  const stations: TransectStation[] = [];
+  let elevMinM = Infinity;
+  let elevMaxM = -Infinity;
+  let elevGainM = 0;
+  let elevDropM = 0;
+  let maxPrecipMmH = 0;
+  let maxRunoffMmH = 0;
+  let maxSoilSatPct = 0;
+  let maxDischargeM3s = hasHydro ? 0 : null;
+  let minSlopeFos = hasHydro ? Infinity : null;
+
+  for (let i = 0; i < count; i++) {
+    const f = count > 1 ? i / (count - 1) : 0;
+    const lat = opts.start.lat + (opts.end.lat - opts.start.lat) * f;
+    const lon = opts.start.lon + (opts.end.lon - opts.start.lon) * f;
+    const elevationM = Math.round(sampler.sampleValues(lat, lon, elevArr) * 10) / 10;
+    const slopeDeg = Math.round(sampler.sampleValues(lat, lon, slopeArr) * 10) / 10;
+    const precipMmH = Math.round(Math.max(0, sampler.sampleValues(lat, lon, precipArr)) * 10) / 10;
+    const cumPrecipMm =
+      Math.round(Math.max(0, sampler.sampleValues(lat, lon, cumPrecipArr)) * 10) / 10;
+    const runoffMmH =
+      Math.round(Math.max(0, sampler.sampleValues(lat, lon, runoffArr)) * 100) / 100;
+    const soilSatPct =
+      Math.round(clampNumber(sampler.sampleValues(lat, lon, satArr), 0, 100) * 10) / 10;
+    const dischargeM3s = hasHydro
+      ? Math.round(Math.max(0, sampler.sampleValues(lat, lon, qArr)) * 10) / 10
+      : null;
+    const slopeFos = hasHydro
+      ? Math.round(clampNumber(sampler.sampleValues(lat, lon, fosArr), 0.3, 6.0) * 100) / 100
+      : null;
+    const tempC = Math.round(sampler.sampleValues(lat, lon, tempArr) * 10) / 10;
+    const windMs = Math.round(Math.max(0, sampler.sampleValues(lat, lon, windArr)) * 10) / 10;
+    const riskScore =
+      Math.round(clampNumber(sampler.sampleValues(lat, lon, riskArr), 0, 100) * 10) / 10;
+    const activeLayerVal = Math.round(sampler.sampleValues(lat, lon, activeArr) * 100) / 100;
+
+    let baselineLayerVal: number | null = null;
+    let deltaLayerVal: number | null = null;
+    if (hasBaseline && baseArr.every((v) => Number.isFinite(v))) {
+      baselineLayerVal = Math.round(sampler.sampleValues(lat, lon, baseArr) * 100) / 100;
+      deltaLayerVal = Math.round((activeLayerVal - baselineLayerVal) * 100) / 100;
+    }
+
+    const nearCell = cells[sampler.nearestCellIndex(lat, lon)];
+    const nearestCellKey = nearCell ? `${nearCell.iy},${nearCell.ix}` : null;
+
+    if (elevationM < elevMinM) elevMinM = elevationM;
+    if (elevationM > elevMaxM) elevMaxM = elevationM;
+    if (i > 0) {
+      const diffElev = elevationM - stations[i - 1].elevationM;
+      if (diffElev > 0) elevGainM += diffElev;
+      else elevDropM += -diffElev;
+    }
+    if (precipMmH > maxPrecipMmH) maxPrecipMmH = precipMmH;
+    if (runoffMmH > maxRunoffMmH) maxRunoffMmH = runoffMmH;
+    if (soilSatPct > maxSoilSatPct) maxSoilSatPct = soilSatPct;
+    if (dischargeM3s != null && maxDischargeM3s != null && dischargeM3s > maxDischargeM3s) {
+      maxDischargeM3s = dischargeM3s;
+    }
+    if (slopeFos != null && minSlopeFos != null && slopeFos < minSlopeFos) {
+      minSlopeFos = slopeFos;
+    }
+
+    stations.push({
+      index: i,
+      fraction: f,
+      distanceKm: Math.round(totalDistanceKm * f * 100) / 100,
+      lat: Number(lat.toFixed(4)),
+      lon: Number(lon.toFixed(4)),
+      elevationM,
+      slopeDeg,
+      precipMmH,
+      cumPrecipMm,
+      runoffMmH,
+      soilSatPct,
+      dischargeM3s,
+      slopeFos,
+      tempC,
+      windMs,
+      riskScore,
+      activeLayerVal,
+      baselineLayerVal,
+      deltaLayerVal,
+      nearestCellKey,
+    });
+  }
+
+  return {
+    start: opts.start,
+    end: opts.end,
+    totalDistanceKm,
+    elevMinM: Math.round(elevMinM * 10) / 10,
+    elevMaxM: Math.round(elevMaxM * 10) / 10,
+    elevGainM: Math.round(elevGainM * 10) / 10,
+    elevDropM: Math.round(elevDropM * 10) / 10,
+    maxPrecipMmH: Math.round(maxPrecipMmH * 10) / 10,
+    maxRunoffMmH: Math.round(maxRunoffMmH * 100) / 100,
+    maxSoilSatPct: Math.round(maxSoilSatPct * 10) / 10,
+    maxDischargeM3s: maxDischargeM3s != null ? Math.round(maxDischargeM3s * 10) / 10 : null,
+    minSlopeFos:
+      minSlopeFos != null && Number.isFinite(minSlopeFos)
+        ? Math.round(minSlopeFos * 100) / 100
+        : null,
+    stations,
+  };
+}

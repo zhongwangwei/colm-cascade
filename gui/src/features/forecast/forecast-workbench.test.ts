@@ -11,16 +11,22 @@ import {
   alignBaselineSeriesToTarget,
   buildCellSpotSeries,
   buildForecastModelCatalog,
+  buildRegionalScalarField,
   buildScheduleJobSpecFromConfig,
+  buildSpatialTransect,
   buildWindyStripColumns,
   computeCellComparisonDelta,
+  computeDefaultTransectEndpoints,
+  continuousLayerRgba,
   DEFAULT_FORECAST_CONFIG,
   deltaColorScale,
+  extractIsoContours,
   extractSpotSoilProfile,
   findNearestActiveCell,
   findOutletCell,
   formatScheduleCountdown,
   formatSignedDelta,
+  getIsoContourLevels,
   regionalCellValueAtHour,
   sampleSpatialWindAt,
   windCompassInfo,
@@ -711,4 +717,228 @@ test('ForecastFlow SSR markup renders rolling scheduler and alert center control
   );
   assert.match(html, /data-testid="forecast-schedule-btn"/);
   assert.match(html, /data-testid="forecast-alerts-btn"/);
+});
+
+test('bilinear scalar field and Marching Squares iso-contours handle absolute and delta fields', () => {
+  const { report, upstreamCell, outletCell } = makeSyntheticRegionalReport();
+  const northCell: RegionalCellSummary = {
+    ...outletCell,
+    iy: 1,
+    ix: 0,
+    lat: 29.5,
+    lon: 115.75,
+    elevation_m: 620,
+    slope_fos_min: 1.55,
+    routed_discharge_peak_m3s: 28,
+    cell_series: {
+      ...outletCell.cell_series!,
+      precip_mm_h: [0.2, 0.5, 1.0, 3.0, 7.0, 5.0, 3.0, 1.5, 0.5, 0.2],
+      slope_fos: [2.4, 2.3, 2.2, 1.9, 1.55, 1.6, 1.7, 1.8, 1.9, 2.0],
+    },
+  };
+  const neCell: RegionalCellSummary = {
+    ...outletCell,
+    iy: 1,
+    ix: 1,
+    lat: 29.5,
+    lon: 116.0,
+    elevation_m: 260,
+    slope_fos_min: 2.35,
+    routed_discharge_peak_m3s: 95,
+    cell_series: {
+      ...outletCell.cell_series!,
+      precip_mm_h: [0.1, 0.3, 0.8, 2.0, 4.0, 3.0, 2.0, 1.0, 0.3, 0.1],
+      slope_fos: [2.9, 2.85, 2.8, 2.65, 2.35, 2.4, 2.5, 2.6, 2.7, 2.8],
+    },
+  };
+  const richReport: ForecastReport = {
+    ...report,
+    regional: {
+      ...report.regional!,
+      ny: 2,
+      nx: 2,
+      bbox: [29.1, 115.6, 29.65, 116.15],
+      polygon: [
+        [29.1, 115.6],
+        [29.1, 116.15],
+        [29.65, 116.15],
+        [29.65, 115.6],
+      ],
+      active_cells: 4,
+      cells: [upstreamCell, outletCell, northCell, neCell],
+    },
+  };
+
+  const fosField = buildRegionalScalarField({
+    report: richReport,
+    layer: 'fos',
+    hourIdx: 4,
+    valueMode: 'peak',
+    rows: 24,
+    cols: 28,
+    latDistribution: 'linear',
+  });
+  assert.ok(fosField);
+  assert.equal(fosField.rows, 24);
+  assert.equal(fosField.cols, 28);
+  assert.ok(fosField.minVal <= 1.25);
+  assert.ok(fosField.maxVal >= 2.3);
+
+  const mercField = buildRegionalScalarField({
+    report: richReport,
+    layer: 'precip',
+    hourIdx: 4,
+    valueMode: 'instant',
+    rows: 16,
+    cols: 16,
+    latDistribution: 'mercator',
+  });
+  assert.ok(mercField);
+  assert.ok(mercField.lats[15] > mercField.lats[0]);
+
+  const contours = extractIsoContours(fosField, 'fos', 'peak', false);
+  assert.ok(contours.length >= 2);
+  assert.ok(contours.some((c) => c.isCritical && c.polylines.length > 0 && c.labelPoint != null));
+
+  const shiftedBase: ForecastReport = {
+    ...richReport,
+    regional: {
+      ...richReport.regional!,
+      cells: richReport.regional!.cells.map((c) => ({
+        ...c,
+        slope_fos_min: (c.slope_fos_min ?? 1.5) + (c.iy === 0 ? -0.35 : 0.35),
+      })),
+    },
+  };
+  const deltaField = buildRegionalScalarField({
+    report: richReport,
+    layer: 'fos',
+    hourIdx: 4,
+    valueMode: 'peak',
+    compareReport: shiftedBase,
+    compareAlignMode: 'epoch',
+    isDelta: true,
+    rows: 20,
+    cols: 20,
+  });
+  assert.ok(deltaField);
+  const deltaLevels = getIsoContourLevels(
+    'fos',
+    'peak',
+    true,
+    deltaField.minVal,
+    deltaField.maxVal,
+  );
+  assert.ok(deltaLevels.includes(0));
+  const deltaContours = extractIsoContours(deltaField, 'fos', 'peak', true);
+  assert.ok(deltaContours.some((c) => c.isZero));
+
+  const redFos = continuousLayerRgba('fos', -0.55, 'instant', true);
+  const blueFos = continuousLayerRgba('fos', 0.55, 'instant', true);
+  assert.ok(redFos[0] > redFos[2]);
+  assert.ok(blueFos[2] > blueFos[0]);
+});
+
+test('A->B spatial transect profiler builds upland-to-outlet cross-section and renders in SSR', () => {
+  const { report } = makeSyntheticRegionalReport();
+  const autoEndpoints = computeDefaultTransectEndpoints(report);
+  assert.ok(autoEndpoints);
+  const [ptA, ptB] = autoEndpoints;
+
+  const baselineReport: ForecastReport = {
+    ...report,
+    regional: {
+      ...report.regional!,
+      cells: report.regional!.cells.map((c) => ({
+        ...c,
+        routed_discharge_peak_m3s: (c.routed_discharge_peak_m3s ?? 10) * 0.7,
+      })),
+    },
+  };
+
+  const profile = buildSpatialTransect({
+    report,
+    start: ptA,
+    end: ptB,
+    hourIdx: 4,
+    activeLayer: 'discharge',
+    valueMode: 'peak',
+    compareReport: baselineReport,
+    compareAlignMode: 'epoch',
+    sampleCount: 32,
+  });
+
+  assert.equal(profile.stations.length, 32);
+  assert.equal(profile.stations[0].distanceKm, 0);
+  assert.equal(profile.stations[31].distanceKm, profile.totalDistanceKm);
+  assert.ok(profile.totalDistanceKm > 20);
+  assert.ok(profile.elevMaxM > profile.elevMinM);
+  assert.ok((profile.maxDischargeM3s ?? 0) >= 80);
+  assert.ok(
+    profile.stations.every((st) => st.baselineLayerVal != null && st.deltaLayerVal != null),
+  );
+
+  const mapHtml = renderToStaticMarkup(
+    createElement(ForecastMapCanvas, {
+      en: false,
+      theme: 'dark',
+      config: DEFAULT_FORECAST_CONFIG,
+      report,
+      activeLayer: 'discharge',
+      valueMode: 'peak',
+      activeHourIdx: 4,
+      playing: false,
+      selectedCellKey: null,
+      adhocPoint: null,
+      basemap: 'vector',
+      onBasemapChange: () => {},
+      onLayerChange: () => {},
+      onValueModeChange: () => {},
+      onHourChange: () => {},
+      onTogglePlay: () => {},
+      onSelectCell: () => {},
+      onPickAdhocPoint: () => {},
+      transectMode: false,
+      transectEndpoints: autoEndpoints,
+      hoveredTransectStation: profile.stations[10],
+      onToggleTransectMode: () => {},
+      onPickTransectPoint: () => {},
+      onApplyAutoTransect: () => {},
+      onClearTransect: () => {},
+    }),
+  );
+  assert.match(mapHtml, /data-testid="toggle-smooth-field"/);
+  assert.match(mapHtml, /data-testid="toggle-iso-contours"/);
+  assert.match(mapHtml, /data-testid="toggle-transect-tool"/);
+  assert.match(mapHtml, /data-testid="map-transect-overlay"/);
+  assert.match(mapHtml, /data-testid="map-transect-banner"/);
+  assert.match(mapHtml, /data-testid="map-transect-hover-pin"/);
+
+  const drawerHtml = renderToStaticMarkup(
+    createElement(ForecastSpotDrawer, {
+      en: false,
+      theme: 'dark',
+      report,
+      selectedCell: null,
+      activeHourIdx: 4,
+      expanded: true,
+      onToggleExpanded: () => {},
+      onSelectCell: () => {},
+      onHourChange: () => {},
+      compareReport: baselineReport,
+      compareLabel: 'Baseline',
+      activeLayer: 'discharge',
+      valueMode: 'peak',
+      transectProfile: profile,
+      hoveredTransectIdx: 10,
+      onHoverTransectIdx: () => {},
+      onRequestAutoTransect: () => {},
+      onStartDrawTransect: () => {},
+      onClearTransect: () => {},
+    }),
+  );
+  assert.match(drawerHtml, /data-testid="spot-chart-tab-transect"/);
+  assert.match(drawerHtml, /data-testid="spatial-transect-panel"/);
+  assert.match(drawerHtml, /data-testid="spatial-transect-svg"/);
+  assert.match(drawerHtml, /data-testid="transect-station-readout"/);
 });

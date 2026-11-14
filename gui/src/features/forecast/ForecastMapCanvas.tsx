@@ -12,12 +12,14 @@ import {
   computeCellComparisonDelta,
   continuousLayerRgba,
   deltaColorScale,
+  exposureCategoryMeta,
   extractIsoContours,
   formatLayerValue,
   formatSignedDelta,
   getDeltaLegendStops,
   getLayerLegendStops,
   haversineDistanceKm,
+  isStormSandboxModified,
   layerColorScale,
   regionalCellValueAtHour,
   regionalFlowEdges,
@@ -26,11 +28,13 @@ import {
   SPATIAL_LAYER_OPTIONS,
   traceCellHydroTopology,
   type ComparisonAlignMode,
+  type ExposureImpactAssessment,
   type ForecastConfigState,
   type ForecastReport,
   type RegionalCellSummary,
   type SpatialLayerId,
   type SpatialValueMode,
+  type StormSandboxSpec,
   type TransectEndpoint,
   type TransectStation,
 } from './forecast-model';
@@ -277,7 +281,16 @@ export type ForecastMapCanvasProps = {
   compareReport?: ForecastReport | null;
   compareLabel?: string | null;
   compareAlignMode?: ComparisonAlignMode;
+  compareIsSandboxBaseline?: boolean;
   onClearCompare?: () => void;
+  sandboxSpec?: StormSandboxSpec | null;
+  onResetSandbox?: () => void;
+  exposures?: ExposureImpactAssessment[];
+  selectedExposureId?: string | null;
+  exposurePinMode?: boolean;
+  onToggleExposurePinMode?: () => void;
+  onPickExposureLocation?: (pt: { lat: number; lon: number }) => void;
+  onSelectExposure?: (id: string) => void;
   transectMode?: boolean;
   transectDraftStart?: TransectEndpoint | null;
   transectEndpoints?: [TransectEndpoint, TransectEndpoint] | null;
@@ -311,7 +324,16 @@ export default function ForecastMapCanvas({
   compareReport = null,
   compareLabel = null,
   compareAlignMode = 'epoch',
+  compareIsSandboxBaseline = false,
   onClearCompare,
+  sandboxSpec = null,
+  onResetSandbox,
+  exposures = [],
+  selectedExposureId = null,
+  exposurePinMode = false,
+  onToggleExposurePinMode,
+  onPickExposureLocation,
+  onSelectExposure,
   transectMode = false,
   transectDraftStart = null,
   transectEndpoints = null,
@@ -325,9 +347,17 @@ export default function ForecastMapCanvas({
   const windCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ width: 920, height: 560 });
   const [showWindParticles, setShowWindParticles] = useState(true);
-  const [showDeltaChoropleth, setShowDeltaChoropleth] = useState(true);
+  const [showDeltaChoropleth, setShowDeltaChoropleth] = useState(!compareIsSandboxBaseline);
   const [smoothField, setSmoothField] = useState(true);
   const [showContours, setShowContours] = useState(true);
+
+  useEffect(() => {
+    if (compareReport && compareIsSandboxBaseline) {
+      setShowDeltaChoropleth(false);
+    } else if (compareReport) {
+      setShowDeltaChoropleth(true);
+    }
+  }, [compareReport, compareIsSandboxBaseline]);
 
   // Center & zoom computed from active report or draft config
   const domainTarget = useMemo(() => {
@@ -650,6 +680,11 @@ export default function ForecastMapCanvas({
     const py = e.clientY - rect.top;
     const geo = unproject(px, py);
     const pt = { lat: Number(geo.lat.toFixed(4)), lon: Number(geo.lon.toFixed(4)) };
+
+    if (exposurePinMode && onPickExposureLocation) {
+      onPickExposureLocation(pt);
+      return;
+    }
 
     if (transectMode && onPickTransectPoint) {
       onPickTransectPoint(pt);
@@ -1287,7 +1322,7 @@ export default function ForecastMapCanvas({
               <g
                 key={key}
                 data-testid={`map-cell-${cell.iy}-${cell.ix}`}
-                style={{ cursor: transectMode ? 'crosshair' : 'pointer' }}
+                style={{ cursor: transectMode || exposurePinMode ? 'crosshair' : 'pointer' }}
                 onMouseEnter={() => setHoveredCell(cell)}
                 onMouseLeave={() =>
                   setHoveredCell((cur) => (cur && cellKey(cur) === key ? null : cur))
@@ -1295,6 +1330,22 @@ export default function ForecastMapCanvas({
                 onClick={(ev) => {
                   ev.stopPropagation();
                   if (dragStateRef.current?.moved) return;
+                  if (exposurePinMode && onPickExposureLocation) {
+                    const rect = containerRef.current?.getBoundingClientRect();
+                    if (rect) {
+                      const gPt = unproject(ev.clientX - rect.left, ev.clientY - rect.top);
+                      onPickExposureLocation({
+                        lat: Number(gPt.lat.toFixed(4)),
+                        lon: Number(gPt.lon.toFixed(4)),
+                      });
+                    } else {
+                      onPickExposureLocation({
+                        lat: Number(cell.lat.toFixed(4)),
+                        lon: Number(cell.lon.toFixed(4)),
+                      });
+                    }
+                    return;
+                  }
                   if (transectMode && onPickTransectPoint) {
                     const rect = containerRef.current?.getBoundingClientRect();
                     if (rect) {
@@ -1633,6 +1684,100 @@ export default function ForecastMapCanvas({
               })()}
           </g>
         )}
+
+        {/* Exposed Assets / Critical Targets Marker Layer */}
+        {exposures.length > 0 && (
+          <g
+            className="wf-exposure-layer"
+            data-testid="map-exposure-pins"
+            pointerEvents={exposurePinMode || transectMode ? 'none' : undefined}
+          >
+            {exposures.map((item) => {
+              const [ex, ey] = project(item.exposure.lat, item.exposure.lon);
+              if (ex < -30 || ex > size.width + 30 || ey < -30 || ey > size.height + 30) {
+                return null;
+              }
+              const meta = exposureCategoryMeta(item.exposure.category, en);
+              const isSelected = item.exposure.id === selectedExposureId;
+              const toneColor =
+                item.peakLevel === 'danger'
+                  ? '#ef4444'
+                  : item.peakLevel === 'warning'
+                    ? '#f97316'
+                    : item.peakLevel === 'watch'
+                      ? '#38bdf8'
+                      : '#22c55e';
+              const leadReach =
+                item.firstDangerLeadH ?? item.firstWarningLeadH ?? item.firstWatchLeadH;
+              const shortTitle =
+                item.exposure.name.length > 9
+                  ? `${item.exposure.name.slice(0, 8)}…`
+                  : item.exposure.name;
+              return (
+                <g
+                  key={item.exposure.id}
+                  transform={`translate(${ex.toFixed(1)}, ${ey.toFixed(1)})`}
+                  className={`wf-exposure-pin ${isSelected ? 'is-selected' : ''} is-${item.peakLevel}`}
+                  data-testid={`map-exposure-pin-${item.exposure.id}`}
+                  style={{ cursor: 'pointer' }}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onSelectExposure?.(item.exposure.id);
+                    if (item.nearestCell) {
+                      onSelectCell(item.nearestCell);
+                    }
+                  }}
+                >
+                  {isSelected && (
+                    <circle
+                      r={18}
+                      fill="none"
+                      stroke="#fbbf24"
+                      strokeWidth={2}
+                      strokeDasharray="3 2"
+                    />
+                  )}
+                  <path
+                    d="M0,-13 L11,-2 L0,11 L-11,-2 Z"
+                    fill={toneColor}
+                    stroke="#ffffff"
+                    strokeWidth={1.6}
+                  />
+                  <text
+                    y={1}
+                    textAnchor="middle"
+                    dominantBaseline="middle"
+                    fontSize={10}
+                    style={{ pointerEvents: 'none' }}
+                  >
+                    {meta.icon}
+                  </text>
+                  <g transform="translate(0, 21)" style={{ pointerEvents: 'none' }}>
+                    <rect
+                      x={-48}
+                      y={-9}
+                      width={96}
+                      height={16}
+                      rx={4}
+                      fill={theme === 'light' ? 'rgba(255,255,255,0.92)' : 'rgba(15, 23, 42, 0.88)'}
+                      stroke={toneColor}
+                      strokeWidth={0.9}
+                    />
+                    <text
+                      y={2}
+                      textAnchor="middle"
+                      fontSize={9.5}
+                      fontWeight={700}
+                      fill={theme === 'light' ? '#0f172a' : '#f8fafc'}
+                    >
+                      {leadReach != null ? `${shortTitle} T+${leadReach}h` : shortTitle}
+                    </text>
+                  </g>
+                </g>
+              );
+            })}
+          </g>
+        )}
       </svg>
 
       {/* Dynamic 10m Wind Particle Streamlines Canvas Overlay */}
@@ -1740,6 +1885,54 @@ export default function ForecastMapCanvas({
         </div>
       )}
 
+      {/* Active Exposure Pinning Banner */}
+      {exposurePinMode && (
+        <div
+          className="wf-exposure-banner"
+          data-map-control="true"
+          data-testid="map-exposure-banner"
+        >
+          <span>
+            📍{' '}
+            {en
+              ? 'Exposure Pinning Active — click anywhere on map to place a settlement / reservoir / bridge asset'
+              : '承灾点标绘模式：请在地图上点击需要设防评估的村镇、水库或桥梁位置'}
+          </span>
+          {onToggleExposurePinMode && (
+            <button
+              type="button"
+              className="wf-callout-close"
+              aria-label={en ? 'Exit pin mode' : '退出标绘'}
+              onClick={onToggleExposurePinMode}
+            >
+              ×
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Active What-If Storm Sandbox Banner */}
+      {sandboxSpec && isStormSandboxModified(sandboxSpec) && (
+        <div className="wf-sandbox-banner" data-map-control="true" data-testid="map-sandbox-banner">
+          <span>
+            🧪{' '}
+            {en
+              ? `Storm Stress ×${sandboxSpec.precipMultiplier.toFixed(2)} · Soil ${sandboxSpec.antecedentSatOffsetPct >= 0 ? '+' : ''}${sandboxSpec.antecedentSatOffsetPct.toFixed(0)}% · Shift ${sandboxSpec.stormShiftHours >= 0 ? '+' : ''}${sandboxSpec.stormShiftHours}h`
+              : `暴雨推演：雨强 ×${sandboxSpec.precipMultiplier.toFixed(2)} · 前期土壤 ${sandboxSpec.antecedentSatOffsetPct >= 0 ? '+' : ''}${sandboxSpec.antecedentSatOffsetPct.toFixed(0)}% · 时移 ${sandboxSpec.stormShiftHours >= 0 ? '+' : ''}${sandboxSpec.stormShiftHours}h`}
+          </span>
+          {onResetSandbox && (
+            <button
+              type="button"
+              className="wf-pill-btn"
+              data-testid="map-sandbox-reset-btn"
+              onClick={onResetSandbox}
+            >
+              {en ? '↺ Reset 1.0×' : '↺ 还原原预报'}
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Top-Right Basemap, Wind Toggle, Zoom & Cursor Controls */}
       <div className="wf-map-topright" data-map-control="true">
         <div className="wf-basemap-pills">
@@ -1801,6 +1994,21 @@ export default function ForecastMapCanvas({
               {en ? '📏 Transect' : '📏 剖面切割'}
             </button>
           )}
+          {onToggleExposurePinMode && (
+            <button
+              type="button"
+              data-testid="toggle-exposure-pin-mode"
+              className={`wf-pill-btn ${exposurePinMode ? 'is-active' : ''}`}
+              onClick={onToggleExposurePinMode}
+              title={
+                en
+                  ? 'Drop exposed village / reservoir / bridge asset on map'
+                  : '在地图上标绘村镇/水库/桥梁承灾点并自动计算风险到达时刻'
+              }
+            >
+              {en ? '📍 Assets' : '📍 承灾点'}
+            </button>
+          )}
         </div>
         <div className="wf-zoom-stack">
           <button
@@ -1856,7 +2064,7 @@ export default function ForecastMapCanvas({
       </div>
 
       {/* Windy-Style Spot Callout Flag above Clicked Grid Cell */}
-      {calloutTarget && (
+      {calloutTarget && !exposurePinMode && !transectMode && (
         <div
           className="wf-spot-callout"
           data-map-control="true"

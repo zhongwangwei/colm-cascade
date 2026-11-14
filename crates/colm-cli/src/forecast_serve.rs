@@ -815,6 +815,31 @@ fn route_api(
                 }
             }
         }
+        ("GET", "/api/forecast/exposures") => {
+            let items = forecast_store::list_exposures(&state.runs_dir);
+            return write_json(&mut stream, 200, "OK", cors, &json!(items));
+        }
+        ("PUT", "/api/forecast/exposures") => {
+            let incoming: Vec<forecast_store::ForecastExposurePin> =
+                match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return write_error(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            cors,
+                            &format!("Invalid exposures JSON: {err}"),
+                        );
+                    }
+                };
+            match forecast_store::save_exposures(&state.runs_dir, incoming) {
+                Ok(saved) => return write_json(&mut stream, 200, "OK", cors, &json!(saved)),
+                Err(err) => {
+                    return write_error(&mut stream, 400, "Bad Request", cors, &err.to_string());
+                }
+            }
+        }
         ("POST", "/api/forecast/watershed") => match handle_watershed_upload(&req) {
             Ok(val) => return write_json(&mut stream, 200, "OK", cors, &val),
             Err(err) => {
@@ -1983,6 +2008,52 @@ mod tests {
         );
         assert_eq!(st_ws, 200, "ws_body={ws_body}");
         assert!(ws_body.contains("\"vertex_count\":4"));
+
+        // 5. Exposures GET -> PUT -> GET round-trip
+        let (st_exp0, body_exp0) = http_raw(
+            srv.local_addr,
+            "GET",
+            "/api/forecast/exposures",
+            &[("Authorization", "Bearer secret-xyz")],
+            b"",
+        );
+        assert_eq!(st_exp0, 200);
+        assert_eq!(body_exp0.trim(), "[]");
+
+        let exp_payload = serde_json::to_vec(&json!([{
+            "id": "exp_demo_1",
+            "name": "北川下游跨河大桥",
+            "category": "bridge",
+            "lat": 31.82,
+            "lon": 104.46,
+            "population": 350,
+            "warnDischargeM3s": 180.0,
+            "warnFos": 1.28,
+            "warnPrecipMmH": 16.0
+        }]))
+        .unwrap();
+        let (st_exp_put, body_exp_put) = http_raw(
+            srv.local_addr,
+            "PUT",
+            "/api/forecast/exposures",
+            &[
+                ("Authorization", "Bearer secret-xyz"),
+                ("Content-Type", "application/json"),
+            ],
+            &exp_payload,
+        );
+        assert_eq!(st_exp_put, 200, "body_exp_put={body_exp_put}");
+        assert!(body_exp_put.contains("exp_demo_1"));
+
+        let (st_exp1, body_exp1) = http_raw(
+            srv.local_addr,
+            "GET",
+            "/api/forecast/exposures",
+            &[("Authorization", "Bearer secret-xyz")],
+            b"",
+        );
+        assert_eq!(st_exp1, 200);
+        assert!(body_exp1.contains("北川下游跨河大桥"));
 
         srv.stop();
         let _ = fs::remove_dir_all(&web_dir);

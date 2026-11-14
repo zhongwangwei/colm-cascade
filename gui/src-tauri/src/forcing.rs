@@ -1311,3 +1311,41 @@ pub async fn forecast_alerts_ack(
         .map_err(|error| format!("确认预警记录失败：{error}"))?;
     serde_json::from_str(&json).map_err(|error| format!("确认预警记录返回 JSON 解析失败：{error}"))
 }
+
+#[tauri::command]
+pub async fn forecast_exposures_get(runs_dir: Option<String>) -> Result<serde_json::Value, String> {
+    let mut args = vec!["forecast-exposures-get".to_string()];
+    push_optional_runs_dir(&mut args, runs_dir);
+    let json = crate::sidecar::capture_preparation_async(args)
+        .await
+        .map_err(|error| format!("读取重点承灾点清单失败：{error}"))?;
+    serde_json::from_str(&json)
+        .map_err(|error| format!("读取重点承灾点清单返回 JSON 解析失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn forecast_exposures_save(
+    payload_json: String,
+    runs_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "colm_forecast_exp_{}_{nanos}.json",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, payload_json.as_bytes())
+        .map_err(|error| format!("写入临时承灾点清单文件失败：{error}"))?;
+    let mut args = vec![
+        "forecast-exposures-save".to_string(),
+        tmp_path.display().to_string(),
+    ];
+    push_optional_runs_dir(&mut args, runs_dir);
+    let res = crate::sidecar::capture_preparation_async(args).await;
+    let _ = std::fs::remove_file(&tmp_path);
+    let json = res.map_err(|error| format!("保存重点承灾点清单失败：{error}"))?;
+    serde_json::from_str(&json)
+        .map_err(|error| format!("保存重点承灾点清单返回 JSON 解析失败：{error}"))
+}

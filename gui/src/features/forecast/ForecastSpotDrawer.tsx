@@ -5,13 +5,16 @@ import {
   alignBaselineSeriesToTarget,
   buildCellSpotSeries,
   buildWindyStripColumns,
+  computeCriticalRainfallIdAnalysis,
   extractSpotSoilProfile,
   findOutletCell,
+  formatCriticalIdCsv,
   formatLayerValue,
   formatSignedDelta,
   igbpLandtypeLabel,
   severityLabel,
   type ComparisonAlignMode,
+  type CriticalIdPoint,
   type ForecastReport,
   type ForecastSeries,
   type RegionalCellSummary,
@@ -23,7 +26,7 @@ import {
 import { exportForecastText } from './forecast-api';
 
 export type SpotChartTab =
-  'hydro' | 'soil_fos' | 'soil_profile' | 'transect' | 'energy_snow' | 'forcing';
+  'hydro' | 'soil_fos' | 'soil_profile' | 'id_curve' | 'transect' | 'energy_snow' | 'forcing';
 export type SpotTargetKind = 'cell' | 'outlet' | 'domain';
 
 function soilMoistureColor(satPct: number): string {
@@ -108,6 +111,7 @@ export default function ForecastSpotDrawer({
   onStartDrawTransect,
   onClearTransect,
 }: ForecastSpotDrawerProps) {
+  const [hoveredIdPoint, setHoveredIdPoint] = useState<CriticalIdPoint | null>(null);
   const [chartTab, setChartTab] = useState<SpotChartTab>(() =>
     transectProfile ? 'transect' : 'hydro',
   );
@@ -544,6 +548,26 @@ export default function ForecastSpotDrawer({
     });
   };
 
+  const criticalId = useMemo(
+    () =>
+      computeCriticalRainfallIdAnalysis({
+        report,
+        selectedCell: targetCell,
+        baselineReport: compareReport,
+        en,
+      }),
+    [report, targetCell, compareReport, en],
+  );
+
+  const handleExportCriticalIdCsv = async () => {
+    await exportForecastText({
+      suggestedName: `${report.site_name}_critical_id_curve.csv`,
+      content: formatCriticalIdCsv(criticalId),
+      mimeType: 'text/csv;charset=utf-8',
+      title: en ? 'Export Critical Rainfall I-D CSV' : '导出滑坡临界雨量 I–D 阈值表 CSV',
+    });
+  };
+
   const handleExportTransectCsv = async () => {
     if (!transectProfile) return;
     const header = [
@@ -893,6 +917,7 @@ export default function ForecastSpotDrawer({
                   ['hydro', en ? 'Hydrology & Runoff' : '水文产汇流'],
                   ['soil_fos', en ? 'Soil Moisture & FoS' : '土壤水与滑坡 FoS'],
                   ['soil_profile', en ? 'Soil Profile (z–t)' : '土壤剖面热力图'],
+                  ['id_curve', en ? 'Critical I–D' : '临界雨量 I–D'],
                   ...(Boolean(reg && reg.cells.length >= 2) || Boolean(transectProfile)
                     ? ([['transect', en ? 'Transect (A→B)' : '空间剖面 A→B']] as [
                         SpotChartTab,
@@ -924,7 +949,237 @@ export default function ForecastSpotDrawer({
               ))}
             </div>
             <div className="wf-spot-uplot-wrap">
-              {chartTab === 'transect' ? (
+              {chartTab === 'id_curve' ? (
+                <div className="wf-id-panel" data-testid="critical-id-panel">
+                  <div className="wf-id-head">
+                    <div className="wf-id-summary">
+                      <span className={`wf-risk-pill is-${criticalId.worstLevel}`}>
+                        {severityLabel(criticalId.worstLevel, en)} ·{' '}
+                        {criticalId.maxWarningRatio.toFixed(2)}×
+                      </span>
+                      <span>
+                        {en ? criticalId.targetLabelEn : criticalId.targetLabelZh} · ∠{' '}
+                        {criticalId.slopeDeg.toFixed(1)}° · θ₀{' '}
+                        {criticalId.antecedentSatPct.toFixed(0)}%
+                      </span>
+                      <span>
+                        {criticalId.shortestExceedDurationH != null
+                          ? en
+                            ? `Exceeds warning @ D=${criticalId.shortestExceedDurationH}h`
+                            : `最短超警戒历时 D = ${criticalId.shortestExceedDurationH}h`
+                          : en
+                            ? 'Below I–D warning envelope'
+                            : '全程低于橙色临界雨量包络线'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="wf-pill-btn"
+                      data-testid="export-id-csv-btn"
+                      onClick={() => void handleExportCriticalIdCsv()}
+                    >
+                      {en ? '⬇ I–D CSV' : '⬇ 导出 I–D CSV'}
+                    </button>
+                  </div>
+
+                  {(() => {
+                    const pts = criticalId.points;
+                    const padL = 50;
+                    const padR = 16;
+                    const padT = 12;
+                    const padB = 24;
+                    const plotW = 720 - padL - padR;
+                    const plotH = 162 - padT - padB;
+                    const xMin = Math.log10(1);
+                    const xMax = Math.log10(Math.max(24, pts[pts.length - 1]?.durationH ?? 72));
+                    const maxVal = pts.reduce(
+                      (m, p) =>
+                        Math.max(
+                          m,
+                          p.maxIntensityMmH,
+                          p.baselineIntensityMmH ?? 0,
+                          p.dangerThreshMmH,
+                        ),
+                      20,
+                    );
+                    const yMin = Math.log10(0.2);
+                    const yMax = Math.log10(Math.max(30, maxVal * 1.35));
+                    const mapX = (d: number) =>
+                      padL +
+                      ((Math.log10(Math.max(1, d)) - xMin) / Math.max(0.1, xMax - xMin)) * plotW;
+                    const mapY = (val: number) =>
+                      padT +
+                      (1 - (Math.log10(Math.max(0.2, val)) - yMin) / Math.max(0.1, yMax - yMin)) *
+                        plotH;
+
+                    const lineStr = (pick: (p: CriticalIdPoint) => number | null) =>
+                      pts
+                        .map((p) => {
+                          const v = pick(p);
+                          return v != null
+                            ? `${mapX(p.durationH).toFixed(1)},${mapY(v).toFixed(1)}`
+                            : null;
+                        })
+                        .filter((s): s is string => Boolean(s))
+                        .join(' ');
+
+                    const yGuides = [0.5, 1, 2, 5, 10, 25, 50].filter(
+                      (v) => Math.log10(v) >= yMin && Math.log10(v) <= yMax,
+                    );
+                    const hasBaseline = pts.some((p) => p.baselineIntensityMmH != null);
+
+                    return (
+                      <>
+                        <svg
+                          viewBox="0 0 720 162"
+                          className="wf-id-svg"
+                          data-testid="critical-id-svg"
+                          onMouseLeave={() => setHoveredIdPoint(null)}
+                        >
+                          {yGuides.map((gVal) => {
+                            const gy = mapY(gVal);
+                            return (
+                              <g key={gVal}>
+                                <line
+                                  x1={padL}
+                                  y1={gy}
+                                  x2={padL + plotW}
+                                  y2={gy}
+                                  stroke="var(--border)"
+                                  strokeDasharray="2 3"
+                                  strokeWidth={0.8}
+                                />
+                                <text
+                                  x={padL - 5}
+                                  y={gy + 3}
+                                  textAnchor="end"
+                                  className="wf-soil-axis-text"
+                                >
+                                  {gVal}
+                                </text>
+                              </g>
+                            );
+                          })}
+                          <text
+                            x={8}
+                            y={padT + plotH / 2}
+                            transform={`rotate(-90, 8, ${padT + plotH / 2})`}
+                            textAnchor="middle"
+                            className="wf-soil-axis-text"
+                          >
+                            I (mm/h)
+                          </text>
+                          {pts.map((p) => (
+                            <g key={`x_${p.durationH}`}>
+                              <line
+                                x1={mapX(p.durationH)}
+                                y1={padT}
+                                x2={mapX(p.durationH)}
+                                y2={padT + plotH}
+                                stroke="var(--border)"
+                                strokeWidth={0.6}
+                                opacity={0.55}
+                              />
+                              <text
+                                x={mapX(p.durationH)}
+                                y={padT + plotH + 14}
+                                textAnchor="middle"
+                                className="wf-soil-axis-text"
+                              >
+                                {p.durationH}h
+                              </text>
+                            </g>
+                          ))}
+                          {/* Power-law I-D Threshold Envelopes */}
+                          <polyline
+                            fill="none"
+                            stroke="#38bdf8"
+                            strokeWidth={1.3}
+                            strokeDasharray="4 3"
+                            points={lineStr((p) => p.watchThreshMmH)}
+                          />
+                          <polyline
+                            fill="none"
+                            stroke="#f97316"
+                            strokeWidth={1.7}
+                            strokeDasharray="5 3"
+                            points={lineStr((p) => p.warnThreshMmH)}
+                          />
+                          <polyline
+                            fill="none"
+                            stroke="#ef4444"
+                            strokeWidth={1.8}
+                            points={lineStr((p) => p.dangerThreshMmH)}
+                          />
+                          {hasBaseline && (
+                            <polyline
+                              fill="none"
+                              stroke="#c084fc"
+                              strokeWidth={1.5}
+                              strokeDasharray="3 3"
+                              points={lineStr((p) => p.baselineIntensityMmH)}
+                            />
+                          )}
+                          {/* Active Forecast / Sandbox Storm Curve */}
+                          <polyline
+                            fill="none"
+                            stroke={theme === 'light' ? '#0284c7' : '#38bdf8'}
+                            strokeWidth={2.4}
+                            points={lineStr((p) => p.maxIntensityMmH)}
+                          />
+                          {pts.map((p) => {
+                            const cx = mapX(p.durationH);
+                            const cy = mapY(p.maxIntensityMmH);
+                            const dotFill =
+                              p.exceedLevel === 'danger'
+                                ? '#ef4444'
+                                : p.exceedLevel === 'warning'
+                                  ? '#f97316'
+                                  : p.exceedLevel === 'watch'
+                                    ? '#38bdf8'
+                                    : '#22c55e';
+                            return (
+                              <circle
+                                key={`pt_${p.durationH}`}
+                                cx={cx}
+                                cy={cy}
+                                r={hoveredIdPoint?.durationH === p.durationH ? 6.2 : 4.5}
+                                fill={dotFill}
+                                stroke="#ffffff"
+                                strokeWidth={1.4}
+                                style={{ cursor: 'pointer' }}
+                                onMouseEnter={() => setHoveredIdPoint(p)}
+                                onClick={() => {
+                                  if (p.peakEndIso) {
+                                    const idx = report.series.time_iso.indexOf(p.peakEndIso);
+                                    if (idx >= 0) onHourChange(idx);
+                                  }
+                                }}
+                              />
+                            );
+                          })}
+                        </svg>
+                        <div className="wf-id-legend">
+                          <span className="is-storm">● {en ? 'Storm Max I' : '本次预报雨强'}</span>
+                          {hasBaseline && (
+                            <span className="is-base">┄ {en ? 'Baseline' : '基准/原预报'}</span>
+                          )}
+                          <span className="is-watch">┄ {en ? 'Watch I-D' : '蓝色关注'}</span>
+                          <span className="is-warn">┄ {en ? 'Warn I-D' : '橙色警戒'}</span>
+                          <span className="is-danger">— {en ? 'Danger I-D' : '红色危险'}</span>
+                          <span className="wf-transect-probe">
+                            {(() => {
+                              const probe = hoveredIdPoint ?? pts[2] ?? pts[0];
+                              if (!probe) return '';
+                              return `D=${probe.durationH}h: ${probe.maxIntensityMmH.toFixed(2)} mm/h (${probe.cumRainMm.toFixed(1)}mm) / ${en ? 'Warn' : '警戒'} ${probe.warnThreshMmH.toFixed(2)} (${probe.warnRatio.toFixed(2)}×)`;
+                            })()}
+                          </span>
+                        </div>
+                      </>
+                    );
+                  })()}
+                </div>
+              ) : chartTab === 'transect' ? (
                 <div className="wf-transect-panel" data-testid="spatial-transect-panel">
                   {!transectProfile ? (
                     <div className="wf-transect-empty">

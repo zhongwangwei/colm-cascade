@@ -1436,6 +1436,35 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
             let state = forecast_store::get_schedule_state(&runs_dir);
             println!("{}", serde_json::to_string(&state)?);
         }
+        "forecast-exposures-get" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let items = forecast_store::list_exposures(&runs_dir);
+            println!("{}", serde_json::to_string(&items)?);
+        }
+        "forecast-exposures-save" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let input_arg =
+                opts.positional_at(0, "an exposure pins JSON path or '-' for stdin")?;
+            let raw = if input_arg.as_os_str() == "-" {
+                use std::io::Read;
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                std::fs::read_to_string(&input_arg).with_context(|| {
+                    format!("Cannot read exposures JSON '{}'", input_arg.display())
+                })?
+            };
+            let incoming: Vec<forecast_store::ForecastExposurePin> = serde_json::from_str(&raw)?;
+            let saved = forecast_store::save_exposures(&runs_dir, incoming)?;
+            println!("{}", serde_json::to_string(&saved)?);
+        }
         "forecast-serve" => {
             let bind_addr = opts
                 .get("--bind")

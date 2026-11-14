@@ -217,12 +217,13 @@ target/release/colm-cli forecast-serve \
 cd gui && npm run dev
 ```
 
-- **Windy 风格交互工作台**：内置高清离线地理底图（并支持切换 Esri Dark/Topo 瓦片）、**双线性平滑连续热力等值场 + Marching Squares 等值线标注**（可一键切换平滑等值场 / 离散格网与流域边界裁剪）、9 类逐时/极值空间图层、10m 动态流场风羽/流线动画（Wind Particle Overlay）与时间轴播放器（`TimeScrubber`）；支持**地图 `A → B` 空间剖面切割**（任意两点或一键「自动流域剖面」生成沿程地形高程、产流/饱和度、汇流 `Q` 与边坡安全系数 `FoS` 联动剖面并支持 CSV 导出）；点击任意格点自动弹出浮动气泡并高亮 D8 上下游汇流路径，底部同步展开多要素横向时间条带（`WindyTimeStrip`）、`uPlot` 物理曲线/10 层土壤垂向剖面热图（支持逐格点 CSV 导出）及**跨批次差异对比（Δ Overlay + 双曲线叠加）**；点击网格外空白坐标可一键发起该经纬度的实时单点模拟。
+- **Windy 风格交互工作台**：内置高清离线地理底图（并支持切换 Esri Dark/Topo 瓦片）、**双线性平滑连续热力等值场 + Marching Squares 等值线标注**（可一键切换平滑等值场 / 离散格网与流域边界裁剪）、9 类逐时/极值空间图层、10m 动态流场风羽/流线动画（Wind Particle Overlay）与时间轴播放器（`TimeScrubber`）；支持**暴雨情景压力测试 / What-If 推演**（雨强倍增 `0.4–3.0×`、前期土壤饱和度偏置、雨峰时移与 D8 河网汇流/无限边坡 `FoS` 实时重算）、**滑坡临界雨量 `I–D` 阈值包络线**、**重点承灾点地图标绘与 `T+h` 风险到达研判**以及**地图 `A → B` 空间剖面切割**（任意两点或一键「自动流域剖面」生成沿程地形高程、产流/饱和度、汇流 `Q` 与边坡安全系数 `FoS` 联动剖面并支持 CSV 导出）；点击任意格点自动弹出浮动气泡并高亮 D8 上下游汇流路径，底部同步展开多要素横向时间条带（`WindyTimeStrip`）、`uPlot` 物理曲线/10 层土壤垂向剖面热图（支持逐格点 CSV 导出）及**跨批次差异对比（Δ Overlay + 双曲线叠加）**；点击网格外空白坐标可一键发起该经纬度的实时单点模拟。
 - **后台定时滚动起报与 Webhook 预警推送**：支持按 `15m ~ 24h` 周期在服务端（及桌面端）自动绑定当前靶区与模型滚动起报、按保留上限自动修剪旧的定时快照（不误删手动快照）、前端 10 秒轮询自动加载最新批次并对比前一版，以及风险跨过阈值（Watch/Warning/Danger）时自动入库未读预警并推送 JSON Webhook 回调。
 - **服务端 REST + SSE 接口（`/api/forecast/*`）**：
   - `GET /api/forecast/status`、`GET /api/forecast/models`：查询引擎二进制、可用模型修订、鉴权要求及当前调度/未读预警摘要。
   - `POST /api/forecast/jobs`、`GET /api/forecast/jobs/:id`、`GET /api/forecast/jobs/:id/events`、`POST /api/forecast/jobs/:id/cancel`：提交后台异步起报作业，通过 SSE 推送 `--progress-stderr` 真实阶段进度与日志并支持取消；刷新或关闭网页后后台计算仍持续完成。
   - `GET/PUT /api/forecast/schedule`、`POST /api/forecast/schedule/trigger`、`POST /api/forecast/alerts/ack`：读写滚动起报调度策略（`.store/schedule.json`）、手动立即触发定时批次，以及确认灾害预警通知（`.store/alerts.json`）。
+  - `GET/PUT /api/forecast/exposures`：持久化管理流域重点承灾点（村镇/水库/桥梁/学校/堤防及设防阈值，存储于 `.store/exposures.json`，同步对应桌面端 `forecast_exposures_get/save` 与 CLI `forecast-exposures-get/save`）。
   - `GET/POST/DELETE /api/forecast/runs`、`GET /api/forecast/runs/:id`、`GET /api/forecast/runs/:id/download/:kind`：基于 `--runs-dir`（`.store/index.json` + `<id>.json`）实现磁盘级起报历史持久化，并支持 NetCDF/JSON 产物下载。
   - `POST /api/forecast/watershed`：直接上传并解析 `.geojson`、`.json`、`.shp` 或 Shapefile `.zip` 压缩包完成流域边界裁剪。
   - 开启 `--token` 后，所有写操作与受保护接口均采用常量时间比较校验 `Authorization: Bearer <token>`（SSE 支持 `?token=` 查询参数）。

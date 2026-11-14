@@ -1580,10 +1580,17 @@ export function formatRegionalCellsCsv(report: ForecastReport): string | null {
   return `${cols.join(',')}\n${rows.join('\n')}\n`;
 }
 
+export type BriefingMarkdownExtras = {
+  sandbox?: StormSandboxSpec | null;
+  exposureAssessments?: ExposureImpactAssessment[] | null;
+  criticalId?: CriticalRainfallIdAnalysis | null;
+};
+
 export function formatBriefingMarkdown(
   report: ForecastReport,
   modelName: string,
   en: boolean,
+  extras?: BriefingMarkdownExtras,
 ): string {
   const s = report.summary;
   const ensLinesEn =
@@ -1703,6 +1710,56 @@ export function formatBriefingMarkdown(
         ),
       );
     }
+  }
+  if (extras?.sandbox && isStormSandboxModified(extras.sandbox)) {
+    const sb = extras.sandbox;
+    const shiftStr = `${sb.stormShiftHours >= 0 ? '+' : ''}${sb.stormShiftHours}h`;
+    const satStr = `${sb.antecedentSatOffsetPct >= 0 ? '+' : ''}${sb.antecedentSatOffsetPct.toFixed(0)}%`;
+    if (en) {
+      lines.push(
+        '',
+        '## What-If Storm Stress Scenario',
+        `- **Precipitation Multiplier**: ${sb.precipMultiplier.toFixed(2)}x | **Antecedent Soil Offset**: ${satStr} | **Storm Shift**: ${shiftStr}`,
+      );
+    } else {
+      lines.push(
+        '',
+        '## 暴雨情景假设推演（What-If Stress Test）',
+        `- **雨强倍率**：${sb.precipMultiplier.toFixed(2)}× ｜ **前期土壤饱和度偏置**：${satStr} ｜ **雨峰时移**：${shiftStr}`,
+      );
+    }
+  }
+  if (extras?.criticalId) {
+    const cid = extras.criticalId;
+    if (en) {
+      lines.push(
+        '',
+        '## Critical Rainfall I-D Threshold Check',
+        `- **Target**: ${cid.targetLabelEn} (slope ${cid.slopeDeg.toFixed(1)}°, T0 soil sat ${cid.antecedentSatPct.toFixed(1)}%)`,
+        `- **Max Warning Exceedance Ratio**: ${cid.maxWarningRatio.toFixed(2)}x${cid.shortestExceedDurationH != null ? ` (first exceeded @ D = ${cid.shortestExceedDurationH}h)` : ' (below warning threshold)'}`,
+      );
+    } else {
+      lines.push(
+        '',
+        '## 滑坡临界雨量 I–D 阈值判据',
+        `- **判据对象**：${cid.targetLabelZh}（坡度 ${cid.slopeDeg.toFixed(1)}°，起报前土壤饱和度 ${cid.antecedentSatPct.toFixed(1)}%）`,
+        `- **橙色阈值最大超标比**：${cid.maxWarningRatio.toFixed(2)}×${cid.shortestExceedDurationH != null ? `（最短超标历时 D = ${cid.shortestExceedDurationH}h）` : '（未超过橙色警戒包络线）'}`,
+      );
+    }
+  }
+  if (extras?.exposureAssessments && extras.exposureAssessments.length > 0) {
+    lines.push(
+      '',
+      en ? '## Exposed Assets Arrival & Impact Assessment' : '## 重点承灾点暴露影响与风险到达时刻',
+      ...extras.exposureAssessments.map((item) => {
+        const meta = exposureCategoryMeta(item.exposure.category, en);
+        const lead = en ? item.arrivalSummaryEn : item.arrivalSummaryZh;
+        const qStr =
+          item.peakDischargeM3s != null ? `, Qmax ${item.peakDischargeM3s.toFixed(1)} m³/s` : '';
+        const fosStr = item.minSlopeFos != null ? `, min FoS ${item.minSlopeFos.toFixed(2)}` : '';
+        return `- **${meta.icon} ${item.exposure.name}** [${meta.label} · ${severityLabel(item.peakLevel, en)}]: ${lead} (P1h ${item.peakPrecip1hMmH.toFixed(1)} mm/h${qStr}${fosStr})`;
+      }),
+    );
   }
   return `${lines.join('\n')}\n`;
 }
@@ -4571,4 +4628,1483 @@ export function buildSpatialTransect(opts: {
         : null,
     stations,
   };
+}
+
+// ============================================================================
+// What-If Storm Sandbox, Critical I-D Curve & Exposed Assets Impact Engine
+// ============================================================================
+
+export type StormSandboxSpec = {
+  /** Precipitation intensity multiplier over the forecast horizon [T0, end] (0.4 .. 3.0) */
+  precipMultiplier: number;
+  /** Additive offset to antecedent / initial soil saturation in percentage points (-15 .. +30) */
+  antecedentSatOffsetPct: number;
+  /** Time shift of forecast precipitation pulse within [T0, end] in hours (-12 .. +12) */
+  stormShiftHours: number;
+  /** Automatically compare against the unperturbed original forecast */
+  compareWithOriginal: boolean;
+};
+
+export const DEFAULT_STORM_SANDBOX: StormSandboxSpec = {
+  precipMultiplier: 1.0,
+  antecedentSatOffsetPct: 0,
+  stormShiftHours: 0,
+  compareWithOriginal: true,
+};
+
+export function isStormSandboxModified(spec: StormSandboxSpec): boolean {
+  return (
+    Math.abs(spec.precipMultiplier - 1.0) > 1e-3 ||
+    Math.abs(spec.antecedentSatOffsetPct) > 0.25 ||
+    Math.round(spec.stormShiftHours) !== 0
+  );
+}
+
+/**
+ * Infinite-slope Factor of Safety matching crates/colm-forecast/src/hydro_routing.rs.
+ */
+export function computeInfiniteSlopeFos(macroSlopeDeg: number, soilSatPct: number): number {
+  const betaDeg = clampNumber(6.0 + 5.5 * Math.max(0, macroSlopeDeg), 6.0, 42.0);
+  const betaRad = (betaDeg * Math.PI) / 180;
+  const phiRad = (30.0 * Math.PI) / 180;
+  const sinBeta = Math.sin(betaRad);
+  const cosBeta = Math.cos(betaRad);
+  const tanBeta = Math.tan(betaRad);
+  const mw = clampNumber(soilSatPct / 100, 0, 1);
+  const cTerm = 0.22 / Math.max(0.05, sinBeta * cosBeta);
+  const fTerm = (Math.tan(phiRad) / Math.max(0.05, tanBeta)) * (1 - 0.5 * mw);
+  return Math.round(clampNumber(cTerm + fTerm, 0.4, 5.0) * 100) / 100;
+}
+
+const API_DECAY_HOURLY = Math.pow(0.85, 1 / 24);
+
+function runoffCoeffFromSat(satPct: number): number {
+  return clampNumber(0.08 + 0.62 * Math.pow(clampNumber(satPct / 100, 0, 1), 1.6), 0.05, 0.88);
+}
+
+function perturbHydroVectors(opts: {
+  precipOrig: number[];
+  runoffOrig: number[];
+  satOrig: number[];
+  scvOrig?: number[];
+  apiOrig?: number[];
+  t0Index: number;
+  slopeDeg: number;
+  includeFos: boolean;
+  spec: StormSandboxSpec;
+}): {
+  precip: number[];
+  cumPrecip: number[];
+  api: number[];
+  soilSat: number[];
+  runoff: number[];
+  slopeFos: number[];
+} {
+  const { precipOrig, runoffOrig, satOrig, scvOrig, apiOrig, t0Index, slopeDeg, includeFos, spec } =
+    opts;
+  const n = precipOrig.length;
+  const t0 = clampNumber(t0Index, 0, Math.max(0, n - 1));
+  const mult = clampNumber(spec.precipMultiplier, 0.25, 4.0);
+  const satOffset = clampNumber(spec.antecedentSatOffsetPct, -25, 40);
+  const shift = Math.round(clampNumber(spec.stormShiftHours, -12, 12));
+
+  const precip = new Array<number>(n);
+  const srcIndexMap = new Array<number>(n);
+  const cumPrecip = new Array<number>(n);
+  let cum = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    if (i < t0) {
+      srcIndexMap[i] = i;
+      precip[i] = Math.max(0, precipOrig[i] ?? 0);
+      cumPrecip[i] = 0;
+    } else {
+      const src = i - shift;
+      const inForecast = src >= t0 && src < n;
+      srcIndexMap[i] = inForecast ? src : -1;
+      const pVal = inForecast ? Math.max(0, precipOrig[src] ?? 0) * mult : 0;
+      precip[i] = Math.round(pVal * 1000) / 1000;
+      cum += precip[i];
+      cumPrecip[i] = Math.round(cum * 10) / 10;
+    }
+  }
+
+  const api = new Array<number>(n);
+  const soilSat = new Array<number>(n);
+  const runoff = new Array<number>(n);
+  const slopeFos = new Array<number>(n);
+
+  let runApiBase = apiOrig?.[0] ?? (precipOrig[0] ?? 0) * 10;
+  let runApiPert = runApiBase;
+
+  for (let i = 0; i < n; i += 1) {
+    const pOrig = Math.max(0, precipOrig[i] ?? 0);
+    const pNew = precip[i];
+    if (i > 0) {
+      runApiBase = runApiBase * API_DECAY_HOURLY + pOrig;
+      runApiPert = runApiPert * API_DECAY_HOURLY + pNew;
+    }
+    const baseApiRef = apiOrig?.[i] ?? runApiBase;
+    const apiDelta = runApiPert - runApiBase;
+    api[i] = Math.round(Math.max(0, baseApiRef + apiDelta) * 10) / 10;
+
+    const sOrig = clampNumber(satOrig[i] ?? 45, 5, 99.5);
+    const transitionRamp =
+      i < t0 ? satOffset * ((i + 1) / Math.max(1, t0)) : satOffset * Math.pow(0.92, (i - t0) / 24);
+    const stormSatDelta = (apiDelta / 65) * 82 * 0.68;
+    const sNew = clampNumber(sOrig + transitionRamp + stormSatDelta, 5, 99.5);
+    soilSat[i] = Math.round(sNew * 10) / 10;
+
+    const rOrig = Math.max(0, runoffOrig[i] ?? 0);
+    const baseFloorOrig = Math.min(rOrig, 0.04 + 0.12 * Math.pow(sOrig / 100, 1.8));
+    const phiNew = runoffCoeffFromSat(sNew);
+    const baseNew =
+      baseFloorOrig * Math.pow(clampNumber(sNew / Math.max(10, sOrig), 0.4, 2.2), 1.2);
+
+    const srcIdx = srcIndexMap[i];
+    let stormNew = 0;
+    if (srcIdx >= 0) {
+      const pSrc = Math.max(0, precipOrig[srcIdx] ?? 0);
+      const rSrc = Math.max(0, runoffOrig[srcIdx] ?? 0);
+      const sSrc = clampNumber(satOrig[srcIdx] ?? sOrig, 5, 99.5);
+      const baseSrc = Math.min(rSrc, 0.04 + 0.12 * Math.pow(sSrc / 100, 1.8));
+      const stormSrc = Math.max(0, rSrc - baseSrc);
+      const phiSrc = runoffCoeffFromSat(sSrc);
+      if (pSrc > 0.05) {
+        stormNew = stormSrc * (pNew / pSrc) * Math.pow(phiNew / Math.max(0.05, phiSrc), 0.85);
+      } else if (pNew > 0.01) {
+        stormNew = pNew * phiNew;
+      }
+    }
+    const rNew = i < t0 ? baseNew + stormNew : Math.max(0, baseNew + stormNew);
+    runoff[i] = Math.round(rNew * 10000) / 10000;
+
+    if (includeFos) {
+      // Slightly scale melt/snow wetness if SCV present under warmer/heavier storm rain
+      const scv = scvOrig?.[i] ?? 0;
+      const effSat = scv > 10 && pNew > 1 ? Math.min(99.5, sNew + 2.5) : sNew;
+      slopeFos[i] = computeInfiniteSlopeFos(slopeDeg, effSat);
+    }
+  }
+
+  return { precip, cumPrecip, api, soilSat, runoff, slopeFos };
+}
+
+function buildScenarioHazardsAndWindows(opts: {
+  series: ForecastSeries;
+  t0: number;
+  regional?: RegionalSummary | null;
+  en: boolean;
+}): {
+  hazards: HazardAssessment[];
+  riskWindows: RiskWindow[];
+  max24hMm: number;
+  max1hMm: number;
+  totalForecastMm: number;
+  satPeakPct: number;
+  runoffTotalMm: number;
+  runoffPeakMmH: number;
+  routedPeakM3s: number;
+  minSlopeFos: number | null;
+  drySpellH: number;
+} {
+  const { series, t0, regional } = opts;
+  const n = series.time_iso.length;
+  const precip = series.precip_mm_h;
+  const runoff = series.colm_rnof_mm_h?.length ? series.colm_rnof_mm_h : series.runoff_proxy_mm_h;
+  const sat = series.colm_soil_sat_pct?.length
+    ? series.colm_soil_sat_pct
+    : series.saturation_proxy_pct;
+  const scv = series.colm_scv_mm ?? [];
+  const temp = series.temp_c;
+  const times = series.time_iso;
+
+  let totalForecastMm = 0;
+  let max1hMm = 0;
+  let max1hIdx = t0;
+  let satPeakPct = 0;
+  let satPeakIdx = t0;
+  let runoffTotalMm = 0;
+  let runoffPeakMmH = 0;
+  let routedPeakM3s = 0;
+  let routedPeakIdx = t0;
+  let minSlopeFos: number | null = null;
+  let minFosIdx = t0;
+  let curDry = 0;
+  let drySpellH = 0;
+  let dryPeakIdx = t0;
+
+  for (let i = t0; i < n; i += 1) {
+    const p = Math.max(0, precip[i] ?? 0);
+    const r = Math.max(0, runoff[i] ?? 0);
+    const s = Math.max(0, sat[i] ?? 0);
+    const q = series.routed_discharge_m3s?.[i] ?? 0;
+    const fos = series.min_slope_fos?.[i];
+
+    totalForecastMm += p;
+    runoffTotalMm += r;
+    if (p > max1hMm) {
+      max1hMm = p;
+      max1hIdx = i;
+    }
+    if (s > satPeakPct) {
+      satPeakPct = s;
+      satPeakIdx = i;
+    }
+    if (r > runoffPeakMmH) runoffPeakMmH = r;
+    if (q > routedPeakM3s) {
+      routedPeakM3s = q;
+      routedPeakIdx = i;
+    }
+    if (fos != null && Number.isFinite(fos) && (minSlopeFos == null || fos < minSlopeFos)) {
+      minSlopeFos = fos;
+      minFosIdx = i;
+    }
+    if (p < 0.1) {
+      curDry += 1;
+      if (curDry > drySpellH) {
+        drySpellH = curDry;
+        dryPeakIdx = i;
+      }
+    } else {
+      curDry = 0;
+    }
+  }
+
+  let max24hMm = 0;
+  let max24hEndIdx = t0;
+  for (let end = t0; end < n; end += 1) {
+    const winStart = Math.max(t0, end - 23);
+    let sum24 = 0;
+    for (let k = winStart; k <= end; k += 1) sum24 += Math.max(0, precip[k] ?? 0);
+    if (sum24 > max24hMm) {
+      max24hMm = sum24;
+      max24hEndIdx = end;
+    }
+  }
+
+  if (regional?.cells.length) {
+    for (const c of regional.cells) {
+      if ((c.routed_discharge_peak_m3s ?? 0) > routedPeakM3s) {
+        routedPeakM3s = c.routed_discharge_peak_m3s ?? routedPeakM3s;
+      }
+      if (c.slope_fos_min != null && (minSlopeFos == null || c.slope_fos_min < minSlopeFos)) {
+        minSlopeFos = c.slope_fos_min;
+      }
+    }
+  }
+
+  const floodScore = clampNumber(
+    Math.max(
+      (max24hMm / 100) * 78,
+      (max1hMm / 30) * 85,
+      (runoffPeakMmH / 12) * 88,
+      routedPeakM3s > 0 ? Math.min(98, Math.log10(1 + routedPeakM3s) * 28) : 0,
+    ),
+    0,
+    100,
+  );
+  const floodLevel: RiskLevel =
+    floodScore >= 70
+      ? 'danger'
+      : floodScore >= 45
+        ? 'warning'
+        : floodScore >= 22
+          ? 'watch'
+          : 'normal';
+
+  const fosStress =
+    minSlopeFos != null ? clampNumber(((2.0 - minSlopeFos) / 0.85) * 85, 0, 100) : 0;
+  const landslideScore = clampNumber(
+    Math.max(fosStress, Math.max(0, satPeakPct - 40) * 1.45 + Math.min(25, max24hMm * 0.25)),
+    0,
+    100,
+  );
+  const landslideLevel: RiskLevel =
+    landslideScore >= 70
+      ? 'danger'
+      : landslideScore >= 45
+        ? 'warning'
+        : landslideScore >= 22
+          ? 'watch'
+          : 'normal';
+
+  let maxScv = 0;
+  let freezeThawCount = 0;
+  for (let i = Math.max(t0, 1); i < n; i += 1) {
+    maxScv = Math.max(maxScv, scv[i] ?? 0);
+    if ((temp[i - 1] ?? 1) * (temp[i] ?? 1) <= 0 && temp[i - 1] !== temp[i]) {
+      freezeThawCount += 1;
+    }
+  }
+  const snowScore = clampNumber(
+    (maxScv > 8 ? Math.min(60, maxScv * 0.8) : 0) + Math.min(35, freezeThawCount * 6),
+    0,
+    100,
+  );
+  const snowLevel: RiskLevel =
+    snowScore >= 70 ? 'danger' : snowScore >= 45 ? 'warning' : snowScore >= 22 ? 'watch' : 'normal';
+
+  const droughtScore = clampNumber((drySpellH / 120) * 75 + Math.max(0, 35 - satPeakPct), 0, 100);
+  const droughtLevel: RiskLevel =
+    droughtScore >= 70
+      ? 'danger'
+      : droughtScore >= 45
+        ? 'warning'
+        : droughtScore >= 22
+          ? 'watch'
+          : 'normal';
+
+  const hazards: HazardAssessment[] = [
+    {
+      id: 'flood',
+      level: floodLevel,
+      score: Math.round(floodScore * 10) / 10,
+      peak_value: Math.round(max24hMm * 10) / 10,
+      unit: 'mm/24h',
+      peak_time: times[max24hEndIdx] ?? times[max1hIdx] ?? null,
+      detail_zh: `推演 24h 最大累计降雨 ${max24hMm.toFixed(1)} mm（1h 峰值 ${max1hMm.toFixed(1)} mm/h），CoLM 峰值产流 ${runoffPeakMmH.toFixed(2)} mm/h${routedPeakM3s > 0 ? `，河网汇流峰值 ${routedPeakM3s.toFixed(1)} m³/s` : ''}。`,
+      detail_en: `Scenario peak 24h rainfall ${max24hMm.toFixed(1)} mm (max 1h ${max1hMm.toFixed(1)} mm/h), peak runoff ${runoffPeakMmH.toFixed(2)} mm/h${routedPeakM3s > 0 ? `, peak routed Q ${routedPeakM3s.toFixed(1)} m³/s` : ''}.`,
+    },
+    {
+      id: 'landslide',
+      level: landslideLevel,
+      score: Math.round(landslideScore * 10) / 10,
+      peak_value: Math.round((minSlopeFos ?? satPeakPct) * 100) / 100,
+      unit: minSlopeFos != null ? 'FoS' : '%',
+      peak_time: times[minSlopeFos != null ? minFosIdx : satPeakIdx] ?? null,
+      detail_zh: `根区饱和度峰值 ${satPeakPct.toFixed(1)}%${minSlopeFos != null ? `，边坡最小稳定系数 FoS = ${minSlopeFos.toFixed(2)}` : ''}。`,
+      detail_en: `Peak root-zone saturation ${satPeakPct.toFixed(1)}%${minSlopeFos != null ? `, minimum slope FoS = ${minSlopeFos.toFixed(2)}` : ''}.`,
+    },
+    {
+      id: 'snowmelt',
+      level: snowLevel,
+      score: Math.round(snowScore * 10) / 10,
+      peak_value: Math.round(maxScv * 10) / 10,
+      unit: 'mm',
+      peak_time: times[routedPeakIdx] ?? null,
+      detail_zh: `积雪峰值 ${maxScv.toFixed(1)} mm，预报期 0℃ 冻融穿越 ${freezeThawCount} 次。`,
+      detail_en: `Peak snow SWE ${maxScv.toFixed(1)} mm with ${freezeThawCount} freeze-thaw zero crossings.`,
+    },
+    {
+      id: 'drought',
+      level: droughtLevel,
+      score: Math.round(droughtScore * 10) / 10,
+      peak_value: drySpellH,
+      unit: 'h',
+      peak_time: times[dryPeakIdx] ?? null,
+      detail_zh: `最长连续无雨 ${drySpellH} 小时，过程最高土壤饱和度 ${satPeakPct.toFixed(1)}%。`,
+      detail_en: `Longest dry spell ${drySpellH}h; peak soil wetness ${satPeakPct.toFixed(1)}%.`,
+    },
+  ];
+
+  // Detect contiguous elevated risk windows in [t0..n-1]
+  const riskWindows: RiskWindow[] = [];
+  let winStart: number | null = null;
+  let winPeakScore = 0;
+  let winPeakLevel: RiskLevel = 'normal';
+  const rankMap: Record<RiskLevel, number> = { normal: 0, watch: 1, warning: 2, danger: 3 };
+
+  const closeWindow = (endIdx: number) => {
+    if (winStart == null) return;
+    const hId: HazardId = floodScore >= landslideScore ? 'flood' : 'landslide';
+    riskWindows.push({
+      hazard_id: hId,
+      level: winPeakLevel,
+      start_time: times[winStart] ?? '',
+      end_time: times[endIdx] ?? '',
+      peak_value: Math.round(winPeakScore * 10) / 10,
+      unit: 'idx',
+      summary_zh: `${(times[winStart] ?? '').slice(5, 16).replace('T', ' ')} → ${(times[endIdx] ?? '').slice(5, 16).replace('T', ' ')} 推演超阈过程（峰值风险 ${winPeakScore.toFixed(0)}/100）`,
+      summary_en: `${(times[winStart] ?? '').slice(5, 16).replace('T', ' ')} -> ${(times[endIdx] ?? '').slice(5, 16).replace('T', ' ')} scenario exceedance (peak ${winPeakScore.toFixed(0)}/100)`,
+    });
+    winStart = null;
+    winPeakScore = 0;
+    winPeakLevel = 'normal';
+  };
+
+  for (let i = t0; i < n; i += 1) {
+    const st = stepRiskFromState(
+      precip[i] ?? 0,
+      runoff[i] ?? 0,
+      sat[i] ?? 0,
+      series.min_slope_fos?.[i] ?? null,
+      scv[i] ?? 0,
+    );
+    if (st.level !== 'normal') {
+      if (winStart == null) winStart = i;
+      if (st.score > winPeakScore) winPeakScore = st.score;
+      if (rankMap[st.level] > rankMap[winPeakLevel]) winPeakLevel = st.level;
+    } else if (winStart != null) {
+      closeWindow(i - 1);
+    }
+  }
+  if (winStart != null) closeWindow(n - 1);
+
+  return {
+    hazards,
+    riskWindows: riskWindows.slice(0, 8),
+    max24hMm: Math.round(max24hMm * 10) / 10,
+    max1hMm: Math.round(max1hMm * 100) / 100,
+    totalForecastMm: Math.round(totalForecastMm * 10) / 10,
+    satPeakPct: Math.round(satPeakPct * 10) / 10,
+    runoffTotalMm: Math.round(runoffTotalMm * 100) / 100,
+    runoffPeakMmH: Math.round(runoffPeakMmH * 1000) / 1000,
+    routedPeakM3s: Math.round(routedPeakM3s * 10) / 10,
+    minSlopeFos: minSlopeFos != null ? Math.round(minSlopeFos * 100) / 100 : null,
+    drySpellH,
+  };
+}
+
+/**
+ * Dynamically re-evaluate hydrology, D8 channel routing, infinite-slope FoS,
+ * and hazard assessments under a user-defined What-If Storm Sandbox scenario.
+ * Returns the exact original report reference when unmodified.
+ */
+export function applyStormSandboxScenario(
+  report: ForecastReport,
+  spec: StormSandboxSpec,
+  en = false,
+): ForecastReport {
+  if (!isStormSandboxModified(spec)) return report;
+
+  const baseSeries = report.series;
+  const n = baseSeries.time_iso.length;
+  const t0 = clampNumber(report.summary.t0_index ?? 0, 0, Math.max(0, n - 1));
+  const baseRunoff = baseSeries.colm_rnof_mm_h?.length
+    ? baseSeries.colm_rnof_mm_h
+    : baseSeries.runoff_proxy_mm_h;
+  const baseSat = baseSeries.colm_soil_sat_pct?.length
+    ? baseSeries.colm_soil_sat_pct
+    : baseSeries.saturation_proxy_pct;
+
+  const meanSlopeDeg = report.regional?.cells.length
+    ? report.regional.cells.reduce((acc, c) => acc + (c.slope_deg ?? 1.5), 0) /
+      report.regional.cells.length
+    : 2.2;
+  const includeDomainFos =
+    Boolean(baseSeries.min_slope_fos?.length) || Boolean(report.regional?.hydro_coupled);
+
+  const dom = perturbHydroVectors({
+    precipOrig: baseSeries.precip_mm_h,
+    runoffOrig: baseRunoff,
+    satOrig: baseSat,
+    scvOrig: baseSeries.colm_scv_mm,
+    apiOrig: baseSeries.api_mm,
+    t0Index: t0,
+    slopeDeg: meanSlopeDeg,
+    includeFos: includeDomainFos,
+    spec,
+  });
+
+  // Update regional cells + D8 discharge routing if present
+  let nextRegional: RegionalSummary | null | undefined = report.regional;
+  const domainRoutedHourly = new Array<number>(n).fill(0);
+  const domainMinFosHourly = new Array<number>(n).fill(5.0);
+  let hasRegionalFos = false;
+
+  if (report.regional && report.regional.cells.length > 0) {
+    const reg = report.regional;
+    const cellAreaKm2 =
+      reg.area_km2 > 0 && reg.active_cells > 0
+        ? reg.area_km2 / reg.active_cells
+        : Math.max(1, reg.step_deg * 111 * reg.step_deg * 111 * 0.85);
+    const cellAreaM2 = cellAreaKm2 * 1e6;
+
+    type CellWork = {
+      orig: RegionalCellSummary;
+      key: string;
+      precip: number[];
+      cumPrecip: number[];
+      api: number[];
+      soilSat: number[];
+      runoff: number[];
+      slopeFos: number[];
+      qRouted: number[];
+    };
+
+    const byKey = new Map<string, CellWork>();
+    const works: CellWork[] = reg.cells.map((cell) => {
+      const cs = cell.cell_series;
+      const cPrecip = cs?.precip_mm_h?.length ? cs.precip_mm_h : baseSeries.precip_mm_h;
+      const cRunoff = cs?.runoff_mm_h?.length ? cs.runoff_mm_h : baseRunoff;
+      const cSat = cs?.soil_sat_pct?.length ? cs.soil_sat_pct : baseSat;
+      const cIncludeFos =
+        Boolean(cs?.slope_fos?.length) || cell.slope_fos_min != null || Boolean(reg.hydro_coupled);
+      const vec = perturbHydroVectors({
+        precipOrig: cPrecip,
+        runoffOrig: cRunoff,
+        satOrig: cSat,
+        scvOrig: cs?.colm_scv_mm ?? baseSeries.colm_scv_mm,
+        apiOrig: cs?.api_mm ?? baseSeries.api_mm,
+        t0Index: t0,
+        slopeDeg: cell.slope_deg ?? 1.5,
+        includeFos: cIncludeFos,
+        spec,
+      });
+      if (vec.slopeFos.length > 0) hasRegionalFos = true;
+      const w: CellWork = {
+        orig: cell,
+        key: `${cell.iy},${cell.ix}`,
+        precip: vec.precip,
+        cumPrecip: vec.cumPrecip,
+        api: vec.api,
+        soilSat: vec.soilSat,
+        runoff: vec.runoff,
+        slopeFos: vec.slopeFos,
+        qRouted: new Array<number>(n).fill(0),
+      };
+      byKey.set(w.key, w);
+      return w;
+    });
+
+    // Topological D8 routing ordered by upstream drainage area (headwaters first)
+    const topoOrder = [...works].sort(
+      (a, b) => (a.orig.drainage_area_km2 ?? 0) - (b.orig.drainage_area_km2 ?? 0),
+    );
+    const upstreamMap = new Map<string, CellWork[]>();
+    for (const w of works) {
+      const dIy = w.orig.flow_to_iy;
+      const dIx = w.orig.flow_to_ix;
+      if (dIy != null && dIx != null) {
+        const dstKey = `${dIy},${dIx}`;
+        if (dstKey !== w.key && byKey.has(dstKey)) {
+          const arr = upstreamMap.get(dstKey) ?? [];
+          arr.push(w);
+          upstreamMap.set(dstKey, arr);
+        }
+      }
+    }
+
+    // Calibrate gain once against existing routed Q peak so 1.0x magnitude aligns cleanly
+    const routeArray = (getR: (w: CellWork, idx: number) => number): Map<string, number[]> => {
+      const outMap = new Map<string, number[]>();
+      const reachLenM = Math.max(800, reg.step_deg * 111000);
+      for (const w of topoOrder) {
+        const upstreams = upstreamMap.get(w.key) ?? [];
+        const slopeDeg = w.orig.slope_deg ?? 1.5;
+        const reachSlope = Math.max(0.001, Math.tan((slopeDeg * Math.PI) / 180) * 0.25);
+        const celerity = clampNumber(0.75 + 2.2 * Math.pow(reachSlope, 0.35), 0.5, 4.5);
+        const lagK = Math.max(180, reachLenM / celerity);
+        const alpha = Math.exp(-3600 / lagK);
+        const qArr = new Array<number>(n).fill(0);
+        let prevQ = 0;
+        for (let h = 0; h < n; h += 1) {
+          const rMmH = Math.max(0, getR(w, h));
+          const qLocal = (rMmH / 3600000) * cellAreaM2;
+          let qUp = 0;
+          for (const u of upstreams) {
+            qUp += outMap.get(u.key)?.[h] ?? 0;
+          }
+          const qIn = qLocal + qUp;
+          const qOut = h === 0 ? qIn * 0.85 : alpha * prevQ + (1 - alpha) * qIn;
+          qArr[h] = qOut;
+          prevQ = qOut;
+        }
+        outMap.set(w.key, qArr);
+      }
+      return outMap;
+    };
+
+    const origRoutedPeakReported = works.reduce(
+      (mx, w) => Math.max(mx, w.orig.routed_discharge_peak_m3s ?? 0),
+      0,
+    );
+    const hasRoutedField =
+      Boolean(reg.hydro_coupled) ||
+      origRoutedPeakReported > 0 ||
+      works.some((w) => (w.orig.cell_series?.routed_discharge_m3s?.length ?? 0) > 0);
+
+    if (hasRoutedField) {
+      let domainGain = 1.0;
+      if (origRoutedPeakReported > 0.5) {
+        const simBase = routeArray((w, h) => {
+          const cs = w.orig.cell_series;
+          return (cs?.runoff_mm_h?.length ? cs.runoff_mm_h : baseRunoff)[h] ?? 0;
+        });
+        let simBasePeak = 0;
+        for (const arr of simBase.values()) {
+          for (const v of arr) if (v > simBasePeak) simBasePeak = v;
+        }
+        if (simBasePeak > 0.2) {
+          domainGain = clampNumber(origRoutedPeakReported / simBasePeak, 0.5, 2.5);
+        }
+      }
+      const simPert = routeArray((w, h) => w.runoff[h] ?? 0);
+      for (const w of works) {
+        const arr = simPert.get(w.key) ?? [];
+        w.qRouted = arr.map((v) => Math.round(v * domainGain * 100) / 100);
+        for (let h = 0; h < n; h += 1) {
+          if (w.qRouted[h] > domainRoutedHourly[h]) domainRoutedHourly[h] = w.qRouted[h];
+        }
+      }
+    }
+
+    if (hasRegionalFos) {
+      for (let h = 0; h < n; h += 1) {
+        let minF = 5.0;
+        for (const w of works) {
+          const f = w.slopeFos[h];
+          if (f != null && f < minF) minF = f;
+        }
+        domainMinFosHourly[h] = minF;
+      }
+    }
+
+    let atRiskCells = 0;
+    let hotspot = works[0].orig;
+    let outletQPeak = 0;
+    let regMinFos: number | null = null;
+
+    const updatedCells: RegionalCellSummary[] = works.map((w) => {
+      const c = w.orig;
+      let cellPrecipTotal = 0;
+      let cellMax1h = 0;
+      let cellRunoffTotal = 0;
+      let cellRunoffPeak = 0;
+      let cellSatPeak = 0;
+      let cellQPeak = 0;
+      let cellFosMin: number | null = w.slopeFos.length ? 5.0 : null;
+      let peakRiskScore = 0;
+
+      for (let h = t0; h < n; h += 1) {
+        const p = w.precip[h] ?? 0;
+        const r = w.runoff[h] ?? 0;
+        const s = w.soilSat[h] ?? 0;
+        const q = hasRoutedField ? (w.qRouted[h] ?? 0) : 0;
+        const fos = w.slopeFos[h] ?? null;
+        cellPrecipTotal += p;
+        cellRunoffTotal += r;
+        if (p > cellMax1h) cellMax1h = p;
+        if (r > cellRunoffPeak) cellRunoffPeak = r;
+        if (s > cellSatPeak) cellSatPeak = s;
+        if (q > cellQPeak) cellQPeak = q;
+        if (fos != null && cellFosMin != null && fos < cellFosMin) cellFosMin = fos;
+        const st = stepRiskFromState(p, r, s, fos, c.colm_scv_peak_mm);
+        if (st.score > peakRiskScore) peakRiskScore = st.score;
+      }
+
+      const floodCellScore =
+        Math.round(
+          clampNumber(
+            Math.max(
+              (cellMax1h / 25) * 78,
+              (cellRunoffPeak / 10) * 85,
+              cellQPeak > 0 ? Math.min(96, Math.log10(1 + cellQPeak) * 28) : 0,
+            ),
+            0,
+            100,
+          ) * 10,
+        ) / 10;
+      const landCellScore =
+        Math.round(
+          clampNumber(
+            Math.max(
+              cellFosMin != null ? ((2.0 - cellFosMin) / 0.85) * 85 : 0,
+              Math.max(0, cellSatPeak - 42) * 1.4,
+            ),
+            0,
+            100,
+          ) * 10,
+        ) / 10;
+      const overallScore =
+        Math.round(
+          Math.max(
+            peakRiskScore,
+            floodCellScore,
+            landCellScore,
+            c.snowmelt_score,
+            c.drought_score,
+          ) * 10,
+        ) / 10;
+      const overallLevel: RiskLevel =
+        overallScore >= 70
+          ? 'danger'
+          : overallScore >= 45
+            ? 'warning'
+            : overallScore >= 22
+              ? 'watch'
+              : 'normal';
+
+      if (overallLevel !== 'normal') atRiskCells += 1;
+      if (cellQPeak > outletQPeak) outletQPeak = cellQPeak;
+      if (cellFosMin != null && (regMinFos == null || cellFosMin < regMinFos)) {
+        regMinFos = cellFosMin;
+      }
+
+      const nextCs: RegionalCellSeries | null = c.cell_series
+        ? {
+            ...c.cell_series,
+            precip_mm_h: w.precip,
+            runoff_mm_h: w.runoff,
+            colm_rsur_mm_h: w.runoff.map((v) => Math.round(v * 0.72 * 10000) / 10000),
+            colm_rsub_mm_h: w.runoff.map((v) => Math.round(v * 0.28 * 10000) / 10000),
+            soil_sat_pct: w.soilSat,
+            api_mm: w.api,
+            routed_discharge_m3s: hasRoutedField ? w.qRouted : c.cell_series.routed_discharge_m3s,
+            slope_fos: w.slopeFos.length ? w.slopeFos : c.cell_series.slope_fos,
+          }
+        : null;
+
+      const updated: RegionalCellSummary = {
+        ...c,
+        forecast_precip_total_mm: Math.round(cellPrecipTotal * 10) / 10,
+        max_precip_1h_mm: Math.round(cellMax1h * 100) / 100,
+        colm_runoff_total_mm: Math.round(cellRunoffTotal * 100) / 100,
+        colm_runoff_peak_mm_h: Math.round(cellRunoffPeak * 1000) / 1000,
+        soil_sat_peak_pct: Math.round(cellSatPeak * 10) / 10,
+        routed_discharge_peak_m3s: hasRoutedField
+          ? Math.round(cellQPeak * 10) / 10
+          : c.routed_discharge_peak_m3s,
+        slope_fos_min: cellFosMin != null ? Math.round(cellFosMin * 100) / 100 : c.slope_fos_min,
+        flood_score: floodCellScore,
+        landslide_score: landCellScore,
+        overall_score: overallScore,
+        overall_level: overallLevel,
+        cell_series: nextCs,
+      };
+      if (updated.overall_score > hotspot.overall_score || works[0].orig === hotspot) {
+        if (updated.overall_score >= hotspot.overall_score) hotspot = updated;
+      }
+      return updated;
+    });
+
+    hotspot =
+      [...updatedCells].sort((a, b) => compareRegionalCells(a, b, 'overall_score'))[0] ??
+      updatedCells[0];
+
+    nextRegional = {
+      ...reg,
+      area_at_risk_pct:
+        updatedCells.length > 0
+          ? Math.round((atRiskCells / updatedCells.length) * 1000) / 10
+          : reg.area_at_risk_pct,
+      hotspot_lat: hotspot.lat,
+      hotspot_lon: hotspot.lon,
+      hotspot_level: hotspot.overall_level,
+      hotspot_score: hotspot.overall_score,
+      outlet_discharge_peak_m3s: hasRoutedField
+        ? Math.round(outletQPeak * 10) / 10
+        : reg.outlet_discharge_peak_m3s,
+      min_slope_fos: regMinFos != null ? Math.round(regMinFos * 100) / 100 : reg.min_slope_fos,
+      cells: updatedCells,
+    };
+  }
+
+  const nextSeries: ForecastSeries = {
+    ...baseSeries,
+    precip_mm_h: dom.precip,
+    forecast_cum_precip_mm: dom.cumPrecip,
+    api_mm: dom.api,
+    saturation_proxy_pct: dom.soilSat,
+    runoff_proxy_mm_h: dom.runoff,
+    colm_rnof_mm_h: baseSeries.colm_rnof_mm_h?.length ? dom.runoff : [],
+    colm_rsur_mm_h: baseSeries.colm_rsur_mm_h?.length
+      ? dom.runoff.map((v) => Math.round(v * 0.72 * 10000) / 10000)
+      : [],
+    colm_soil_sat_pct: baseSeries.colm_soil_sat_pct?.length ? dom.soilSat : [],
+    routed_discharge_m3s:
+      nextRegional && domainRoutedHourly.some((v) => v > 0)
+        ? domainRoutedHourly
+        : baseSeries.routed_discharge_m3s,
+    min_slope_fos: hasRegionalFos
+      ? domainMinFosHourly
+      : dom.slopeFos.length
+        ? dom.slopeFos
+        : baseSeries.min_slope_fos,
+  };
+
+  const diag = buildScenarioHazardsAndWindows({
+    series: nextSeries,
+    t0,
+    regional: nextRegional,
+    en,
+  });
+
+  const apiPeak = dom.api.slice(t0).reduce((mx, v) => Math.max(mx, v), 0);
+
+  return {
+    ...report,
+    series: nextSeries,
+    regional: nextRegional,
+    hazards: diag.hazards,
+    risk_windows: diag.riskWindows,
+    summary: {
+      ...report.summary,
+      forecast_precip_total_mm: diag.totalForecastMm,
+      max_precip_24h_mm: diag.max24hMm,
+      max_precip_1h_mm: diag.max1hMm,
+      api_at_t0_mm: dom.api[t0] ?? report.summary.api_at_t0_mm,
+      api_peak_forecast_mm: Math.round(apiPeak * 10) / 10,
+      saturation_peak_pct: diag.satPeakPct,
+      max_dry_spell_hours: diag.drySpellH,
+      colm_runoff_total_mm: diag.runoffTotalMm,
+      colm_runoff_peak_mm_h: diag.runoffPeakMmH,
+      colm_soil_sat_peak_pct: diag.satPeakPct,
+      routed_discharge_peak_m3s:
+        diag.routedPeakM3s > 0 ? diag.routedPeakM3s : report.summary.routed_discharge_peak_m3s,
+      min_slope_fos: diag.minSlopeFos ?? report.summary.min_slope_fos,
+    },
+  };
+}
+
+// ============================================================================
+// Landslide & Flash-Flood Critical Rainfall I-D Threshold Curve
+// ============================================================================
+
+export type CriticalIdPoint = {
+  durationH: number;
+  maxIntensityMmH: number;
+  cumRainMm: number;
+  peakEndIso: string | null;
+  baselineIntensityMmH: number | null;
+  watchThreshMmH: number;
+  warnThreshMmH: number;
+  dangerThreshMmH: number;
+  exceedLevel: RiskLevel;
+  warnRatio: number;
+};
+
+export type CriticalRainfallIdAnalysis = {
+  targetLabelZh: string;
+  targetLabelEn: string;
+  slopeDeg: number;
+  antecedentSatPct: number;
+  wetnessFactor: number;
+  slopeFactor: number;
+  points: CriticalIdPoint[];
+  maxWarningRatio: number;
+  worstLevel: RiskLevel;
+  shortestExceedDurationH: number | null;
+};
+
+const ID_DURATIONS_H = [1, 2, 3, 6, 12, 24, 48, 72];
+
+export function computeCriticalRainfallIdAnalysis(opts: {
+  report: ForecastReport;
+  selectedCell?: RegionalCellSummary | null;
+  baselineReport?: ForecastReport | null;
+  en?: boolean;
+}): CriticalRainfallIdAnalysis {
+  const { report, selectedCell, baselineReport } = opts;
+  const spot = selectedCell ? buildCellSpotSeries(report, selectedCell) : report.series;
+  const n = spot.time_iso.length;
+  const t0 = clampNumber(report.summary.t0_index ?? 0, 0, Math.max(0, n - 1));
+  const forecastLen = Math.max(1, n - t0);
+
+  const satSeries = spot.colm_soil_sat_pct?.length
+    ? spot.colm_soil_sat_pct
+    : spot.saturation_proxy_pct;
+  const satAtT0 = clampNumber(satSeries[t0] ?? report.summary.saturation_peak_pct ?? 50, 10, 99);
+  const slopeDeg =
+    selectedCell?.slope_deg ??
+    (report.regional?.cells.length
+      ? report.regional.cells.reduce((acc, c) => acc + (c.slope_deg ?? 1.8), 0) /
+        report.regional.cells.length
+      : 2.2);
+
+  // Terrain- & soil-wetness-adjusted Caine / Guzzetti I-D power law envelope
+  const wetnessFactor = clampNumber(1.38 - (satAtT0 / 100) * 0.72, 0.58, 1.35);
+  const slopeFactor = clampNumber(1.22 - Math.min(slopeDeg, 12) * 0.045, 0.68, 1.25);
+  const envScale = wetnessFactor * slopeFactor;
+
+  let baseSpot: ForecastSeries | null = null;
+  let baseT0 = 0;
+  if (baselineReport) {
+    const baseCell = selectedCell ? matchComparisonCell(selectedCell, baselineReport) : null;
+    baseSpot = baseCell ? buildCellSpotSeries(baselineReport, baseCell) : baselineReport.series;
+    baseT0 = clampNumber(
+      baselineReport.summary.t0_index ?? 0,
+      0,
+      Math.max(0, baseSpot.time_iso.length - 1),
+    );
+  }
+
+  const durations = ID_DURATIONS_H.filter((d) => d <= Math.max(24, forecastLen));
+  const rankMap: Record<RiskLevel, number> = { normal: 0, watch: 1, warning: 2, danger: 3 };
+  let maxWarningRatio = 0;
+  let worstLevel: RiskLevel = 'normal';
+  let shortestExceedDurationH: number | null = null;
+
+  const scanMaxWindow = (arr: number[], startIdx: number, endLimit: number, d: number) => {
+    const w = Math.min(d, Math.max(1, endLimit - startIdx));
+    let bestSum = 0;
+    let bestEnd = startIdx;
+    let curSum = 0;
+    for (let i = startIdx; i < endLimit; i += 1) {
+      curSum += Math.max(0, arr[i] ?? 0);
+      if (i - startIdx >= w) curSum -= Math.max(0, arr[i - w] ?? 0);
+      if (i - startIdx + 1 >= w && curSum > bestSum) {
+        bestSum = curSum;
+        bestEnd = i;
+      }
+    }
+    return {
+      intensity: bestSum / d,
+      cumRain: bestSum,
+      endIdx: bestEnd,
+    };
+  };
+
+  const points: CriticalIdPoint[] = durations.map((d) => {
+    const cur = scanMaxWindow(spot.precip_mm_h, t0, n, d);
+    const base = baseSpot
+      ? scanMaxWindow(baseSpot.precip_mm_h, baseT0, baseSpot.time_iso.length, d)
+      : null;
+
+    const watchThresh = Math.round(8.5 * envScale * Math.pow(d, -0.52) * 100) / 100;
+    const warnThresh = Math.round(14.5 * envScale * Math.pow(d, -0.54) * 100) / 100;
+    const dangerThresh = Math.round(22.0 * envScale * Math.pow(d, -0.55) * 100) / 100;
+    const intensity = Math.round(cur.intensity * 100) / 100;
+    const warnRatio = Math.round((intensity / Math.max(0.1, warnThresh)) * 100) / 100;
+
+    const exceedLevel: RiskLevel =
+      intensity >= dangerThresh
+        ? 'danger'
+        : intensity >= warnThresh
+          ? 'warning'
+          : intensity >= watchThresh
+            ? 'watch'
+            : 'normal';
+
+    if (warnRatio > maxWarningRatio) maxWarningRatio = warnRatio;
+    if (rankMap[exceedLevel] > rankMap[worstLevel]) worstLevel = exceedLevel;
+    if (
+      shortestExceedDurationH == null &&
+      (exceedLevel === 'warning' || exceedLevel === 'danger')
+    ) {
+      shortestExceedDurationH = d;
+    }
+
+    return {
+      durationH: d,
+      maxIntensityMmH: intensity,
+      cumRainMm: Math.round(cur.cumRain * 10) / 10,
+      peakEndIso: spot.time_iso[cur.endIdx] ?? null,
+      baselineIntensityMmH: base ? Math.round(base.intensity * 100) / 100 : null,
+      watchThreshMmH: watchThresh,
+      warnThreshMmH: warnThresh,
+      dangerThreshMmH: dangerThresh,
+      exceedLevel,
+      warnRatio,
+    };
+  });
+
+  const targetLabelZh = selectedCell
+    ? `格点 (${selectedCell.iy},${selectedCell.ix}) ${selectedCell.lat.toFixed(2)}°N, ${selectedCell.lon.toFixed(2)}°E`
+    : `${report.site_name}（全域均值）`;
+  const targetLabelEn = selectedCell
+    ? `Cell (${selectedCell.iy},${selectedCell.ix}) ${selectedCell.lat.toFixed(2)}°, ${selectedCell.lon.toFixed(2)}°`
+    : `${report.site_name} (Domain Mean)`;
+
+  return {
+    targetLabelZh,
+    targetLabelEn,
+    slopeDeg: Math.round(slopeDeg * 10) / 10,
+    antecedentSatPct: Math.round(satAtT0 * 10) / 10,
+    wetnessFactor: Math.round(wetnessFactor * 100) / 100,
+    slopeFactor: Math.round(slopeFactor * 100) / 100,
+    points,
+    maxWarningRatio: Math.round(maxWarningRatio * 100) / 100,
+    worstLevel,
+    shortestExceedDurationH,
+  };
+}
+
+export function formatCriticalIdCsv(analysis: CriticalRainfallIdAnalysis): string {
+  const header = [
+    'duration_h',
+    'max_intensity_mm_h',
+    'cum_rain_mm',
+    'baseline_intensity_mm_h',
+    'watch_thresh_mm_h',
+    'warn_thresh_mm_h',
+    'danger_thresh_mm_h',
+    'warn_ratio',
+    'exceed_level',
+    'peak_end_iso',
+  ].join(',');
+  const rows = analysis.points.map((p) =>
+    [
+      p.durationH,
+      p.maxIntensityMmH.toFixed(2),
+      p.cumRainMm.toFixed(1),
+      p.baselineIntensityMmH != null ? p.baselineIntensityMmH.toFixed(2) : '',
+      p.watchThreshMmH.toFixed(2),
+      p.warnThreshMmH.toFixed(2),
+      p.dangerThreshMmH.toFixed(2),
+      p.warnRatio.toFixed(2),
+      p.exceedLevel,
+      p.peakEndIso ?? '',
+    ].join(','),
+  );
+  return `${header}\n${rows.join('\n')}\n`;
+}
+
+// ============================================================================
+// Exposed Assets Inventory & Impact / Risk Arrival Lead-Time Engine
+// ============================================================================
+
+export type ExposureCategory = 'settlement' | 'reservoir' | 'bridge' | 'school' | 'hydropower';
+
+export type ForecastExposurePoint = {
+  id: string;
+  name: string;
+  category: ExposureCategory | string;
+  lat: number;
+  lon: number;
+  population: number;
+  warnDischargeM3s: number;
+  warnFos: number;
+  warnPrecipMmH: number;
+  note?: string | null;
+};
+
+export type ExposureImpactAssessment = {
+  exposure: ForecastExposurePoint;
+  nearestCell: RegionalCellSummary | null;
+  distanceKm: number;
+  peakLevel: RiskLevel;
+  peakScore: number;
+  firstWatchLeadH: number | null;
+  firstWarningLeadH: number | null;
+  firstDangerLeadH: number | null;
+  firstExceedIso: string | null;
+  peakLeadH: number | null;
+  peakTimeIso: string | null;
+  peakDischargeM3s: number | null;
+  minSlopeFos: number | null;
+  peakPrecip1hMmH: number;
+  peakSoilSatPct: number;
+  triggerType: 'discharge' | 'slope' | 'precip' | 'none';
+  arrivalSummaryZh: string;
+  arrivalSummaryEn: string;
+};
+
+export function exposureCategoryMeta(
+  category: string,
+  en = false,
+): {
+  icon: string;
+  label: string;
+  defaultWarnQ: number;
+  defaultWarnFos: number;
+  defaultWarnP: number;
+} {
+  switch (category.trim().toLowerCase()) {
+    case 'reservoir':
+      return {
+        icon: '💧',
+        label: en ? 'Reservoir' : '水库大坝',
+        defaultWarnQ: 240,
+        defaultWarnFos: 1.38,
+        defaultWarnP: 20,
+      };
+    case 'bridge':
+      return {
+        icon: '🌉',
+        label: en ? 'Bridge / Road' : '桥梁干线',
+        defaultWarnQ: 160,
+        defaultWarnFos: 1.42,
+        defaultWarnP: 18,
+      };
+    case 'school':
+      return {
+        icon: '🏫',
+        label: en ? 'School / Clinic' : '学校医院',
+        defaultWarnQ: 85,
+        defaultWarnFos: 1.45,
+        defaultWarnP: 12,
+      };
+    case 'hydropower':
+      return {
+        icon: '⚡',
+        label: en ? 'Hydropower / Levee' : '电站堤防',
+        defaultWarnQ: 200,
+        defaultWarnFos: 1.38,
+        defaultWarnP: 18,
+      };
+    case 'settlement':
+    default:
+      return {
+        icon: '🏘',
+        label: en ? 'Settlement' : '重点村镇',
+        defaultWarnQ: 110,
+        defaultWarnFos: 1.35,
+        defaultWarnP: 15,
+      };
+  }
+}
+
+export function buildDefaultBasinExposures(
+  report: ForecastReport,
+  en = false,
+): ForecastExposurePoint[] {
+  const reg = report.regional;
+  const cells = reg?.cells ?? [];
+  const prefix =
+    report.site_name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '').slice(0, 12) || 'Site';
+
+  if (cells.length === 0) {
+    return [
+      {
+        id: `exp_${Date.now()}_town`,
+        name: en ? `${prefix} Core Settlement` : `${prefix}核心村镇`,
+        category: 'settlement',
+        lat: Number(report.latitude.toFixed(4)),
+        lon: Number(report.longitude.toFixed(4)),
+        population: 2400,
+        warnDischargeM3s: 90,
+        warnFos: 1.35,
+        warnPrecipMmH: 12,
+        note: en ? 'Core station settlement' : '预报中心重点村镇承灾点',
+      },
+      {
+        id: `exp_${Date.now()}_bridge`,
+        name: en ? `${prefix} Valley Bridge` : `${prefix}下游干线桥`,
+        category: 'bridge',
+        lat: Number((report.latitude - 0.03).toFixed(4)),
+        lon: Number((report.longitude + 0.03).toFixed(4)),
+        population: 600,
+        warnDischargeM3s: 140,
+        warnFos: 1.4,
+        warnPrecipMmH: 16,
+        note: en ? 'Downstream crossing corridor' : '下游交通保畅节点',
+      },
+    ];
+  }
+
+  const byQ = [...cells].sort(
+    (a, b) => (b.routed_discharge_peak_m3s ?? 0) - (a.routed_discharge_peak_m3s ?? 0),
+  );
+  const bySlope = [...cells].sort((a, b) => {
+    const fA = a.slope_fos_min ?? 9;
+    const fB = b.slope_fos_min ?? 9;
+    if (Math.abs(fA - fB) > 1e-3) return fA - fB;
+    return b.landslide_score - a.landslide_score;
+  });
+  const byPrecip = [...cells].sort((a, b) => b.overall_score - a.overall_score);
+
+  const outletCell = byQ[0] ?? cells[0];
+  const midQCell = byQ[Math.min(Math.floor(byQ.length * 0.2), byQ.length - 1)] ?? outletCell;
+  const steepCell =
+    bySlope.find((c) => c.iy !== outletCell.iy || c.ix !== outletCell.ix) ?? bySlope[0];
+  const hotCell =
+    byPrecip.find(
+      (c) =>
+        (c.iy !== outletCell.iy || c.ix !== outletCell.ix) &&
+        (c.iy !== steepCell.iy || c.ix !== steepCell.ix),
+    ) ?? midQCell;
+
+  const qOutlet = outletCell.routed_discharge_peak_m3s ?? 80;
+  const qMid = midQCell.routed_discharge_peak_m3s ?? 60;
+  const steepFos = steepCell.slope_fos_min ?? 1.45;
+  const hotP1h = Math.max(8, hotCell.max_precip_1h_mm);
+
+  return [
+    {
+      id: `exp_outlet_town_${outletCell.iy}_${outletCell.ix}`,
+      name: en ? `${prefix} Outlet Town` : `${prefix}出口下游镇`,
+      category: 'settlement',
+      lat: Number(outletCell.lat.toFixed(4)),
+      lon: Number(outletCell.lon.toFixed(4)),
+      population: 4800,
+      warnDischargeM3s: Math.max(15, Math.round(qOutlet * 0.72)),
+      warnFos: 1.35,
+      warnPrecipMmH: Math.max(6, Math.round(hotP1h * 0.75)),
+      note: en ? 'Auto-seeded at main outlet confluence' : '自动识别：流域主出口河谷人口聚集区',
+    },
+    {
+      id: `exp_reservoir_${midQCell.iy}_${midQCell.ix}`,
+      name: en ? `${prefix} Mid-Reach Reservoir` : `${prefix}中游调洪水库`,
+      category: 'reservoir',
+      lat: Number(midQCell.lat.toFixed(4)),
+      lon: Number(midQCell.lon.toFixed(4)),
+      population: 320,
+      warnDischargeM3s: Math.max(20, Math.round(qMid * 0.8)),
+      warnFos: 1.38,
+      warnPrecipMmH: Math.max(8, Math.round(hotP1h * 0.85)),
+      note: en ? 'Auto-seeded mid-basin storage control' : '自动识别：中上游控制性水利枢纽',
+    },
+    {
+      id: `exp_hillside_${steepCell.iy}_${steepCell.ix}`,
+      name: en ? `${prefix} Steep Slope Village` : `${prefix}陡坡山麓村`,
+      category: 'school',
+      lat: Number(steepCell.lat.toFixed(4)),
+      lon: Number(steepCell.lon.toFixed(4)),
+      population: 920,
+      warnDischargeM3s: Math.max(
+        15,
+        Math.round((steepCell.routed_discharge_peak_m3s ?? 30) * 0.85),
+      ),
+      warnFos: Number(clampNumber(steepFos + 0.12, 1.15, 1.55).toFixed(2)),
+      warnPrecipMmH: Math.max(5, Math.round(steepCell.max_precip_1h_mm * 0.72)),
+      note: en ? 'Auto-seeded on minimum FoS hillslope' : '自动识别：最小边坡稳定系数 FoS 敏感点',
+    },
+    {
+      id: `exp_bridge_${hotCell.iy}_${hotCell.ix}`,
+      name: en ? `${prefix} Valley Lifelines Bridge` : `${prefix}干线生命线桥`,
+      category: 'bridge',
+      lat: Number(hotCell.lat.toFixed(4)),
+      lon: Number(hotCell.lon.toFixed(4)),
+      population: 1200,
+      warnDischargeM3s: Math.max(15, Math.round((hotCell.routed_discharge_peak_m3s ?? 40) * 0.75)),
+      warnFos: 1.4,
+      warnPrecipMmH: Math.max(6, Math.round(hotP1h * 0.8)),
+      note: en ? 'Auto-seeded near high-runoff hotspot' : '自动识别：强产流热点交通干线跨河桥梁',
+    },
+  ];
+}
+
+export function evaluateExposureImpacts(
+  report: ForecastReport,
+  exposures: ForecastExposurePoint[],
+): ExposureImpactAssessment[] {
+  if (!exposures.length) return [];
+  const reg = report.regional;
+  const t0Orig = clampNumber(
+    report.summary.t0_index ?? 0,
+    0,
+    Math.max(0, report.series.time_iso.length - 1),
+  );
+  const rankMap: Record<RiskLevel, number> = { normal: 0, watch: 1, warning: 2, danger: 3 };
+
+  const assessed = exposures.map((exposure): ExposureImpactAssessment => {
+    let nearestCell: RegionalCellSummary | null = null;
+    let bestDistKm: number;
+
+    if (reg && reg.cells.length > 0) {
+      let bestDist = Infinity;
+      for (const c of reg.cells) {
+        const d = haversineDistanceKm(exposure.lat, exposure.lon, c.lat, c.lon);
+        if (d < bestDist) {
+          bestDist = d;
+          nearestCell = c;
+        }
+      }
+      bestDistKm = Number.isFinite(bestDist) ? Math.round(bestDist * 10) / 10 : 0;
+    } else {
+      bestDistKm =
+        Math.round(
+          haversineDistanceKm(exposure.lat, exposure.lon, report.latitude, report.longitude) * 10,
+        ) / 10;
+    }
+
+    const spot = nearestCell ? buildCellSpotSeries(report, nearestCell) : report.series;
+    const n = spot.time_iso.length;
+    const t0 = clampNumber(t0Orig, 0, Math.max(0, n - 1));
+    const runoff = spot.colm_rnof_mm_h?.length ? spot.colm_rnof_mm_h : spot.runoff_proxy_mm_h;
+    const sat = spot.colm_soil_sat_pct?.length ? spot.colm_soil_sat_pct : spot.saturation_proxy_pct;
+
+    let firstWatchLeadH: number | null = null;
+    let firstWarningLeadH: number | null = null;
+    let firstDangerLeadH: number | null = null;
+    let firstExceedIso: string | null = null;
+    let peakLevel: RiskLevel = 'normal';
+    let peakScore = 0;
+    let peakLeadH: number | null = null;
+    let peakTimeIso: string | null = null;
+    let peakDischargeM3s: number | null = null;
+    let minSlopeFos: number | null = null;
+    let peakPrecip1hMmH = 0;
+    let peakSoilSatPct = 0;
+    let triggerType: 'discharge' | 'slope' | 'precip' | 'none' = 'none';
+
+    const wQ = Math.max(1, exposure.warnDischargeM3s || 120);
+    const wFos = clampNumber(exposure.warnFos || 1.35, 0.7, 2.2);
+    const wP = Math.max(1, exposure.warnPrecipMmH || 15);
+
+    for (let i = t0; i < n; i += 1) {
+      const lead = i - t0;
+      const p = Math.max(0, spot.precip_mm_h[i] ?? 0);
+      const r = Math.max(0, runoff[i] ?? 0);
+      const s = Math.max(0, sat[i] ?? 0);
+      const q = spot.routed_discharge_m3s?.[i] ?? null;
+      const fos = spot.min_slope_fos?.[i] ?? null;
+
+      if (p > peakPrecip1hMmH) peakPrecip1hMmH = p;
+      if (s > peakSoilSatPct) peakSoilSatPct = s;
+      if (q != null && (peakDischargeM3s == null || q > peakDischargeM3s)) peakDischargeM3s = q;
+      if (fos != null && Number.isFinite(fos) && (minSlopeFos == null || fos < minSlopeFos)) {
+        minSlopeFos = fos;
+      }
+
+      const qLevel: RiskLevel =
+        q == null
+          ? 'normal'
+          : q >= wQ * 1.35
+            ? 'danger'
+            : q >= wQ
+              ? 'warning'
+              : q >= wQ * 0.75
+                ? 'watch'
+                : 'normal';
+      const fosLevel: RiskLevel =
+        fos == null || !Number.isFinite(fos)
+          ? 'normal'
+          : fos <= Math.max(0.85, wFos - 0.16)
+            ? 'danger'
+            : fos <= wFos
+              ? 'warning'
+              : fos <= wFos + 0.15
+                ? 'watch'
+                : 'normal';
+      const pLevel: RiskLevel =
+        p >= wP * 1.5 ? 'danger' : p >= wP ? 'warning' : p >= wP * 0.72 ? 'watch' : 'normal';
+
+      const baseStep = stepRiskFromState(p, r, s, fos, spot.colm_scv_mm?.[i] ?? null);
+      let stepLvl: RiskLevel = baseStep.level;
+      let stepTrig: 'discharge' | 'slope' | 'precip' | 'none' =
+        baseStep.level !== 'normal' ? 'precip' : 'none';
+      for (const [lvl, kind] of [
+        [qLevel, 'discharge'],
+        [fosLevel, 'slope'],
+        [pLevel, 'precip'],
+      ] as const) {
+        if (rankMap[lvl] >= rankMap[stepLvl] && lvl !== 'normal') {
+          stepLvl = lvl;
+          stepTrig = kind;
+        }
+      }
+
+      const thresholdBonus =
+        qLevel === 'danger' || fosLevel === 'danger' || pLevel === 'danger'
+          ? 85
+          : qLevel === 'warning' || fosLevel === 'warning' || pLevel === 'warning'
+            ? 62
+            : qLevel === 'watch' || fosLevel === 'watch' || pLevel === 'watch'
+              ? 36
+              : 0;
+      const stepScore = Math.max(baseStep.score, thresholdBonus);
+
+      if (stepLvl !== 'normal') {
+        if (firstWatchLeadH == null) firstWatchLeadH = lead;
+        if (firstExceedIso == null) firstExceedIso = spot.time_iso[i] ?? null;
+      }
+      if (stepLvl === 'warning' || stepLvl === 'danger') {
+        if (firstWarningLeadH == null) {
+          firstWarningLeadH = lead;
+          firstExceedIso = spot.time_iso[i] ?? firstExceedIso;
+        }
+      }
+      if (stepLvl === 'danger' && firstDangerLeadH == null) {
+        firstDangerLeadH = lead;
+      }
+      if (
+        rankMap[stepLvl] > rankMap[peakLevel] ||
+        (rankMap[stepLvl] === rankMap[peakLevel] && stepScore > peakScore)
+      ) {
+        peakLevel = stepLvl;
+        peakScore = stepScore;
+        peakLeadH = lead;
+        peakTimeIso = spot.time_iso[i] ?? null;
+        triggerType = stepTrig;
+      }
+    }
+
+    const leadReach = firstDangerLeadH ?? firstWarningLeadH ?? firstWatchLeadH;
+    const trigZh =
+      triggerType === 'discharge'
+        ? '超警戒流量'
+        : triggerType === 'slope'
+          ? '边坡失稳阈值'
+          : triggerType === 'precip'
+            ? '短历时强降水'
+            : '综合水文前兆';
+    const trigEn =
+      triggerType === 'discharge'
+        ? 'Discharge breach'
+        : triggerType === 'slope'
+          ? 'Slope FoS breach'
+          : triggerType === 'precip'
+            ? 'Intense rain breach'
+            : 'Precursor signal';
+
+    const arrivalSummaryZh =
+      leadReach != null
+        ? `T+${leadReach}h 首破阈值（${trigZh}），T+${peakLeadH ?? leadReach}h 达峰`
+        : `预报期内未超设防阈值（峰值 T+${peakLeadH ?? 0}h）`;
+    const arrivalSummaryEn =
+      leadReach != null
+        ? `Threshold @ T+${leadReach}h (${trigEn}), peak T+${peakLeadH ?? leadReach}h`
+        : `Within threshold across horizon (peak T+${peakLeadH ?? 0}h)`;
+
+    return {
+      exposure,
+      nearestCell,
+      distanceKm: bestDistKm,
+      peakLevel,
+      peakScore: Math.round(peakScore * 10) / 10,
+      firstWatchLeadH,
+      firstWarningLeadH,
+      firstDangerLeadH,
+      firstExceedIso,
+      peakLeadH,
+      peakTimeIso,
+      peakDischargeM3s: peakDischargeM3s != null ? Math.round(peakDischargeM3s * 10) / 10 : null,
+      minSlopeFos: minSlopeFos != null ? Math.round(minSlopeFos * 100) / 100 : null,
+      peakPrecip1hMmH: Math.round(peakPrecip1hMmH * 10) / 10,
+      peakSoilSatPct: Math.round(peakSoilSatPct * 10) / 10,
+      triggerType,
+      arrivalSummaryZh,
+      arrivalSummaryEn,
+    };
+  });
+
+  return assessed.sort((a, b) => {
+    const rDiff = rankMap[b.peakLevel] - rankMap[a.peakLevel];
+    if (rDiff !== 0) return rDiff;
+    const aLead = a.firstWarningLeadH ?? a.firstWatchLeadH ?? 9999;
+    const bLead = b.firstWarningLeadH ?? b.firstWatchLeadH ?? 9999;
+    if (aLead !== bLead) return aLead - bLead;
+    return b.peakScore - a.peakScore;
+  });
+}
+
+export function formatExposuresCsv(assessments: ExposureImpactAssessment[]): string {
+  const header = [
+    'id',
+    'name',
+    'category',
+    'lat',
+    'lon',
+    'population',
+    'peak_level',
+    'peak_score',
+    'first_watch_lead_h',
+    'first_warning_lead_h',
+    'first_danger_lead_h',
+    'peak_lead_h',
+    'peak_discharge_m3s',
+    'min_slope_fos',
+    'peak_precip_1h_mm_h',
+    'peak_soil_sat_pct',
+    'nearest_cell',
+    'distance_km',
+    'trigger_type',
+  ].join(',');
+  const rows = assessments.map((a) =>
+    [
+      a.exposure.id,
+      `"${a.exposure.name.replace(/"/g, '""')}"`,
+      a.exposure.category,
+      a.exposure.lat.toFixed(4),
+      a.exposure.lon.toFixed(4),
+      a.exposure.population,
+      a.peakLevel,
+      a.peakScore.toFixed(1),
+      a.firstWatchLeadH ?? '',
+      a.firstWarningLeadH ?? '',
+      a.firstDangerLeadH ?? '',
+      a.peakLeadH ?? '',
+      a.peakDischargeM3s != null ? a.peakDischargeM3s.toFixed(1) : '',
+      a.minSlopeFos != null ? a.minSlopeFos.toFixed(2) : '',
+      a.peakPrecip1hMmH.toFixed(1),
+      a.peakSoilSatPct.toFixed(1),
+      a.nearestCell ? `${a.nearestCell.iy}_${a.nearestCell.ix}` : '',
+      a.distanceKm.toFixed(1),
+      a.triggerType,
+    ].join(','),
+  );
+  return `${header}\n${rows.join('\n')}\n`;
 }

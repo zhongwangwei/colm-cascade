@@ -194,6 +194,8 @@ pub fn run() {
             forecast_schedule_get,
             forecast_schedule_save,
             forecast_alerts_ack,
+            forecast_exposures_get,
+            forecast_exposures_save,
             convert_forcing,
             configure_cbl_batch,
             configure_ozone_batch,

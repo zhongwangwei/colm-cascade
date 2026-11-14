@@ -7,6 +7,7 @@ import {
   parseGeoJsonWatershed,
   saveForecastRun,
   type ForecastConfigState,
+  type ForecastExposurePoint,
   type ForecastModelOption,
   type ForecastReport,
   type ForecastScheduleConfig,
@@ -734,4 +735,90 @@ export async function acknowledgeForecastAlerts(ids?: string[]): Promise<Forecas
     body: JSON.stringify(ids && ids.length > 0 ? { ids } : {}),
   });
   return (await res.json()) as ForecastScheduleState;
+}
+
+const EXPOSURES_STORAGE_KEY = 'colm_forecast_exposures_v1';
+
+export function loadLocalExposures(): ForecastExposurePoint[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(EXPOSURES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ForecastExposurePoint[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalExposures(exposures: ForecastExposurePoint[]): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(EXPOSURES_STORAGE_KEY, JSON.stringify(exposures));
+  } catch {
+    // Ignore localStorage quota or SSR environments
+  }
+}
+
+export async function fetchForecastExposures(): Promise<ForecastExposurePoint[]> {
+  try {
+    if (hasBackend()) {
+      const items = await invoke<ForecastExposurePoint[]>('forecast_exposures_get', {
+        runsDir: null,
+      });
+      if (Array.isArray(items) && items.length > 0) {
+        saveLocalExposures(items);
+        return items;
+      }
+      const local = loadLocalExposures();
+      if (local.length > 0) return local;
+      return Array.isArray(items) ? items : [];
+    }
+    const res = await fetchForecastApi('/api/forecast/exposures');
+    const items = (await res.json()) as ForecastExposurePoint[];
+    if (Array.isArray(items)) {
+      if (items.length > 0) {
+        saveLocalExposures(items);
+        return items;
+      }
+      // If server store is genuinely empty, respect server state unless offline
+      saveLocalExposures([]);
+      return items;
+    }
+    return loadLocalExposures();
+  } catch {
+    return loadLocalExposures();
+  }
+}
+
+export async function saveForecastExposures(
+  exposures: ForecastExposurePoint[],
+): Promise<ForecastExposurePoint[]> {
+  saveLocalExposures(exposures);
+  try {
+    if (hasBackend()) {
+      const saved = await invoke<ForecastExposurePoint[]>('forecast_exposures_save', {
+        payloadJson: JSON.stringify(exposures),
+        runsDir: null,
+      });
+      if (Array.isArray(saved)) {
+        saveLocalExposures(saved);
+        return saved;
+      }
+      return exposures;
+    }
+    const res = await fetchForecastApi('/api/forecast/exposures', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(exposures),
+    });
+    const saved = (await res.json()) as ForecastExposurePoint[];
+    if (Array.isArray(saved)) {
+      saveLocalExposures(saved);
+      return saved;
+    }
+    return exposures;
+  } catch {
+    return exposures;
+  }
 }

@@ -1130,6 +1130,22 @@ export const commandContract = {
       "rust_type": "Option<String>"
     }
   },
+  "forecast_exposures_get": {
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    }
+  },
+  "forecast_exposures_save": {
+    "payloadJson": {
+      "required": true,
+      "rust_type": "String"
+    },
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    }
+  },
   "history_list": {
     "filter": {
       "required": false,

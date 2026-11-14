@@ -14,11 +14,14 @@ import {
   detectForecastRuntime,
   executeForecastSimulation,
   exportForecastText,
+  fetchForecastExposures,
   fetchForecastModels,
   fetchForecastScheduleState,
   getForecastAuthToken,
   listPersistedForecastRuns,
+  loadLocalExposures,
   probeForecastWebBackend,
+  saveForecastExposures,
   saveForecastScheduleConfig,
   setForecastAuthToken,
   triggerScheduledForecastNow,
@@ -28,22 +31,30 @@ import {
 } from './forecast-api';
 import {
   appendWatershedVertexPatch,
+  applyStormSandboxScenario,
+  buildDefaultBasinExposures,
   buildForecastModelCatalog,
   buildScheduleJobSpecFromConfig,
   buildSpatialTransect,
   compareRegionalCells,
+  computeCriticalRainfallIdAnalysis,
   computeDefaultTransectEndpoints,
   DEFAULT_FORECAST_CONFIG,
   DEFAULT_SCHEDULE_CONFIG,
+  DEFAULT_STORM_SANDBOX,
   estimateRegionalMesh,
+  evaluateExposureImpacts,
   expectedForcingPath,
+  exposureCategoryMeta,
   FORECAST_SOURCES,
   formatBriefingMarkdown,
+  formatExposuresCsv,
   formatHourlyCsv,
   formatRegionalCellsCsv,
   formatRegionalGeoJson,
   formatScheduleCountdown,
   hazardTitle,
+  isStormSandboxModified,
   loadSavedForecastRuns,
   overallRiskLevel,
   parseImportedForecastReport,
@@ -57,8 +68,10 @@ import {
   validateRegionalBounds,
   type AlertThresholdLevel,
   type ComparisonAlignMode,
+  type ExposureCategory,
   type ForecastAlertRecord,
   type ForecastConfigState,
+  type ForecastExposurePoint,
   type ForecastReport,
   type ForecastScheduleConfig,
   type ForecastScheduleState,
@@ -68,6 +81,7 @@ import {
   type SavedForecastRun,
   type SpatialLayerId,
   type SpatialValueMode,
+  type StormSandboxSpec,
   type TransectEndpoint,
 } from './forecast-model';
 
@@ -157,10 +171,26 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [sandboxOpen, setSandboxOpen] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
+  const [sandboxSpec, setSandboxSpec] = useState<StormSandboxSpec>(DEFAULT_STORM_SANDBOX);
+  const [exposures, setExposures] = useState<ForecastExposurePoint[]>(() => loadLocalExposures());
+  const [exposurePinMode, setExposurePinMode] = useState(false);
+  const [selectedExposureId, setSelectedExposureId] = useState<string | null>(null);
+  const [exposureDraft, setExposureDraft] = useState<{
+    name: string;
+    category: ExposureCategory;
+    lat: number;
+    lon: number;
+    population: number;
+    warnDischargeM3s: number;
+    warnFos: number;
+    warnPrecipMmH: number;
+    note: string;
+  } | null>(null);
   const [compareRunId, setCompareRunId] = useState<string | null>(null);
   const [compareAlignMode, setCompareAlignMode] = useState<ComparisonAlignMode>('epoch');
   const [scheduleState, setScheduleState] = useState<ForecastScheduleState>({
@@ -199,41 +229,74 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     });
   };
 
-  const toggleTopMenu = (menu: 'history' | 'compare' | 'export' | 'schedule' | 'alerts') => {
+  const toggleTopMenu = (
+    menu: 'history' | 'sandbox' | 'compare' | 'export' | 'schedule' | 'alerts',
+  ) => {
     setHistoryOpen((prev) => (menu === 'history' ? !prev : false));
+    setSandboxOpen((prev) => (menu === 'sandbox' ? !prev : false));
     setCompareOpen((prev) => (menu === 'compare' ? !prev : false));
     setExportOpen((prev) => (menu === 'export' ? !prev : false));
     setScheduleOpen((prev) => (menu === 'schedule' ? !prev : false));
     setAlertsOpen((prev) => (menu === 'alerts' ? !prev : false));
   };
 
+  const sandboxModified = isStormSandboxModified(sandboxSpec);
+  const effectiveReport = useMemo(
+    () => (report ? applyStormSandboxScenario(report, sandboxSpec, en) : null),
+    [report, sandboxSpec, en],
+  );
+  const effectiveSelectedCell = useMemo(() => {
+    if (!selectedCell) return null;
+    const cells = effectiveReport?.regional?.cells;
+    if (!cells) return selectedCell;
+    return cells.find((c) => c.iy === selectedCell.iy && c.ix === selectedCell.ix) ?? selectedCell;
+  }, [selectedCell, effectiveReport]);
+
   const compareRun = useMemo(
     () => savedRuns.find((r) => r.runId === compareRunId && r.runId !== activeRunId) ?? null,
     [savedRuns, compareRunId, activeRunId],
   );
+  const sandboxBaselineActive = Boolean(
+    report && sandboxModified && sandboxSpec.compareWithOriginal && !compareRun,
+  );
+  const effectiveCompareReport = compareRun?.report ?? (sandboxBaselineActive ? report : null);
   const compareLabel = compareRun
     ? `${compareRun.modelName} (${compareRun.createdAtIso.slice(5, 16).replace('T', ' ')})`
-    : null;
+    : sandboxBaselineActive
+      ? en
+        ? '1.0× Original'
+        : '1.0× 原预报'
+      : null;
+
+  const exposureAssessments = useMemo(
+    () => (effectiveReport ? evaluateExposureImpacts(effectiveReport, exposures) : []),
+    [effectiveReport, exposures],
+  );
+
+  const persistExposures = (next: ForecastExposurePoint[]) => {
+    setExposures(next);
+    void saveForecastExposures(next);
+  };
 
   const transectProfile = useMemo(() => {
-    if (!report || !transectEndpoints) return null;
+    if (!effectiveReport || !transectEndpoints) return null;
     return buildSpatialTransect({
-      report,
+      report: effectiveReport,
       start: transectEndpoints[0],
       end: transectEndpoints[1],
       hourIdx: activeHourIdx,
       activeLayer,
       valueMode,
-      compareReport: compareRun?.report ?? null,
+      compareReport: effectiveCompareReport,
       compareAlignMode,
     });
   }, [
-    report,
+    effectiveReport,
     transectEndpoints,
     activeHourIdx,
     activeLayer,
     valueMode,
-    compareRun,
+    effectiveCompareReport,
     compareAlignMode,
   ]);
 
@@ -242,7 +305,34 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     return transectProfile.stations[hoveredTransectIdx] ?? null;
   }, [transectProfile, hoveredTransectIdx]);
 
+  const handleToggleExposurePinMode = () => {
+    setExposurePinMode((prev) => {
+      const next = !prev;
+      if (next) setTransectMode(false);
+      return next;
+    });
+  };
+
+  const handlePickExposureLocation = (pt: { lat: number; lon: number }) => {
+    const meta = exposureCategoryMeta('settlement', en);
+    setExposurePinMode(false);
+    setLeftDrawerOpen(true);
+    setLeftTab('risk');
+    setExposureDraft({
+      name: '',
+      category: 'settlement',
+      lat: pt.lat,
+      lon: pt.lon,
+      population: 1200,
+      warnDischargeM3s: meta.defaultWarnQ,
+      warnFos: meta.defaultWarnFos,
+      warnPrecipMmH: meta.defaultWarnP,
+      note: '',
+    });
+  };
+
   const handleToggleTransectMode = () => {
+    setExposurePinMode(false);
     setTransectDraftStart(null);
     setHoveredTransectIdx(null);
     setTransectMode((prev) => !prev);
@@ -256,14 +346,14 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
       setTransectEndpoints([prev, pt]);
       setTransectMode(false);
       setHoveredTransectIdx(null);
-      if (report) setSpotExpanded(true);
+      if (effectiveReport) setSpotExpanded(true);
       return null;
     });
   };
 
   const handleApplyAutoTransect = () => {
-    if (!report) return;
-    const auto = computeDefaultTransectEndpoints(report);
+    if (!effectiveReport) return;
+    const auto = computeDefaultTransectEndpoints(effectiveReport);
     if (!auto) return;
     setTransectEndpoints(auto);
     setTransectDraftStart(null);
@@ -279,21 +369,23 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     setHoveredTransectIdx(null);
   };
 
-  // Hydrate server/desktop status, model revisions, persisted run history, and scheduler/alerts
+  // Hydrate server/desktop status, model revisions, persisted run history, exposures, and scheduler/alerts
   useEffect(() => {
     if (typeof window === 'undefined') return;
     let cancelled = false;
     void (async () => {
-      const [status, models, runs, sched] = await Promise.all([
+      const [status, models, runs, sched, savedExp] = await Promise.all([
         probeForecastWebBackend(),
         state.versions.length === 0 ? fetchForecastModels() : Promise.resolve([]),
         listPersistedForecastRuns(),
         fetchForecastScheduleState(),
+        fetchForecastExposures(),
       ]);
       if (cancelled) return;
       if (status) setWebBackend(status);
       if (models.length > 0) setRemoteVersions(models);
       if (runs.length > 0) setSavedRuns(runs);
+      setExposures(savedExp);
       setScheduleState(sched);
       syncSchedDraftFrom(sched.schedule);
       lastObservedSchedRunRef.current = sched.schedule.lastRunId ?? null;
@@ -391,8 +483,10 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
   ) => {
     setReport(nextReport);
     setActiveRunId(opts?.runId ?? null);
+    setSandboxSpec(DEFAULT_STORM_SANDBOX);
     setPlaying(false);
     setAdhocPoint(null);
+    setExposurePinMode(false);
     setTransectMode(false);
     setTransectDraftStart(null);
     setTransectEndpoints(null);
@@ -660,37 +754,48 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
   const handleExport = async (
     kind: 'md' | 'csv' | 'cells_csv' | 'geojson' | 'json' | 'forcing',
   ) => {
-    if (!report) return;
+    const activeRep = effectiveReport;
+    if (!activeRep) return;
     setExportOpen(false);
-    const slug = report.site_name.replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const slug = activeRep.site_name.replace(/[^a-zA-Z0-9._-]+/g, '_');
     if (kind === 'forcing') {
       if (activeRunId && runtime === 'web') {
         triggerWebRunDownload(activeRunId, 'forcing');
       } else {
         setErrorMsg(
           en
-            ? `Forcing NetCDF path: ${report.forcing_nc_path}`
-            : `强迫 NetCDF 已写入本地路径：${report.forcing_nc_path}`,
+            ? `Forcing NetCDF path: ${activeRep.forcing_nc_path}`
+            : `强迫 NetCDF 已写入本地路径：${activeRep.forcing_nc_path}`,
         );
       }
       return;
     }
     if (kind === 'md') {
+      const criticalId = computeCriticalRainfallIdAnalysis({
+        report: activeRep,
+        selectedCell: effectiveSelectedCell,
+        baselineReport: effectiveCompareReport,
+        en,
+      });
       await exportForecastText({
         suggestedName: `${slug}_briefing.md`,
-        content: formatBriefingMarkdown(report, selectedModel.name, en),
+        content: formatBriefingMarkdown(activeRep, selectedModel.name, en, {
+          sandbox: sandboxSpec,
+          exposureAssessments,
+          criticalId,
+        }),
         mimeType: 'text/markdown;charset=utf-8',
         title: en ? 'Export Forecast Briefing Markdown' : '导出实时预报会商简报 Markdown',
       });
     } else if (kind === 'csv') {
       await exportForecastText({
         suggestedName: `${slug}_hourly.csv`,
-        content: formatHourlyCsv(report),
+        content: formatHourlyCsv(activeRep),
         mimeType: 'text/csv;charset=utf-8',
         title: en ? 'Export Hourly CSV' : '导出逐小时预报物理过程 CSV',
       });
     } else if (kind === 'cells_csv') {
-      const body = formatRegionalCellsCsv(report);
+      const body = formatRegionalCellsCsv(activeRep);
       if (body) {
         await exportForecastText({
           suggestedName: `${slug}_regional_cells.csv`,
@@ -700,7 +805,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
         });
       }
     } else if (kind === 'geojson') {
-      const body = formatRegionalGeoJson(report);
+      const body = formatRegionalGeoJson(activeRep);
       if (body) {
         await exportForecastText({
           suggestedName: `${slug}_regional.geojson`,
@@ -712,7 +817,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     } else if (kind === 'json') {
       await exportForecastText({
         suggestedName: `${slug}_report.json`,
-        content: JSON.stringify(report, null, 2),
+        content: JSON.stringify(activeRep, null, 2),
         mimeType: 'application/json;charset=utf-8',
         title: en ? 'Export Forecast Report JSON' : '导出完整预报报告 JSON',
       });
@@ -720,19 +825,20 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
   };
 
   const overallRisk = useMemo(
-    () => (report ? overallRiskLevel(report.hazards, config.hazardsFocus) : 'normal'),
-    [report, config.hazardsFocus],
+    () =>
+      effectiveReport ? overallRiskLevel(effectiveReport.hazards, config.hazardsFocus) : 'normal',
+    [effectiveReport, config.hazardsFocus],
   );
 
   const sortedHotspots = useMemo(() => {
-    const cells = report?.regional?.cells ?? [];
+    const cells = effectiveReport?.regional?.cells ?? [];
     if (!cells.length) return [];
     return [...cells].sort((a, b) => compareRegionalCells(a, b, 'overall_score')).slice(0, 12);
-  }, [report]);
+  }, [effectiveReport]);
 
   const jumpToIso = (iso: string) => {
-    if (!report) return;
-    const idx = report.series.time_iso.indexOf(iso);
+    if (!effectiveReport) return;
+    const idx = effectiveReport.series.time_iso.indexOf(iso);
     if (idx >= 0) {
       setPlaying(false);
       setActiveHourIdx(idx);
@@ -795,9 +901,9 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
             ))}
           </select>
 
-          {report && (
+          {effectiveReport && (
             <span className={`badge ${riskToneClass(overallRisk)}`}>
-              {report.site_name} · {severityLabel(overallRisk, en)}
+              {effectiveReport.site_name} · {severityLabel(overallRisk, en)}
             </span>
           )}
         </div>
@@ -1023,6 +1129,182 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                       })
                   )}
                 </div>
+              </div>
+            )}
+          </div>
+
+          {/* What-If Storm Sandbox Dropdown */}
+          <div className="wf-dropdown">
+            <button
+              type="button"
+              className={`wf-pill-btn ${sandboxOpen || sandboxModified ? 'is-active' : ''}`}
+              disabled={!report}
+              data-testid="forecast-sandbox-btn"
+              onClick={() => toggleTopMenu('sandbox')}
+            >
+              {sandboxModified
+                ? en
+                  ? `🧪 Stress ×${sandboxSpec.precipMultiplier.toFixed(1)}`
+                  : `🧪 推演 ×${sandboxSpec.precipMultiplier.toFixed(1)}`
+                : en
+                  ? '🧪 What-If Storm'
+                  : '🧪 情景推演'}
+            </button>
+            {sandboxOpen && report && (
+              <div className="wf-dropdown-menu wf-sandbox-menu" data-testid="forecast-sandbox-menu">
+                <div className="wf-dropdown-head">
+                  <strong>
+                    {en ? 'What-If Storm Stress Sandbox' : '暴雨情景压力测试 / What-If 推演'}
+                  </strong>
+                  {sandboxModified && (
+                    <button
+                      type="button"
+                      className="wf-btn-ghost"
+                      onClick={() => setSandboxSpec(DEFAULT_STORM_SANDBOX)}
+                    >
+                      {en ? 'Reset' : '重置'}
+                    </button>
+                  )}
+                </div>
+                <div className="wf-sandbox-presets">
+                  <button
+                    type="button"
+                    className={`wf-pill-btn ${!sandboxModified ? 'is-active' : ''}`}
+                    data-testid="sandbox-preset-1x"
+                    onClick={() => setSandboxSpec(DEFAULT_STORM_SANDBOX)}
+                  >
+                    {en ? '1.0× Orig' : '1.0× 原预报'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`wf-pill-btn ${Math.abs(sandboxSpec.precipMultiplier - 1.5) < 0.05 && sandboxSpec.antecedentSatOffsetPct === 0 ? 'is-active' : ''}`}
+                    data-testid="sandbox-preset-15x"
+                    onClick={() =>
+                      setSandboxSpec((prev) => ({
+                        ...prev,
+                        precipMultiplier: 1.5,
+                      }))
+                    }
+                  >
+                    {en ? '🌧 ×1.5 Storm' : '🌧 ×1.5 强降雨'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`wf-pill-btn ${Math.abs(sandboxSpec.precipMultiplier - 2.0) < 0.05 && sandboxSpec.antecedentSatOffsetPct === 10 ? 'is-active' : ''}`}
+                    data-testid="sandbox-preset-20x"
+                    onClick={() =>
+                      setSandboxSpec((prev) => ({
+                        ...prev,
+                        precipMultiplier: 2.0,
+                        antecedentSatOffsetPct: 10,
+                      }))
+                    }
+                  >
+                    {en ? '⛈ ×2.0 Extreme' : '⛈ ×2.0 极值暴雨'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`wf-pill-btn ${sandboxSpec.antecedentSatOffsetPct === 20 && Math.abs(sandboxSpec.precipMultiplier - 1.0) < 0.05 ? 'is-active' : ''}`}
+                    data-testid="sandbox-preset-sat"
+                    onClick={() =>
+                      setSandboxSpec((prev) => ({
+                        ...prev,
+                        precipMultiplier: 1.0,
+                        antecedentSatOffsetPct: 20,
+                      }))
+                    }
+                  >
+                    {en ? '💧 Antecedent +20%' : '💧 前期饱和 +20%'}
+                  </button>
+                </div>
+
+                <label className="wf-sandbox-row">
+                  <span>
+                    {en ? 'Precipitation Multiplier' : '降水强度倍率'} ·{' '}
+                    <strong>×{sandboxSpec.precipMultiplier.toFixed(2)}</strong>
+                  </span>
+                  <input
+                    type="range"
+                    min={0.4}
+                    max={3.0}
+                    step={0.05}
+                    value={sandboxSpec.precipMultiplier}
+                    data-testid="sandbox-rain-slider"
+                    onChange={(ev) =>
+                      setSandboxSpec((prev) => ({
+                        ...prev,
+                        precipMultiplier: Number(ev.target.value),
+                      }))
+                    }
+                  />
+                </label>
+
+                <label className="wf-sandbox-row">
+                  <span>
+                    {en ? 'Antecedent Soil Sat Offset' : '前期土壤饱和度偏置'} ·{' '}
+                    <strong>
+                      {sandboxSpec.antecedentSatOffsetPct >= 0 ? '+' : ''}
+                      {sandboxSpec.antecedentSatOffsetPct}%
+                    </strong>
+                  </span>
+                  <input
+                    type="range"
+                    min={-15}
+                    max={30}
+                    step={5}
+                    value={sandboxSpec.antecedentSatOffsetPct}
+                    data-testid="sandbox-sat-slider"
+                    onChange={(ev) =>
+                      setSandboxSpec((prev) => ({
+                        ...prev,
+                        antecedentSatOffsetPct: Number(ev.target.value),
+                      }))
+                    }
+                  />
+                </label>
+
+                <label className="wf-sandbox-row">
+                  <span>
+                    {en ? 'Storm Arrival Shift' : '主雨峰到达时间平移'} ·{' '}
+                    <strong>
+                      {sandboxSpec.stormShiftHours >= 0 ? '+' : ''}
+                      {sandboxSpec.stormShiftHours}h
+                    </strong>
+                  </span>
+                  <input
+                    type="range"
+                    min={-12}
+                    max={12}
+                    step={1}
+                    value={sandboxSpec.stormShiftHours}
+                    data-testid="sandbox-shift-slider"
+                    onChange={(ev) =>
+                      setSandboxSpec((prev) => ({
+                        ...prev,
+                        stormShiftHours: Number(ev.target.value),
+                      }))
+                    }
+                  />
+                </label>
+
+                <label className="wf-sandbox-check">
+                  <input
+                    type="checkbox"
+                    checked={sandboxSpec.compareWithOriginal}
+                    data-testid="sandbox-compare-toggle"
+                    onChange={(ev) =>
+                      setSandboxSpec((prev) => ({
+                        ...prev,
+                        compareWithOriginal: ev.target.checked,
+                      }))
+                    }
+                  />
+                  <span>
+                    {en
+                      ? 'Overlay 1.0× original baseline curves & I–D'
+                      : '在图表与 I–D 曲线叠加 1.0× 原预报虚线对比'}
+                  </span>
+                </label>
               </div>
             )}
           </div>
@@ -1439,7 +1721,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                   watershedClickMode={watershedClickMode}
                   onWatershedClickModeChange={setWatershedClickMode}
                 />
-              ) : !report ? (
+              ) : !effectiveReport ? (
                 <div className="wf-risk-empty">
                   <Card
                     title={en ? 'No Active Simulation Yet' : '尚未生成本次预报结果'}
@@ -1469,10 +1751,15 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                   <div className="wf-risk-summary-card">
                     <div className="wf-risk-summary-head">
                       <div>
-                        <strong>{report.site_name}</strong>
+                        <strong>{effectiveReport.site_name}</strong>
                         <div className="muted" style={{ fontSize: '0.76rem' }}>
-                          {report.source_label} · T₀{' '}
-                          {report.summary.t0_time.slice(5, 16).replace('T', ' ')}
+                          {effectiveReport.source_label} · T₀{' '}
+                          {effectiveReport.summary.t0_time.slice(5, 16).replace('T', ' ')}
+                          {sandboxModified
+                            ? en
+                              ? ` · Stress ×${sandboxSpec.precipMultiplier.toFixed(2)}`
+                              : ` · 情景 ×${sandboxSpec.precipMultiplier.toFixed(2)}`
+                            : ''}
                         </div>
                       </div>
                       <span className={`badge ${riskToneClass(overallRisk)}`}>
@@ -1482,27 +1769,30 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                     <div className="wf-risk-kpi-row">
                       <div>
                         <span>{en ? 'Cum Precip' : '累计降水'}</span>
-                        <strong>{report.summary.forecast_precip_total_mm.toFixed(1)} mm</strong>
+                        <strong>
+                          {effectiveReport.summary.forecast_precip_total_mm.toFixed(1)} mm
+                        </strong>
                       </div>
                       <div>
                         <span>{en ? 'Peak Runoff' : '峰值产流'}</span>
                         <strong>
-                          {(report.summary.colm_runoff_peak_mm_h ?? 0).toFixed(2)} mm/h
+                          {(effectiveReport.summary.colm_runoff_peak_mm_h ?? 0).toFixed(2)} mm/h
                         </strong>
                       </div>
-                      {report.summary.hydro_coupled && (
+                      {effectiveReport.summary.hydro_coupled && (
                         <>
                           <div>
                             <span>{en ? 'Routed Peak Q' : '汇流洪峰 Q'}</span>
                             <strong>
-                              {(report.summary.routed_discharge_peak_m3s ?? 0).toFixed(1)} m³/s
+                              {(effectiveReport.summary.routed_discharge_peak_m3s ?? 0).toFixed(1)}{' '}
+                              m³/s
                             </strong>
                           </div>
                           <div>
                             <span>{en ? 'Min FoS' : '最小稳定系数'}</span>
                             <strong>
-                              {report.summary.min_slope_fos != null
-                                ? report.summary.min_slope_fos.toFixed(2)
+                              {effectiveReport.summary.min_slope_fos != null
+                                ? effectiveReport.summary.min_slope_fos.toFixed(2)
                                 : '—'}
                             </strong>
                           </div>
@@ -1518,10 +1808,10 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                       : '四大次生灾害评估（点击切换空间图层）'}
                   </div>
                   <div className="wf-hazard-grid">
-                    {report.hazards.map((hz) => {
+                    {effectiveReport.hazards.map((hz) => {
                       const targetLayer = defaultLayerForHazard(
                         hz.id,
-                        Boolean(report.summary.hydro_coupled),
+                        Boolean(effectiveReport.summary.hydro_coupled),
                       );
                       const isActive = activeLayer === targetLayer;
                       return (
@@ -1544,13 +1834,13 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                   </div>
 
                   {/* Peak Risk Windows -> Clicking jumps TimeScrubber */}
-                  {report.risk_windows.length > 0 && (
+                  {effectiveReport.risk_windows.length > 0 && (
                     <>
                       <div className="wf-risk-section-title">
                         {en ? 'High-Risk Time Windows' : '高风险时段窗口（点击跳转时间轴）'}
                       </div>
                       <div className="wf-window-pills">
-                        {report.risk_windows.slice(0, 6).map((win, idx) => (
+                        {effectiveReport.risk_windows.slice(0, 6).map((win, idx) => (
                           <button
                             key={`${win.hazard_id}-${idx}`}
                             type="button"
@@ -1569,18 +1859,302 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                     </>
                   )}
 
+                  {/* Exposed Assets Inventory & Risk Arrival Lead-Time */}
+                  <div className="wf-exposure-section" data-testid="exposure-impact-section">
+                    <div className="wf-exposure-head">
+                      <span className="wf-risk-section-title" style={{ margin: 0 }}>
+                        {en
+                          ? `Exposed Assets Impact (${exposureAssessments.length})`
+                          : `🏘 重点承灾点暴露研判（${exposureAssessments.length} 处）`}
+                      </span>
+                      <div className="wf-exposure-actions">
+                        <button
+                          type="button"
+                          className={`wf-pill-btn ${exposurePinMode ? 'is-active' : ''}`}
+                          data-testid="left-pin-exposure-btn"
+                          onClick={handleToggleExposurePinMode}
+                        >
+                          {en ? '📍 Drop Pin' : '📍 地图取点'}
+                        </button>
+                        <button
+                          type="button"
+                          className="wf-pill-btn"
+                          data-testid="seed-basin-exposures-btn"
+                          onClick={() => {
+                            const seeded = buildDefaultBasinExposures(effectiveReport, en);
+                            persistExposures(seeded);
+                            if (seeded[0]) setSelectedExposureId(seeded[0].id);
+                          }}
+                        >
+                          {en ? '⚡ Smart Seed' : '⚡ 智能布点'}
+                        </button>
+                        {exposureAssessments.length > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              className="wf-pill-btn"
+                              data-testid="export-exposures-csv-btn"
+                              onClick={() =>
+                                void exportForecastText({
+                                  suggestedName: `${effectiveReport.site_name}_exposures_impact.csv`,
+                                  content: formatExposuresCsv(exposureAssessments),
+                                  mimeType: 'text/csv;charset=utf-8',
+                                  title: en
+                                    ? 'Export Exposed Assets Impact CSV'
+                                    : '导出重点承灾点暴露影响与到达时刻表 CSV',
+                                })
+                              }
+                            >
+                              {en ? '⬇ CSV' : '⬇ CSV'}
+                            </button>
+                            <button
+                              type="button"
+                              className="wf-btn-ghost"
+                              data-testid="clear-exposures-btn"
+                              onClick={() => {
+                                persistExposures([]);
+                                setSelectedExposureId(null);
+                              }}
+                            >
+                              {en ? 'Clear' : '清空'}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {exposureDraft && (
+                      <form
+                        className="wf-exposure-draft"
+                        data-testid="exposure-draft-form"
+                        onSubmit={(ev) => {
+                          ev.preventDefault();
+                          const meta = exposureCategoryMeta(exposureDraft.category, en);
+                          const created: ForecastExposurePoint = {
+                            id: `exp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                            name:
+                              exposureDraft.name.trim() ||
+                              `${meta.label} (${exposureDraft.lat.toFixed(2)}, ${exposureDraft.lon.toFixed(2)})`,
+                            category: exposureDraft.category,
+                            lat: exposureDraft.lat,
+                            lon: exposureDraft.lon,
+                            population: Math.max(0, Math.round(exposureDraft.population)),
+                            warnDischargeM3s: Math.max(1, exposureDraft.warnDischargeM3s),
+                            warnFos: exposureDraft.warnFos,
+                            warnPrecipMmH: Math.max(1, exposureDraft.warnPrecipMmH),
+                            note: exposureDraft.note.trim() || undefined,
+                          };
+                          persistExposures([created, ...exposures]);
+                          setSelectedExposureId(created.id);
+                          setExposureDraft(null);
+                        }}
+                      >
+                        <div className="wf-exposure-draft-coords">
+                          📍 {exposureDraft.lat.toFixed(4)}°N, {exposureDraft.lon.toFixed(4)}°E
+                        </div>
+                        <div className="wf-exposure-draft-grid">
+                          <input
+                            type="text"
+                            placeholder={
+                              en
+                                ? 'Asset name (e.g. Xishan Town)'
+                                : '承灾点名称（如 溪山镇/下游大桥）'
+                            }
+                            value={exposureDraft.name}
+                            onChange={(ev) =>
+                              setExposureDraft((d) => (d ? { ...d, name: ev.target.value } : d))
+                            }
+                          />
+                          <select
+                            value={exposureDraft.category}
+                            onChange={(ev) => {
+                              const cat = ev.target.value as ExposureCategory;
+                              const meta = exposureCategoryMeta(cat, en);
+                              setExposureDraft((d) =>
+                                d
+                                  ? {
+                                      ...d,
+                                      category: cat,
+                                      warnDischargeM3s: meta.defaultWarnQ,
+                                      warnFos: meta.defaultWarnFos,
+                                      warnPrecipMmH: meta.defaultWarnP,
+                                    }
+                                  : d,
+                              );
+                            }}
+                          >
+                            <option value="settlement">{en ? '🏘 Settlement' : '🏘 重点村镇'}</option>
+                            <option value="reservoir">{en ? '💧 Reservoir' : '💧 水库大坝'}</option>
+                            <option value="bridge">{en ? '🌉 Bridge/Road' : '🌉 桥梁干线'}</option>
+                            <option value="school">
+                              {en ? '🏫 School/Clinic' : '🏫 学校医院'}
+                            </option>
+                            <option value="hydropower">
+                              {en ? '⚡ Hydro/Levee' : '⚡ 电站堤防'}
+                            </option>
+                          </select>
+                          <label>
+                            <span>{en ? 'Warn Q (m³/s)' : '警戒流量 Q (m³/s)'}</span>
+                            <input
+                              type="number"
+                              min={1}
+                              value={exposureDraft.warnDischargeM3s}
+                              onChange={(ev) =>
+                                setExposureDraft((d) =>
+                                  d
+                                    ? {
+                                        ...d,
+                                        warnDischargeM3s: Number(ev.target.value) || 100,
+                                      }
+                                    : d,
+                                )
+                              }
+                            />
+                          </label>
+                          <label>
+                            <span>{en ? 'Warn FoS' : '临界边坡 FoS'}</span>
+                            <input
+                              type="number"
+                              min={0.8}
+                              max={2.0}
+                              step={0.05}
+                              value={exposureDraft.warnFos}
+                              onChange={(ev) =>
+                                setExposureDraft((d) =>
+                                  d ? { ...d, warnFos: Number(ev.target.value) || 1.35 } : d,
+                                )
+                              }
+                            />
+                          </label>
+                          <label>
+                            <span>{en ? 'Warn Rain (mm/h)' : '强雨阈值 (mm/h)'}</span>
+                            <input
+                              type="number"
+                              min={1}
+                              value={exposureDraft.warnPrecipMmH}
+                              onChange={(ev) =>
+                                setExposureDraft((d) =>
+                                  d ? { ...d, warnPrecipMmH: Number(ev.target.value) || 15 } : d,
+                                )
+                              }
+                            />
+                          </label>
+                          <label>
+                            <span>{en ? 'Pop.' : '涉险人口'}</span>
+                            <input
+                              type="number"
+                              min={0}
+                              value={exposureDraft.population}
+                              onChange={(ev) =>
+                                setExposureDraft((d) =>
+                                  d ? { ...d, population: Number(ev.target.value) || 0 } : d,
+                                )
+                              }
+                            />
+                          </label>
+                        </div>
+                        <div className="wf-exposure-draft-btns">
+                          <Button type="submit" variant="primary">
+                            {en ? '✓ Save Asset' : '✓ 保存承灾点'}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            onClick={() => setExposureDraft(null)}
+                          >
+                            {en ? 'Cancel' : '取消'}
+                          </Button>
+                        </div>
+                      </form>
+                    )}
+
+                    {exposureAssessments.length === 0 ? (
+                      <p className="muted" style={{ fontSize: '0.76rem', margin: '4px 0 0' }}>
+                        {en
+                          ? 'Click "Drop Pin" to mark a settlement/bridge on the map or "Smart Seed" to auto-generate key basin targets and compute risk arrival T+h.'
+                          : '点击「地图取点」在流域内标注村镇/水库/桥梁，或点「智能布点」自动识别关键承灾目标并计算风险到达时刻 T+h。'}
+                      </p>
+                    ) : (
+                      <div className="wf-exposure-list">
+                        {exposureAssessments.map((item) => {
+                          const meta = exposureCategoryMeta(item.exposure.category, en);
+                          const isSel = item.exposure.id === selectedExposureId;
+                          return (
+                            <div
+                              key={item.exposure.id}
+                              className={`wf-exposure-card ${isSel ? 'is-selected' : ''}`}
+                              data-testid={`exposure-row-${item.exposure.id}`}
+                              onClick={() => {
+                                setSelectedExposureId(item.exposure.id);
+                                if (item.nearestCell) {
+                                  setSelectedCell(item.nearestCell);
+                                  setAdhocPoint(null);
+                                  setSpotExpanded(true);
+                                }
+                                const jumpIso = item.firstExceedIso ?? item.peakTimeIso;
+                                if (jumpIso) jumpToIso(jumpIso);
+                              }}
+                            >
+                              <div className="wf-exposure-card-top">
+                                <strong>
+                                  {meta.icon} {item.exposure.name}
+                                </strong>
+                                <div className="wf-exposure-card-right">
+                                  <span className={`badge ${riskToneClass(item.peakLevel)}`}>
+                                    {severityLabel(item.peakLevel, en)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="wf-history-del"
+                                    data-testid={`delete-exposure-${item.exposure.id}`}
+                                    title={en ? 'Delete asset' : '删除承灾点'}
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      persistExposures(
+                                        exposures.filter((e) => e.id !== item.exposure.id),
+                                      );
+                                      if (selectedExposureId === item.exposure.id) {
+                                        setSelectedExposureId(null);
+                                      }
+                                    }}
+                                  >
+                                    ✕
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="wf-exposure-arrival">
+                                {en ? item.arrivalSummaryEn : item.arrivalSummaryZh}
+                              </div>
+                              <div className="wf-exposure-metrics">
+                                {item.peakDischargeM3s != null && (
+                                  <span>Qmax {item.peakDischargeM3s.toFixed(1)} m³/s</span>
+                                )}
+                                {item.minSlopeFos != null && (
+                                  <span>min FoS {item.minSlopeFos.toFixed(2)}</span>
+                                )}
+                                <span>P1h {item.peakPrecip1hMmH.toFixed(1)} mm/h</span>
+                                <span>Sat {item.peakSoilSatPct.toFixed(0)}%</span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Regional Hotspot Grid Ranking -> Clicking selects grid cell on Map & opens Spot Drawer */}
                   {sortedHotspots.length > 0 && (
                     <>
                       <div className="wf-risk-section-title">
                         {en
-                          ? `Top Regional Cells (${report.regional?.active_cells ?? 0} total)`
-                          : `高风险仿真网格排行（共 ${report.regional?.active_cells ?? 0} 格，点击定位详情）`}
+                          ? `Top Regional Cells (${effectiveReport.regional?.active_cells ?? 0} total)`
+                          : `高风险仿真网格排行（共 ${effectiveReport.regional?.active_cells ?? 0} 格，点击定位详情）`}
                       </div>
                       <div className="wf-hotspot-list">
                         {sortedHotspots.map((cell) => {
                           const isSel =
-                            selectedCell?.iy === cell.iy && selectedCell?.ix === cell.ix;
+                            effectiveSelectedCell?.iy === cell.iy &&
+                            effectiveSelectedCell?.ix === cell.ix;
                           return (
                             <button
                               key={`${cell.iy}-${cell.ix}`}
@@ -1631,12 +2205,16 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
             en={en}
             theme={forecastTheme}
             config={config}
-            report={report}
+            report={effectiveReport}
             activeLayer={activeLayer}
             valueMode={valueMode}
             activeHourIdx={activeHourIdx}
             playing={playing}
-            selectedCellKey={selectedCell ? `${selectedCell.iy},${selectedCell.ix}` : null}
+            selectedCellKey={
+              effectiveSelectedCell
+                ? `${effectiveSelectedCell.iy},${effectiveSelectedCell.ix}`
+                : null
+            }
             adhocPoint={adhocPoint}
             basemap={basemap}
             onBasemapChange={setBasemap}
@@ -1677,10 +2255,32 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
             onLaunchPointAt={(lat, lon) => {
               void handleLaunchAtPoint(lat, lon);
             }}
-            compareReport={compareRun?.report ?? null}
+            compareReport={effectiveCompareReport}
             compareLabel={compareLabel}
             compareAlignMode={compareAlignMode}
-            onClearCompare={() => setCompareRunId(null)}
+            compareIsSandboxBaseline={sandboxBaselineActive}
+            onClearCompare={() => {
+              if (compareRun) {
+                setCompareRunId(null);
+              } else if (sandboxBaselineActive) {
+                setSandboxSpec((prev) => ({ ...prev, compareWithOriginal: false }));
+              }
+            }}
+            sandboxSpec={sandboxSpec}
+            onResetSandbox={() => setSandboxSpec(DEFAULT_STORM_SANDBOX)}
+            exposures={exposureAssessments}
+            selectedExposureId={selectedExposureId}
+            exposurePinMode={exposurePinMode}
+            onToggleExposurePinMode={handleToggleExposurePinMode}
+            onPickExposureLocation={handlePickExposureLocation}
+            onSelectExposure={(id) => {
+              setSelectedExposureId(id);
+              const hit = exposureAssessments.find((a) => a.exposure.id === id);
+              const jumpIso = hit?.firstExceedIso ?? hit?.peakTimeIso;
+              if (jumpIso) jumpToIso(jumpIso);
+              setLeftDrawerOpen(true);
+              setLeftTab('risk');
+            }}
             transectMode={transectMode}
             transectDraftStart={transectDraftStart}
             transectEndpoints={transectEndpoints}
@@ -1691,12 +2291,12 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
             onClearTransect={handleClearTransect}
           />
 
-          {report && (
+          {effectiveReport && (
             <ForecastSpotDrawer
               en={en}
               theme={forecastTheme}
-              report={report}
-              selectedCell={selectedCell}
+              report={effectiveReport}
+              selectedCell={effectiveSelectedCell}
               activeHourIdx={activeHourIdx}
               expanded={spotExpanded}
               onToggleExpanded={() => setSpotExpanded((v) => !v)}
@@ -1708,7 +2308,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                 setPlaying(false);
                 setActiveHourIdx(idx);
               }}
-              compareReport={compareRun?.report ?? null}
+              compareReport={effectiveCompareReport}
               compareLabel={compareLabel}
               compareAlignMode={compareAlignMode}
               activeLayer={activeLayer}
@@ -1768,12 +2368,13 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
       )}
 
       {/* Full Report Modal (reuses ForecastDashboard for deep multi-panel diagnostics) */}
-      {fullReportOpen && report && (
+      {fullReportOpen && effectiveReport && (
         <div className="wf-modal-backdrop" role="dialog" aria-modal="true">
           <div className="wf-modal-sheet">
             <div className="wf-modal-bar">
               <strong>
-                {report.site_name} · {en ? 'Full Forecast Diagnostic Report' : '完整预报诊断看板'}
+                {effectiveReport.site_name} ·{' '}
+                {en ? 'Full Forecast Diagnostic Report' : '完整预报诊断看板'}
               </strong>
               <Button variant="ghost" onClick={() => setFullReportOpen(false)}>
                 {en ? '✕ Back to Map Workbench' : '✕ 返回 Windy 地图工作台'}
@@ -1783,7 +2384,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
               <ForecastDashboard
                 en={en}
                 theme={forecastTheme}
-                report={report}
+                report={effectiveReport}
                 modelName={selectedModel.name}
                 config={config}
                 savedRuns={savedRuns}

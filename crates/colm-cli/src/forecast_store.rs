@@ -138,6 +138,10 @@ fn alerts_path(runs_dir: &Path) -> PathBuf {
     store_dir(runs_dir).join("alerts.json")
 }
 
+fn exposures_path(runs_dir: &Path) -> PathBuf {
+    store_dir(runs_dir).join("exposures.json")
+}
+
 fn record_path(runs_dir: &Path, id: &str) -> PathBuf {
     store_dir(runs_dir).join(format!("{id}.json"))
 }
@@ -251,6 +255,7 @@ fn rebuild_index_unlocked(runs_dir: &Path) -> Result<Vec<ForecastRunSummary>> {
         if name == "index.json"
             || name == "schedule.json"
             || name == "alerts.json"
+            || name == "exposures.json"
             || !name.ends_with(".json")
             || name.contains(".tmp.")
         {
@@ -794,6 +799,123 @@ pub fn prune_scheduled_runs(runs_dir: &Path, retention_runs: usize) -> Result<us
     Ok(removed_ids.len())
 }
 
+fn default_warn_discharge_m3s() -> f64 {
+    120.0
+}
+
+fn default_warn_fos() -> f64 {
+    1.30
+}
+
+fn default_warn_precip_mm_h() -> f64 {
+    15.0
+}
+
+fn normalize_exposure_category(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "reservoir" | "bridge" | "school" | "hydropower" => raw.trim().to_ascii_lowercase(),
+        _ => "settlement".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForecastExposurePin {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub population: u32,
+    #[serde(default = "default_warn_discharge_m3s")]
+    pub warn_discharge_m3s: f64,
+    #[serde(default = "default_warn_fos")]
+    pub warn_fos: f64,
+    #[serde(default = "default_warn_precip_mm_h")]
+    pub warn_precip_mm_h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+pub fn list_exposures(runs_dir: &Path) -> Vec<ForecastExposurePin> {
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let path = exposures_path(runs_dir);
+    if path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(items) = serde_json::from_str::<Vec<ForecastExposurePin>>(&raw) {
+                return items;
+            }
+        }
+    }
+    Vec::new()
+}
+
+pub fn save_exposures(
+    runs_dir: &Path,
+    incoming: Vec<ForecastExposurePin>,
+) -> Result<Vec<ForecastExposurePin>> {
+    let mut normalized = Vec::with_capacity(incoming.len().min(200));
+    for mut item in incoming.into_iter().take(200) {
+        if !item.lat.is_finite() || !(-90.0..=90.0).contains(&item.lat) {
+            bail!("Invalid exposure latitude: {}", item.lat);
+        }
+        if !item.lon.is_finite() || !(-180.0..=180.0).contains(&item.lon) {
+            bail!("Invalid exposure longitude: {}", item.lon);
+        }
+        let id_clean = match sanitize_run_id(&item.id) {
+            Ok(ok) => ok,
+            Err(_) => {
+                let millis = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+                format!("exp_{millis}_{seq}")
+            }
+        };
+        let trimmed_name = item.name.trim();
+        item.id = id_clean;
+        item.name = if trimmed_name.is_empty() {
+            "承灾点".to_string()
+        } else {
+            trimmed_name.chars().take(80).collect()
+        };
+        item.category = normalize_exposure_category(&item.category);
+        item.warn_discharge_m3s = if item.warn_discharge_m3s.is_finite() {
+            item.warn_discharge_m3s.max(1.0)
+        } else {
+            default_warn_discharge_m3s()
+        };
+        item.warn_fos = if item.warn_fos.is_finite() {
+            item.warn_fos.clamp(0.5, 4.5)
+        } else {
+            default_warn_fos()
+        };
+        item.warn_precip_mm_h = if item.warn_precip_mm_h.is_finite() {
+            item.warn_precip_mm_h.max(1.0)
+        } else {
+            default_warn_precip_mm_h()
+        };
+        if let Some(ref mut n) = item.note {
+            let tn = n.trim().to_string();
+            if tn.is_empty() {
+                item.note = None;
+            } else {
+                *n = tn;
+            }
+        }
+        normalized.push(item);
+    }
+
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = serde_json::to_vec_pretty(&normalized)?;
+    write_atomic(&exposures_path(runs_dir), &bytes)?;
+    Ok(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,6 +1096,71 @@ mod tests {
         acknowledge_alerts(&dir, Some(&[alert.id.clone()])).unwrap();
         let state_after = get_schedule_state(&dir);
         assert_eq!(state_after.unread_alert_count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exposures_roundtrip_and_ignored_by_index_rebuild() {
+        let dir = temp_runs_dir("exposures");
+        assert!(list_exposures(&dir).is_empty());
+
+        save_run(
+            &dir,
+            Some("run_exp_1"),
+            Some("2026-11-12T04:00:00Z".to_string()),
+            serde_json::json!({ "siteName": "Wenchuan" }),
+            sample_report("Wenchuan"),
+        )
+        .unwrap();
+
+        let saved = save_exposures(
+            &dir,
+            vec![ForecastExposurePin {
+                id: "".to_string(),
+                name: " 映秀镇中心小学 ".to_string(),
+                category: "school".to_string(),
+                lat: 31.06,
+                lon: 103.49,
+                population: 680,
+                warn_discharge_m3s: 150.0,
+                warn_fos: 1.25,
+                warn_precip_mm_h: 18.0,
+                note: Some("位于下游峡谷冲积扇".to_string()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].id.starts_with("exp_"));
+        assert_eq!(saved[0].name, "映秀镇中心小学");
+        assert_eq!(saved[0].category, "school");
+
+        let loaded = list_exposures(&dir);
+        assert_eq!(loaded, saved);
+
+        // Out-of-range coordinates must be rejected
+        let bad = save_exposures(
+            &dir,
+            vec![ForecastExposurePin {
+                id: "bad_1".to_string(),
+                name: "Bad".to_string(),
+                category: "bridge".to_string(),
+                lat: 120.0,
+                lon: 103.0,
+                population: 0,
+                warn_discharge_m3s: 50.0,
+                warn_fos: 1.2,
+                warn_precip_mm_h: 10.0,
+                note: None,
+            }],
+        );
+        assert!(bad.is_err());
+
+        // Rebuild index must ignore exposures.json
+        fs::remove_file(index_path(&dir)).unwrap();
+        let rebuilt = list_runs(&dir).unwrap();
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].id, "run_exp_1");
 
         let _ = fs::remove_dir_all(&dir);
     }

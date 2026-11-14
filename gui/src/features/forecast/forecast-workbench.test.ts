@@ -9,27 +9,38 @@ import ForecastSpotDrawer from './ForecastSpotDrawer';
 import { buildForecastApiUrl, detectForecastRuntime } from './forecast-api';
 import {
   alignBaselineSeriesToTarget,
+  applyStormSandboxScenario,
   buildCellSpotSeries,
+  buildDefaultBasinExposures,
   buildForecastModelCatalog,
   buildRegionalScalarField,
   buildScheduleJobSpecFromConfig,
   buildSpatialTransect,
   buildWindyStripColumns,
   computeCellComparisonDelta,
+  computeCriticalRainfallIdAnalysis,
   computeDefaultTransectEndpoints,
+  computeInfiniteSlopeFos,
   continuousLayerRgba,
   DEFAULT_FORECAST_CONFIG,
+  DEFAULT_STORM_SANDBOX,
   deltaColorScale,
+  evaluateExposureImpacts,
   extractIsoContours,
   extractSpotSoilProfile,
   findNearestActiveCell,
   findOutletCell,
+  formatBriefingMarkdown,
+  formatCriticalIdCsv,
+  formatExposuresCsv,
   formatScheduleCountdown,
   formatSignedDelta,
   getIsoContourLevels,
+  isStormSandboxModified,
   regionalCellValueAtHour,
   sampleSpatialWindAt,
   windCompassInfo,
+  type ForecastExposurePoint,
   type ForecastReport,
   type RegionalCellSummary,
 } from './forecast-model';
@@ -941,4 +952,207 @@ test('A->B spatial transect profiler builds upland-to-outlet cross-section and r
   assert.match(drawerHtml, /data-testid="spatial-transect-panel"/);
   assert.match(drawerHtml, /data-testid="spatial-transect-svg"/);
   assert.match(drawerHtml, /data-testid="transect-station-readout"/);
+});
+
+test('applyStormSandboxScenario preserves default identity and amplifies flood/FoS stress monotonically', () => {
+  const { report } = makeSyntheticRegionalReport();
+  assert.equal(isStormSandboxModified(DEFAULT_STORM_SANDBOX), false);
+  assert.equal(applyStormSandboxScenario(report, DEFAULT_STORM_SANDBOX, false), report);
+
+  const stressedSpec = {
+    precipMultiplier: 2.0,
+    antecedentSatOffsetPct: 15,
+    stormShiftHours: 2,
+    compareWithOriginal: true,
+  };
+  assert.equal(isStormSandboxModified(stressedSpec), true);
+
+  const stressed = applyStormSandboxScenario(report, stressedSpec, false);
+  assert.ok(
+    stressed.summary.forecast_precip_total_mm > report.summary.forecast_precip_total_mm * 1.4,
+    'expected stressed forecast precip total to increase substantially',
+  );
+  assert.ok(
+    (stressed.summary.colm_runoff_peak_mm_h ?? 0) > (report.summary.colm_runoff_peak_mm_h ?? 0),
+    'expected stressed peak runoff to exceed baseline',
+  );
+  assert.ok(
+    (stressed.summary.routed_discharge_peak_m3s ?? 0) >
+      (report.summary.routed_discharge_peak_m3s ?? 0),
+    'expected D8 routed peak discharge to increase under stressed rainfall',
+  );
+
+  // Check timing shift moves peak hour later by ~2 hours
+  const origPeakIdx = report.series.precip_mm_h.indexOf(Math.max(...report.series.precip_mm_h));
+  const newPeakIdx = stressed.series.precip_mm_h.indexOf(Math.max(...stressed.series.precip_mm_h));
+  assert.ok(
+    newPeakIdx >= origPeakIdx + 1,
+    `expected shifted peak >= ${origPeakIdx + 1}, got ${newPeakIdx}`,
+  );
+
+  // Check infinite-slope FoS drops cleanly with rising saturation
+  const fosDry = computeInfiniteSlopeFos(4.0, 35);
+  const fosWet = computeInfiniteSlopeFos(4.0, 92);
+  assert.ok(fosWet < fosDry && fosWet >= 0.4 && fosDry <= 5.0);
+});
+
+test('computeCriticalRainfallIdAnalysis builds ordered I-D envelopes, detects exceedances, and formats CSV', () => {
+  const { report, upstreamCell } = makeSyntheticRegionalReport();
+  const stressed = applyStormSandboxScenario(
+    report,
+    {
+      precipMultiplier: 2.2,
+      antecedentSatOffsetPct: 15,
+      stormShiftHours: 0,
+      compareWithOriginal: true,
+    },
+    false,
+  );
+  const analysis = computeCriticalRainfallIdAnalysis({
+    report: stressed,
+    selectedCell:
+      stressed.regional?.cells.find((c) => c.iy === upstreamCell.iy && c.ix === upstreamCell.ix) ??
+      upstreamCell,
+    baselineReport: report,
+    en: false,
+  });
+
+  assert.ok(analysis.points.length >= 6);
+  for (const pt of analysis.points) {
+    assert.ok(pt.watchThreshMmH < pt.warnThreshMmH);
+    assert.ok(pt.warnThreshMmH < pt.dangerThreshMmH);
+    assert.ok(pt.baselineIntensityMmH != null);
+    assert.ok(pt.maxIntensityMmH >= (pt.baselineIntensityMmH ?? 0));
+  }
+  assert.ok(analysis.maxWarningRatio > 0);
+  const csv = formatCriticalIdCsv(analysis);
+  assert.match(csv, /^duration_h,max_intensity_mm_h,/);
+  assert.match(csv, /\n1,/);
+});
+
+test('buildDefaultBasinExposures, evaluateExposureImpacts, formatExposuresCsv & briefing markdown extras work end-to-end', () => {
+  const { report } = makeSyntheticRegionalReport();
+  const stressed = applyStormSandboxScenario(
+    report,
+    {
+      precipMultiplier: 1.8,
+      antecedentSatOffsetPct: 15,
+      stormShiftHours: 0,
+      compareWithOriginal: true,
+    },
+    false,
+  );
+  const seeded = buildDefaultBasinExposures(stressed, false);
+  assert.ok(seeded.length >= 3);
+
+  const customBridge: ForecastExposurePoint = {
+    id: 'exp_test_bridge',
+    name: '下游警戒桥',
+    category: 'bridge',
+    lat: 29.0,
+    lon: 116.0,
+    population: 500,
+    warnDischargeM3s: 40,
+    warnFos: 1.45,
+    warnPrecipMmH: 8,
+  };
+  const assessments = evaluateExposureImpacts(stressed, [customBridge, ...seeded]);
+  assert.equal(assessments.length, seeded.length + 1);
+  const bridgeHit = assessments.find((a) => a.exposure.id === 'exp_test_bridge');
+  assert.ok(bridgeHit);
+  assert.ok(bridgeHit.peakLevel !== 'normal');
+  assert.ok(bridgeHit.firstWatchLeadH != null);
+  assert.match(bridgeHit.arrivalSummaryZh, /T\+\d+h/);
+
+  const csv = formatExposuresCsv(assessments);
+  assert.match(csv, /^id,name,category,lat,lon,population,peak_level,/);
+  assert.match(csv, /exp_test_bridge/);
+
+  const md = formatBriefingMarkdown(stressed, 'CoLM-Hydro Test', false, {
+    sandbox: {
+      precipMultiplier: 1.8,
+      antecedentSatOffsetPct: 15,
+      stormShiftHours: 0,
+      compareWithOriginal: true,
+    },
+    exposureAssessments: assessments,
+    criticalId: computeCriticalRainfallIdAnalysis({ report: stressed, baselineReport: report }),
+  });
+  assert.match(md, /暴雨情景假设推演/);
+  assert.match(md, /滑坡临界雨量 I–D 阈值判据/);
+  assert.match(md, /重点承灾点暴露影响与风险到达时刻/);
+  assert.match(md, /下游警戒桥/);
+});
+
+test('SSR renders ForecastMapCanvas exposure pins/banners and ForecastSpotDrawer Critical I-D subtab', () => {
+  const { report, outletCell } = makeSyntheticRegionalReport();
+  const sandboxSpec = {
+    precipMultiplier: 1.75,
+    antecedentSatOffsetPct: 10,
+    stormShiftHours: 0,
+    compareWithOriginal: true,
+  };
+  const stressed = applyStormSandboxScenario(report, sandboxSpec, false);
+  const seeded = buildDefaultBasinExposures(stressed, false);
+  const assessments = evaluateExposureImpacts(stressed, seeded);
+
+  const mapHtml = renderToStaticMarkup(
+    createElement(ForecastMapCanvas, {
+      en: false,
+      theme: 'dark',
+      config: { ...DEFAULT_FORECAST_CONFIG, spatialMode: 'watershed' },
+      report: stressed,
+      activeLayer: 'discharge',
+      valueMode: 'peak',
+      activeHourIdx: 4,
+      playing: false,
+      selectedCellKey: `${outletCell.iy},${outletCell.ix}`,
+      adhocPoint: null,
+      basemap: 'vector',
+      onBasemapChange: () => {},
+      onLayerChange: () => {},
+      onValueModeChange: () => {},
+      onHourChange: () => {},
+      onTogglePlay: () => {},
+      onSelectCell: () => {},
+      onPickAdhocPoint: () => {},
+      onLaunchPointAt: () => {},
+      compareReport: report,
+      compareLabel: '1.0× 原预报',
+      compareIsSandboxBaseline: true,
+      sandboxSpec,
+      onResetSandbox: () => {},
+      exposures: assessments,
+      selectedExposureId: assessments[0]?.exposure.id ?? null,
+      exposurePinMode: true,
+      onToggleExposurePinMode: () => {},
+      onPickExposureLocation: () => {},
+      onSelectExposure: () => {},
+    }),
+  );
+  assert.match(mapHtml, /data-testid="map-exposure-pins"/);
+  assert.match(mapHtml, /data-testid="map-sandbox-banner"/);
+  assert.match(mapHtml, /data-testid="map-exposure-banner"/);
+  assert.match(mapHtml, /data-testid="toggle-exposure-pin-mode"/);
+
+  const drawerHtml = renderToStaticMarkup(
+    createElement(ForecastSpotDrawer, {
+      en: false,
+      theme: 'dark',
+      report: stressed,
+      selectedCell:
+        stressed.regional?.cells.find((c) => c.iy === outletCell.iy && c.ix === outletCell.ix) ??
+        outletCell,
+      activeHourIdx: 4,
+      expanded: true,
+      onToggleExpanded: () => {},
+      onSelectCell: () => {},
+      onHourChange: () => {},
+      compareReport: report,
+      compareLabel: '1.0× 原预报',
+      activeLayer: 'discharge',
+      valueMode: 'peak',
+    }),
+  );
+  assert.match(drawerHtml, /data-testid="spot-chart-tab-id_curve"/);
 });

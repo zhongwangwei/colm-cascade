@@ -8,16 +8,20 @@ import ForecastMapCanvas, { type BasemapKind } from './ForecastMapCanvas';
 import ForecastSpotDrawer from './ForecastSpotDrawer';
 import ForecastWizard, { type WizardStep } from './ForecastWizard';
 import {
+  acknowledgeForecastAlerts,
   cancelActiveForecastSimulation,
   deletePersistedForecastRun,
   detectForecastRuntime,
   executeForecastSimulation,
   exportForecastText,
   fetchForecastModels,
+  fetchForecastScheduleState,
   getForecastAuthToken,
   listPersistedForecastRuns,
   probeForecastWebBackend,
+  saveForecastScheduleConfig,
   setForecastAuthToken,
+  triggerScheduledForecastNow,
   triggerWebRunDownload,
   type ForecastBackendStatus,
   type ForecastProgressEvent,
@@ -25,8 +29,10 @@ import {
 import {
   appendWatershedVertexPatch,
   buildForecastModelCatalog,
+  buildScheduleJobSpecFromConfig,
   compareRegionalCells,
   DEFAULT_FORECAST_CONFIG,
+  DEFAULT_SCHEDULE_CONFIG,
   estimateRegionalMesh,
   expectedForcingPath,
   FORECAST_SOURCES,
@@ -34,6 +40,7 @@ import {
   formatHourlyCsv,
   formatRegionalCellsCsv,
   formatRegionalGeoJson,
+  formatScheduleCountdown,
   hazardTitle,
   loadSavedForecastRuns,
   overallRiskLevel,
@@ -46,9 +53,13 @@ import {
   SITE_PRESETS,
   validateForecastTarget,
   validateRegionalBounds,
+  type AlertThresholdLevel,
   type ComparisonAlignMode,
+  type ForecastAlertRecord,
   type ForecastConfigState,
   type ForecastReport,
+  type ForecastScheduleConfig,
+  type ForecastScheduleState,
   type HazardId,
   type RegionalCellSummary,
   type RiskLevel,
@@ -139,12 +150,53 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
   const [historyOpen, setHistoryOpen] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [alertsOpen, setAlertsOpen] = useState(false);
   const [compareRunId, setCompareRunId] = useState<string | null>(null);
   const [compareAlignMode, setCompareAlignMode] = useState<ComparisonAlignMode>('epoch');
+  const [scheduleState, setScheduleState] = useState<ForecastScheduleState>({
+    schedule: DEFAULT_SCHEDULE_CONFIG,
+    alerts: [],
+    unreadAlertCount: 0,
+  });
+  const [schedDraft, setSchedDraft] = useState<{
+    enabled: boolean;
+    intervalMin: number;
+    retentionRuns: number;
+    alertMinLevel: AlertThresholdLevel;
+    webhookUrl: string;
+  }>({
+    enabled: DEFAULT_SCHEDULE_CONFIG.enabled,
+    intervalMin: DEFAULT_SCHEDULE_CONFIG.intervalMin,
+    retentionRuns: DEFAULT_SCHEDULE_CONFIG.retentionRuns,
+    alertMinLevel: DEFAULT_SCHEDULE_CONFIG.alertMinLevel,
+    webhookUrl: '',
+  });
+  const [schedSaving, setSchedSaving] = useState(false);
+  const [nowEpochS, setNowEpochS] = useState(() => Math.floor(Date.now() / 1000));
   const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const [tokenInput, setTokenInput] = useState(() => getForecastAuthToken());
   const [fullReportOpen, setFullReportOpen] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const lastObservedSchedRunRef = useRef<string | null | undefined>(undefined);
+
+  const syncSchedDraftFrom = (cfg: ForecastScheduleConfig) => {
+    setSchedDraft({
+      enabled: cfg.enabled,
+      intervalMin: cfg.intervalMin,
+      retentionRuns: cfg.retentionRuns,
+      alertMinLevel: (cfg.alertMinLevel || 'warning') as AlertThresholdLevel,
+      webhookUrl: cfg.webhookUrl ?? '',
+    });
+  };
+
+  const toggleTopMenu = (menu: 'history' | 'compare' | 'export' | 'schedule' | 'alerts') => {
+    setHistoryOpen((prev) => (menu === 'history' ? !prev : false));
+    setCompareOpen((prev) => (menu === 'compare' ? !prev : false));
+    setExportOpen((prev) => (menu === 'export' ? !prev : false));
+    setScheduleOpen((prev) => (menu === 'schedule' ? !prev : false));
+    setAlertsOpen((prev) => (menu === 'alerts' ? !prev : false));
+  };
 
   const compareRun = useMemo(
     () => savedRuns.find((r) => r.runId === compareRunId && r.runId !== activeRunId) ?? null,
@@ -154,25 +206,40 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     ? `${compareRun.modelName} (${compareRun.createdAtIso.slice(5, 16).replace('T', ' ')})`
     : null;
 
-  // Hydrate server/desktop status, model revisions, and persisted run history
+  // Hydrate server/desktop status, model revisions, persisted run history, and scheduler/alerts
   useEffect(() => {
     if (typeof window === 'undefined') return;
     let cancelled = false;
     void (async () => {
-      const [status, models, runs] = await Promise.all([
+      const [status, models, runs, sched] = await Promise.all([
         probeForecastWebBackend(),
         state.versions.length === 0 ? fetchForecastModels() : Promise.resolve([]),
         listPersistedForecastRuns(),
+        fetchForecastScheduleState(),
       ]);
       if (cancelled) return;
       if (status) setWebBackend(status);
       if (models.length > 0) setRemoteVersions(models);
       if (runs.length > 0) setSavedRuns(runs);
+      setScheduleState(sched);
+      syncSchedDraftFrom(sched.schedule);
+      lastObservedSchedRunRef.current = sched.schedule.lastRunId ?? null;
     })();
     return () => {
       cancelled = true;
     };
   }, [state.versions.length]);
+
+  const latestPollRef = useRef({
+    activeRunId,
+    running,
+    config,
+  });
+  latestPollRef.current = {
+    activeRunId,
+    running,
+    config,
+  };
 
   // Animated hourly playback across forcing + simulation window
   useEffect(() => {
@@ -187,6 +254,53 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     }, 380);
     return () => window.clearInterval(timer);
   }, [playing, report]);
+
+  // 10s rolling scheduler & alert center poll + auto-refresh when a new scheduled run completes
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const timer = window.setInterval(() => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      setNowEpochS(nowSec);
+      void (async () => {
+        const nextSched = await fetchForecastScheduleState();
+        setScheduleState(nextSched);
+        const nextRunId = nextSched.schedule.lastRunId ?? null;
+        if (
+          nextRunId &&
+          lastObservedSchedRunRef.current !== undefined &&
+          lastObservedSchedRunRef.current !== nextRunId
+        ) {
+          lastObservedSchedRunRef.current = nextRunId;
+          const merged = await listPersistedForecastRuns();
+          setSavedRuns(merged);
+          const found = merged.find((r) => r.runId === nextRunId);
+          if (found && !latestPollRef.current.running) {
+            const prevId = latestPollRef.current.activeRunId;
+            setConfig((prev) => restoreConfigFromSavedRun(prev, found));
+            applyReportToWorkbench(found.report, { runId: found.runId, switchTab: false });
+            if (prevId && prevId !== found.runId) {
+              setCompareRunId(prevId);
+            }
+          }
+          return;
+        }
+        if (lastObservedSchedRunRef.current === undefined) {
+          lastObservedSchedRunRef.current = nextRunId;
+        }
+        if (
+          runtime === 'desktop' &&
+          nextSched.schedule.enabled &&
+          !latestPollRef.current.running &&
+          typeof nextSched.schedule.nextRunEpochS === 'number' &&
+          nowSec >= nextSched.schedule.nextRunEpochS
+        ) {
+          await saveForecastScheduleConfig(nextSched.schedule);
+          void executeWithConfig(latestPollRef.current.config);
+        }
+      })();
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [runtime]);
 
   const catalog = useMemo(
     () => buildForecastModelCatalog(effectiveVersions, state.version),
@@ -303,6 +417,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
       void listPersistedForecastRuns().then((merged) => {
         if (merged.length > 0) setSavedRuns(merged);
       });
+      void fetchForecastScheduleState().then(setScheduleState);
       applyReportToWorkbench(result.report, { runId: result.persistedId ?? null });
     } catch (err) {
       const msg = errorText(err);
@@ -352,6 +467,83 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     await deletePersistedForecastRun(runId);
     const refreshed = await listPersistedForecastRuns();
     setSavedRuns(refreshed);
+  };
+
+  const handleSaveSchedule = async () => {
+    setSchedSaving(true);
+    setErrorMsg(null);
+    try {
+      const payload: ForecastScheduleConfig = {
+        ...scheduleState.schedule,
+        enabled: schedDraft.enabled,
+        intervalMin: schedDraft.intervalMin,
+        retentionRuns: schedDraft.retentionRuns,
+        alertMinLevel: schedDraft.alertMinLevel,
+        webhookUrl: schedDraft.webhookUrl.trim() || null,
+        job: buildScheduleJobSpecFromConfig(config, selectedModel, en),
+      };
+      const updated = await saveForecastScheduleConfig(payload);
+      setScheduleState(updated);
+      syncSchedDraftFrom(updated.schedule);
+      setNowEpochS(Math.floor(Date.now() / 1000));
+    } catch (err) {
+      setErrorMsg(errorText(err));
+    } finally {
+      setSchedSaving(false);
+    }
+  };
+
+  const handleTriggerScheduleNow = async () => {
+    setScheduleOpen(false);
+    if (runtime === 'desktop') {
+      void executeWithConfig(config);
+      return;
+    }
+    setErrorMsg(null);
+    try {
+      if (!scheduleState.schedule.job) {
+        const saved = await saveForecastScheduleConfig({
+          ...scheduleState.schedule,
+          enabled: schedDraft.enabled,
+          intervalMin: schedDraft.intervalMin,
+          retentionRuns: schedDraft.retentionRuns,
+          alertMinLevel: schedDraft.alertMinLevel,
+          webhookUrl: schedDraft.webhookUrl.trim() || null,
+          job: buildScheduleJobSpecFromConfig(config, selectedModel, en),
+        });
+        setScheduleState(saved);
+      }
+      await triggerScheduledForecastNow();
+      const next = await fetchForecastScheduleState();
+      setScheduleState(next);
+    } catch (err) {
+      setErrorMsg(errorText(err));
+    }
+  };
+
+  const handleAckAlerts = async (ids?: string[]) => {
+    try {
+      const updated = await acknowledgeForecastAlerts(ids);
+      setScheduleState(updated);
+    } catch (err) {
+      setErrorMsg(errorText(err));
+    }
+  };
+
+  const handleInspectAlert = async (alert: ForecastAlertRecord) => {
+    setAlertsOpen(false);
+    let target = savedRuns.find((r) => r.runId === alert.runId);
+    if (!target) {
+      const refreshed = await listPersistedForecastRuns();
+      setSavedRuns(refreshed);
+      target = refreshed.find((r) => r.runId === alert.runId);
+    }
+    if (target) {
+      handleOpenSavedRun(target);
+    }
+    if (!alert.acknowledged) {
+      await handleAckAlerts([alert.id]);
+    }
   };
 
   const handleImportJsonFile = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -591,11 +783,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
               type="button"
               className={`wf-pill-btn ${historyOpen ? 'is-active' : ''}`}
               data-testid="forecast-history-btn"
-              onClick={() => {
-                setHistoryOpen((v) => !v);
-                setCompareOpen(false);
-                setExportOpen(false);
-              }}
+              onClick={() => toggleTopMenu('history')}
             >
               {en ? `📜 History (${savedRuns.length})` : `📜 历史记录 (${savedRuns.length})`}
             </button>
@@ -673,11 +861,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
               className={`wf-pill-btn ${compareOpen || compareRun ? 'is-active' : ''}`}
               disabled={!report}
               data-testid="forecast-compare-btn"
-              onClick={() => {
-                setCompareOpen((v) => !v);
-                setHistoryOpen(false);
-                setExportOpen(false);
-              }}
+              onClick={() => toggleTopMenu('compare')}
             >
               {compareRun
                 ? en
@@ -766,6 +950,256 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
             )}
           </div>
 
+          {/* Rolling Scheduler Popover */}
+          <div className="wf-dropdown">
+            <button
+              type="button"
+              className={`wf-pill-btn ${scheduleOpen || scheduleState.schedule.enabled ? 'is-active' : ''}`}
+              data-testid="forecast-schedule-btn"
+              onClick={() => toggleTopMenu('schedule')}
+            >
+              {scheduleState.schedule.enabled && scheduleState.schedule.nextRunEpochS
+                ? en
+                  ? `⏱ Auto · ${formatScheduleCountdown(scheduleState.schedule.nextRunEpochS, nowEpochS, true)}`
+                  : `⏱ 自动起报 · ${formatScheduleCountdown(scheduleState.schedule.nextRunEpochS, nowEpochS, false)}`
+                : en
+                  ? '⏱ Auto Schedule'
+                  : '⏱ 自动起报'}
+            </button>
+            {scheduleOpen && (
+              <div
+                className="wf-dropdown-menu wf-schedule-menu"
+                data-testid="forecast-schedule-menu"
+              >
+                <div className="wf-dropdown-head">
+                  <strong>{en ? 'Rolling Auto-Forecast' : '定时滚动起报调度'}</strong>
+                  <span
+                    className={`badge ${
+                      scheduleState.schedule.lastStatus === 'error'
+                        ? 'tone-danger'
+                        : scheduleState.schedule.enabled
+                          ? 'tone-accent'
+                          : 'tone-ok'
+                    }`}
+                  >
+                    {scheduleState.schedule.lastStatus ?? 'idle'}
+                  </span>
+                </div>
+                <div className="wf-sched-form">
+                  <label className="wf-sched-toggle">
+                    <input
+                      type="checkbox"
+                      checked={schedDraft.enabled}
+                      onChange={(ev) =>
+                        setSchedDraft((prev) => ({ ...prev, enabled: ev.target.checked }))
+                      }
+                    />
+                    <span>
+                      {en ? 'Enable background rolling forecast' : '开启服务端后台周期滚动起报'}
+                    </span>
+                  </label>
+
+                  <div className="wf-sched-grid">
+                    <label className="wf-sched-row">
+                      <span>{en ? 'Interval' : '滚动周期'}</span>
+                      <select
+                        value={schedDraft.intervalMin}
+                        onChange={(ev) =>
+                          setSchedDraft((prev) => ({
+                            ...prev,
+                            intervalMin: Number(ev.target.value),
+                          }))
+                        }
+                      >
+                        <option value={15}>15 min</option>
+                        <option value={30}>30 min</option>
+                        <option value={60}>{en ? '1 hour' : '1 小时'}</option>
+                        <option value={180}>{en ? '3 hours' : '3 小时'}</option>
+                        <option value={360}>{en ? '6 hours' : '6 小时'}</option>
+                        <option value={720}>{en ? '12 hours' : '12 小时'}</option>
+                        <option value={1440}>{en ? '24 hours' : '24 小时'}</option>
+                      </select>
+                    </label>
+
+                    <label className="wf-sched-row">
+                      <span>{en ? 'Retention' : '滚动保留'}</span>
+                      <select
+                        value={schedDraft.retentionRuns}
+                        onChange={(ev) =>
+                          setSchedDraft((prev) => ({
+                            ...prev,
+                            retentionRuns: Number(ev.target.value),
+                          }))
+                        }
+                      >
+                        <option value={6}>{en ? '6 runs' : '6 批'}</option>
+                        <option value={12}>{en ? '12 runs' : '12 批'}</option>
+                        <option value={24}>{en ? '24 runs' : '24 批'}</option>
+                        <option value={48}>{en ? '48 runs' : '48 批'}</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <label className="wf-sched-row">
+                    <span>{en ? 'Alert Threshold' : '预警推送阈值'}</span>
+                    <select
+                      value={schedDraft.alertMinLevel}
+                      onChange={(ev) =>
+                        setSchedDraft((prev) => ({
+                          ...prev,
+                          alertMinLevel: ev.target.value as AlertThresholdLevel,
+                        }))
+                      }
+                    >
+                      <option value="watch">{en ? 'Watch+' : '关注 (Watch)+ '}</option>
+                      <option value="warning">{en ? 'Warning+' : '警戒 (Warning)+'}</option>
+                      <option value="danger">{en ? 'Danger Only' : '高危 (Danger)'}</option>
+                    </select>
+                  </label>
+
+                  <label className="wf-sched-row">
+                    <span>{en ? 'Webhook URL (optional)' : 'Webhook 回调地址（可选）'}</span>
+                    <input
+                      type="url"
+                      className="field-input"
+                      placeholder="https://example.com/webhook"
+                      value={schedDraft.webhookUrl}
+                      onChange={(ev) =>
+                        setSchedDraft((prev) => ({ ...prev, webhookUrl: ev.target.value }))
+                      }
+                    />
+                  </label>
+
+                  <div className="wf-sched-meta">
+                    <div>
+                      <strong>{en ? 'Bound Target:' : '绑定目标：'}</strong>
+                      <span>
+                        {scheduleState.schedule.job
+                          ? `${scheduleState.schedule.job.siteName} · ${scheduleState.schedule.job.sourceId} (${scheduleState.schedule.job.spatialMode})`
+                          : `${config.siteName} · ${config.sourceId} (${config.spatialMode})`}
+                      </span>
+                    </div>
+                    {scheduleState.schedule.lastRunAtIso && (
+                      <div>
+                        <strong>{en ? 'Last Run:' : '最近起报：'}</strong>
+                        <span>
+                          {scheduleState.schedule.lastRunAtIso.slice(0, 16).replace('T', ' ')} UTC
+                        </span>
+                      </div>
+                    )}
+                    {scheduleState.schedule.lastError && (
+                      <div className="wf-sched-error">{scheduleState.schedule.lastError}</div>
+                    )}
+                  </div>
+
+                  <div className="wf-sched-actions">
+                    <Button
+                      variant="primary"
+                      disabled={schedSaving}
+                      onClick={() => void handleSaveSchedule()}
+                      data-testid="schedule-save-btn"
+                    >
+                      {schedSaving
+                        ? en
+                          ? 'Saving…'
+                          : '保存中…'
+                        : en
+                          ? '💾 Save & Bind Target'
+                          : '💾 保存并绑定当前目标'}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      disabled={running}
+                      onClick={() => void handleTriggerScheduleNow()}
+                      data-testid="schedule-trigger-btn"
+                    >
+                      {en ? '⚡ Trigger Now' : '⚡ 立即触发一批'}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Persistent Alert Center Popover */}
+          <div className="wf-dropdown">
+            <button
+              type="button"
+              className={`wf-pill-btn ${
+                alertsOpen || scheduleState.unreadAlertCount > 0 ? 'is-active' : ''
+              }`}
+              data-testid="forecast-alerts-btn"
+              onClick={() => toggleTopMenu('alerts')}
+            >
+              <span>{en ? '🔔 Alerts' : '🔔 预警'}</span>
+              {scheduleState.unreadAlertCount > 0 && (
+                <span className="wf-alert-unread-badge">{scheduleState.unreadAlertCount}</span>
+              )}
+            </button>
+            {alertsOpen && (
+              <div className="wf-dropdown-menu wf-alerts-menu" data-testid="forecast-alerts-menu">
+                <div className="wf-dropdown-head">
+                  <strong>
+                    {en
+                      ? `Hazard Alerts (${scheduleState.alerts.length})`
+                      : `灾害阈值预警中心 (${scheduleState.alerts.length})`}
+                  </strong>
+                  {scheduleState.unreadAlertCount > 0 && (
+                    <button
+                      type="button"
+                      className="wf-btn-ghost"
+                      data-testid="alerts-ack-all-btn"
+                      onClick={() => void handleAckAlerts()}
+                    >
+                      {en ? 'Mark All Read' : '全部已读'}
+                    </button>
+                  )}
+                </div>
+                {scheduleState.alerts.length === 0 ? (
+                  <p className="muted" style={{ padding: '12px 8px', fontSize: '0.8rem' }}>
+                    {en
+                      ? 'No hazard threshold alerts recorded yet.'
+                      : '暂无触发阈值的风险预警记录。'}
+                  </p>
+                ) : (
+                  <div className="wf-dropdown-list">
+                    {scheduleState.alerts.map((al) => (
+                      <button
+                        key={al.id}
+                        type="button"
+                        className={`wf-alert-item ${al.acknowledged ? 'is-ack' : 'is-unread'}`}
+                        data-testid={`alert-item-${al.id}`}
+                        onClick={() => void handleInspectAlert(al)}
+                      >
+                        <div className="wf-history-title">
+                          <strong>{al.title}</strong>
+                          <span className={`badge ${riskToneClass(al.level)}`}>
+                            {severityLabel(al.level, en)}
+                          </span>
+                        </div>
+                        <p className="wf-alert-detail">{al.detail}</p>
+                        <div className="wf-history-sub">
+                          <span>{al.sourceLabel}</span>
+                          <span>{al.createdAtIso.slice(0, 16).replace('T', ' ')}</span>
+                          {al.webhookAttempted && (
+                            <span
+                              className={`wf-webhook-pill ${
+                                al.webhookDelivered ? 'is-ok' : 'is-err'
+                              }`}
+                            >
+                              {al.webhookDelivered ? 'Webhook ✓' : 'Webhook ✕'}
+                            </span>
+                          )}
+                          <span>{en ? 'Open Batch →' : '查看批次 →'}</span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           {/* Export Dropdown */}
           <div className="wf-dropdown">
             <button
@@ -773,11 +1207,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
               className={`wf-pill-btn ${exportOpen ? 'is-active' : ''}`}
               disabled={!report}
               data-testid="forecast-export-btn"
-              onClick={() => {
-                setExportOpen((v) => !v);
-                setHistoryOpen(false);
-                setCompareOpen(false);
-              }}
+              onClick={() => toggleTopMenu('export')}
             >
               {en ? '📥 Export' : '📥 导出'}
             </button>
@@ -1225,6 +1655,10 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                   setForecastAuthToken(tokenInput);
                   setTokenModalOpen(false);
                   void listPersistedForecastRuns().then(setSavedRuns);
+                  void fetchForecastScheduleState().then((sched) => {
+                    setScheduleState(sched);
+                    syncSchedDraftFrom(sched.schedule);
+                  });
                 }}
               >
                 {en ? 'Save Token' : '保存并刷新'}

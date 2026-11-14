@@ -1104,6 +1104,32 @@ export const commandContract = {
       "rust_type": "Option<String>"
     }
   },
+  "forecast_schedule_get": {
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    }
+  },
+  "forecast_schedule_save": {
+    "payloadJson": {
+      "required": true,
+      "rust_type": "String"
+    },
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    }
+  },
+  "forecast_alerts_ack": {
+    "ids": {
+      "required": false,
+      "rust_type": "Option<Vec<String>>"
+    },
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    }
+  },
   "history_list": {
     "filter": {
       "required": false,

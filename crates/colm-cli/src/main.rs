@@ -325,8 +325,12 @@ usage:
   colm-cli forecast-run-get <id> [--runs-dir DIR]
   colm-cli forecast-run-save <report.json|-> [--id ID] [--params-json JSON] [--runs-dir DIR]
   colm-cli forecast-run-delete <id> [--runs-dir DIR]
+  colm-cli forecast-schedule-get [--runs-dir DIR]
+  colm-cli forecast-schedule-save <schedule.json|-> [--runs-dir DIR]
+  colm-cli forecast-alerts-ack [--ids-json JSON] [--runs-dir DIR]
   colm-cli forecast-serve [--bind 127.0.0.1:8787] [--web-dir DIR] [--runs-dir DIR] [--token SECRET]
-                           # 启动预报Web/SSE服务端（静态页面 + /api/forecast/*）
+                           [--schedule-interval-min MINUTES]
+                           # 启动预报Web/SSE服务端（静态页面 + /api/forecast/* + 后台定时起报/预警）
 ";
 
 fn main() -> Result<()> {
@@ -1373,6 +1377,7 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 params_val,
                 report,
             )?;
+            let _ = forecast_store::evaluate_and_record_alert(&runs_dir, &rec.summary, &rec.report);
             println!("{}", serde_json::to_string(&rec)?);
         }
         "forecast-run-delete" => {
@@ -1387,6 +1392,49 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 "{}",
                 serde_json::to_string(&serde_json::json!({ "deleted": deleted }))?
             );
+        }
+        "forecast-schedule-get" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let state = forecast_store::get_schedule_state(&runs_dir);
+            println!("{}", serde_json::to_string(&state)?);
+        }
+        "forecast-schedule-save" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let input_arg = opts.positional_at(0, "a schedule JSON path or '-' for stdin")?;
+            let raw = if input_arg.as_os_str() == "-" {
+                use std::io::Read;
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                std::fs::read_to_string(&input_arg).with_context(|| {
+                    format!("Cannot read schedule JSON '{}'", input_arg.display())
+                })?
+            };
+            let cfg: forecast_store::ForecastScheduleConfig = serde_json::from_str(&raw)?;
+            let _ = forecast_store::save_schedule_user_update(&runs_dir, cfg)?;
+            let state = forecast_store::get_schedule_state(&runs_dir);
+            println!("{}", serde_json::to_string(&state)?);
+        }
+        "forecast-alerts-ack" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let ids: Option<Vec<String>> = opts
+                .get("--ids-json")
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()
+                .context("--ids-json must be a JSON string array")?;
+            let _ = forecast_store::acknowledge_alerts(&runs_dir, ids.as_deref())?;
+            let state = forecast_store::get_schedule_state(&runs_dir);
+            println!("{}", serde_json::to_string(&state)?);
         }
         "forecast-serve" => {
             let bind_addr = opts
@@ -1403,6 +1451,13 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 .or_else(|| std::env::var("COLM_FORECAST_TOKEN").ok())
                 .filter(|s| !s.trim().is_empty());
             let cors_origin = opts.get("--cors-origin");
+            let schedule_interval_min = opts
+                .get("--schedule-interval-min")
+                .map(|s| {
+                    s.parse::<u32>()
+                        .context("--schedule-interval-min must be an integer number of minutes")
+                })
+                .transpose()?;
             forecast_serve::run_serve(forecast_serve::ServeConfig {
                 bind_addr,
                 web_dir,
@@ -1410,6 +1465,7 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 model_root,
                 token,
                 cors_origin,
+                schedule_interval_min,
             })?;
         }
         "era5land-download" => {

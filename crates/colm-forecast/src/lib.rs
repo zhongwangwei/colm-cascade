@@ -25,7 +25,7 @@ pub use cds_era5::{
 };
 pub use client::{
     fetch_open_meteo_ifs, fetch_open_meteo_ifs_grid, parse_open_meteo_response,
-    vector_mean_wind_dir_deg, HourlyData,
+    post_alert_webhook_json, vector_mean_wind_dir_deg, HourlyData,
 };
 pub use ecmwf_open_data::{
     fetch_ecmwf_aifs_025, fetch_ecmwf_aifs_025_grid, fetch_ecmwf_open_data_ifs,

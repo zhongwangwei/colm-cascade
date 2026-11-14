@@ -205,21 +205,24 @@ COLM_FORECAST_BIND=0.0.0.0:8787 \
 COLM_FORECAST_RUNS_DIR=~/CoLM-cases/forecast \
   ./scripts/serve-forecast-web.sh
 
-# 如已自行构建前端 gui/build 与 Rust 二进制，也可跳过构建直接启动（支持可选 Bearer Token 鉴权）：
+# 如已自行构建前端 gui/build 与 Rust 二进制，也可跳过构建直接启动（支持可选 Bearer Token 鉴权与默认调度周期）：
 target/release/colm-cli forecast-serve \
   --bind 0.0.0.0:8787 \
   --web-dir gui/build \
   --runs-dir ~/CoLM-cases/forecast \
+  --schedule-interval-min 360 \
   --token "<your-secret-token>"
 
 # 方式 2：IDE / 本地前端热更新预览（Vite 自动拉起并代理 /api/forecast -> 127.0.0.1:18823）
 cd gui && npm run dev
 ```
 
-- **Windy 风格交互工作台**：内置高清离线地理底图（并支持切换 Esri Dark/Topo 瓦片）、9 类逐时/极值空间图层与时间轴播放器（`TimeScrubber`）；点击任意格点自动弹出浮动气泡并高亮 D8 上下游汇流路径，底部同步展开多要素横向时间条带（`WindyTimeStrip`）与 4 组 `uPlot` 物理曲线（支持逐格点 CSV 导出）；点击网格外空白坐标可一键发起该经纬度的实时单点模拟。
+- **Windy 风格交互工作台**：内置高清离线地理底图（并支持切换 Esri Dark/Topo 瓦片）、9 类逐时/极值空间图层、10m 动态流场风羽/流线动画（Wind Particle Overlay）与时间轴播放器（`TimeScrubber`）；点击任意格点自动弹出浮动气泡并高亮 D8 上下游汇流路径，底部同步展开多要素横向时间条带（`WindyTimeStrip`）、5 组 `uPlot` 物理曲线/10 层土壤垂向剖面热图（支持逐格点 CSV 导出）及**跨批次差异对比（Δ Overlay + 双曲线叠加）**；点击网格外空白坐标可一键发起该经纬度的实时单点模拟。
+- **后台定时滚动起报与 Webhook 预警推送**：支持按 `15m ~ 24h` 周期在服务端（及桌面端）自动绑定当前靶区与模型滚动起报、按保留上限自动修剪旧的定时快照（不误删手动快照）、前端 10 秒轮询自动加载最新批次并对比前一版，以及风险跨过阈值（Watch/Warning/Danger）时自动入库未读预警并推送 JSON Webhook 回调。
 - **服务端 REST + SSE 接口（`/api/forecast/*`）**：
-  - `GET /api/forecast/status`、`GET /api/forecast/models`：查询引擎二进制、可用模型修订与鉴权要求。
+  - `GET /api/forecast/status`、`GET /api/forecast/models`：查询引擎二进制、可用模型修订、鉴权要求及当前调度/未读预警摘要。
   - `POST /api/forecast/jobs`、`GET /api/forecast/jobs/:id`、`GET /api/forecast/jobs/:id/events`、`POST /api/forecast/jobs/:id/cancel`：提交后台异步起报作业，通过 SSE 推送 `--progress-stderr` 真实阶段进度与日志并支持取消；刷新或关闭网页后后台计算仍持续完成。
+  - `GET/PUT /api/forecast/schedule`、`POST /api/forecast/schedule/trigger`、`POST /api/forecast/alerts/ack`：读写滚动起报调度策略（`.store/schedule.json`）、手动立即触发定时批次，以及确认灾害预警通知（`.store/alerts.json`）。
   - `GET/POST/DELETE /api/forecast/runs`、`GET /api/forecast/runs/:id`、`GET /api/forecast/runs/:id/download/:kind`：基于 `--runs-dir`（`.store/index.json` + `<id>.json`）实现磁盘级起报历史持久化，并支持 NetCDF/JSON 产物下载。
   - `POST /api/forecast/watershed`：直接上传并解析 `.geojson`、`.json`、`.shp` 或 Shapefile `.zip` 压缩包完成流域边界裁剪。
   - 开启 `--token` 后，所有写操作与受保护接口均采用常量时间比较校验 `Authorization: Bearer <token>`（SSE 支持 `?token=` 查询参数）。

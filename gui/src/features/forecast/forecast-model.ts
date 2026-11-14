@@ -3385,3 +3385,151 @@ export function alignBaselineSeriesToTarget(
     min_slope_fos: remap(baseSpot.min_slope_fos),
   };
 }
+
+export type AlertThresholdLevel = 'watch' | 'warning' | 'danger';
+
+export type ForecastScheduleJobSpec = {
+  siteName: string;
+  lat: number;
+  lon: number;
+  sourceId: string;
+  sourceLabel: string;
+  pastDays: number;
+  forecastDays: number;
+  runColm: boolean;
+  hydroCoupled: boolean;
+  spatialMode: SpatialMode;
+  bbox?: [number, number, number, number];
+  gridStepDeg?: number;
+  polygon?: [number, number][];
+  landtype?: number;
+  initMode?: InitMode;
+  physicsJson?: string;
+};
+
+export type ForecastScheduleConfig = {
+  enabled: boolean;
+  intervalMin: number;
+  retentionRuns: number;
+  alertMinLevel: AlertThresholdLevel;
+  webhookUrl?: string | null;
+  job?: ForecastScheduleJobSpec | null;
+  lastRunAtIso?: string | null;
+  lastRunEpochS?: number | null;
+  nextRunEpochS?: number | null;
+  nextRunAtIso?: string | null;
+  lastJobId?: string | null;
+  lastRunId?: string | null;
+  lastStatus?: 'idle' | 'running' | 'ok' | 'error' | string | null;
+  lastError?: string | null;
+};
+
+export type ForecastAlertRecord = {
+  id: string;
+  createdAtIso: string;
+  runId: string;
+  siteName: string;
+  sourceLabel: string;
+  hazardType: string;
+  level: RiskLevel;
+  score: number;
+  title: string;
+  detail: string;
+  webhookAttempted: boolean;
+  webhookDelivered: boolean;
+  webhookError?: string | null;
+  acknowledged: boolean;
+};
+
+export type ForecastScheduleState = {
+  schedule: ForecastScheduleConfig;
+  alerts: ForecastAlertRecord[];
+  unreadAlertCount: number;
+};
+
+export const DEFAULT_SCHEDULE_CONFIG: ForecastScheduleConfig = {
+  enabled: false,
+  intervalMin: 360,
+  retentionRuns: 24,
+  alertMinLevel: 'warning',
+  webhookUrl: null,
+  job: null,
+  lastStatus: 'idle',
+};
+
+export function buildScheduleJobSpecFromConfig(
+  config: ForecastConfigState,
+  model?: ForecastModelOption | null,
+  en = false,
+): ForecastScheduleJobSpec {
+  const isRegional = config.spatialMode === 'bbox' || config.spatialMode === 'watershed';
+  const s = Number.parseFloat(config.bboxSouth);
+  const w = Number.parseFloat(config.bboxWest);
+  const n = Number.parseFloat(config.bboxNorth);
+  const e = Number.parseFloat(config.bboxEast);
+  const hasBbox =
+    isRegional &&
+    Number.isFinite(s) &&
+    Number.isFinite(w) &&
+    Number.isFinite(n) &&
+    Number.isFinite(e);
+
+  const rawLat = Number.parseFloat(config.latitude);
+  const rawLon = Number.parseFloat(config.longitude);
+  const lat = hasBbox ? 0.5 * (s + n) : Number.isFinite(rawLat) ? rawLat : 31.1;
+  const lon = hasBbox ? 0.5 * (w + e) : Number.isFinite(rawLon) ? rawLon : 103.6;
+
+  const source = FORECAST_SOURCES.find((src) => src.id === config.sourceId) ?? FORECAST_SOURCES[0];
+  const meshEst = estimateRegionalMesh(config);
+  const stepParsed = Number.parseFloat(config.gridStepDeg);
+  const rawPhysics = model?.raw?.overlay?.physics;
+  const physicsJson =
+    rawPhysics && Object.keys(rawPhysics).length > 0 ? JSON.stringify(rawPhysics) : undefined;
+
+  return {
+    siteName: config.siteName.trim() || 'Site',
+    lat: Number(lat.toFixed(4)),
+    lon: Number(lon.toFixed(4)),
+    sourceId: config.sourceId,
+    sourceLabel: en ? source.nameEn : source.nameZh,
+    pastDays: config.pastDays,
+    forecastDays: config.forecastDays,
+    runColm: config.runColm !== false,
+    hydroCoupled: model?.kind === 'coupled',
+    spatialMode: config.spatialMode,
+    bbox: hasBbox ? [s, w, n, e] : undefined,
+    gridStepDeg: isRegional
+      ? (meshEst?.stepDeg ?? (Number.isFinite(stepParsed) ? stepParsed : 0.25))
+      : undefined,
+    polygon:
+      config.spatialMode === 'watershed' && config.watershedPolygon.length >= 3
+        ? config.watershedPolygon
+        : undefined,
+    landtype: config.landtype ?? 10,
+    initMode: config.initMode,
+    physicsJson,
+  };
+}
+
+export function formatScheduleCountdown(
+  nextRunEpochS: number | null | undefined,
+  nowEpochS: number,
+  en: boolean,
+): string {
+  if (typeof nextRunEpochS !== 'number' || !Number.isFinite(nextRunEpochS)) {
+    return en ? 'Unscheduled' : '未激活';
+  }
+  const diff = Math.round(nextRunEpochS - nowEpochS);
+  if (diff <= 0) {
+    return en ? 'Due now' : '即将起报';
+  }
+  const totalMin = Math.max(1, Math.ceil(diff / 60));
+  if (totalMin < 60) {
+    return en ? `in ${totalMin}m` : `${totalMin}m 后`;
+  }
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  return en
+    ? `in ${hours}h${mins > 0 ? ` ${mins}m` : ''}`
+    : `${hours}h${mins > 0 ? ` ${mins}m` : ''} 后`;
+}

@@ -1245,3 +1245,69 @@ pub async fn forecast_run_delete(
         .map_err(|error| format!("删除预报记录失败：{error}"))?;
     serde_json::from_str(&json).map_err(|error| format!("删除预报记录返回 JSON 解析失败：{error}"))
 }
+
+fn push_optional_runs_dir(args: &mut Vec<String>, runs_dir: Option<String>) {
+    if let Some(dir) = runs_dir.filter(|s| !s.trim().is_empty()) {
+        args.push("--runs-dir".into());
+        args.push(dir);
+    }
+}
+
+#[tauri::command]
+pub async fn forecast_schedule_get(
+    runs_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mut args = vec!["forecast-schedule-get".to_string()];
+    push_optional_runs_dir(&mut args, runs_dir);
+    let json = crate::sidecar::capture_preparation_async(args)
+        .await
+        .map_err(|error| format!("读取定时起报配置失败：{error}"))?;
+    serde_json::from_str(&json)
+        .map_err(|error| format!("读取定时起报配置返回 JSON 解析失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn forecast_schedule_save(
+    payload_json: String,
+    runs_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "colm_forecast_sched_{}_{nanos}.json",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, payload_json.as_bytes())
+        .map_err(|error| format!("写入临时调度配置文件失败：{error}"))?;
+    let mut args = vec![
+        "forecast-schedule-save".to_string(),
+        tmp_path.display().to_string(),
+    ];
+    push_optional_runs_dir(&mut args, runs_dir);
+    let res = crate::sidecar::capture_preparation_async(args).await;
+    let _ = std::fs::remove_file(&tmp_path);
+    let json = res.map_err(|error| format!("保存定时起报配置失败：{error}"))?;
+    serde_json::from_str(&json)
+        .map_err(|error| format!("保存定时起报配置返回 JSON 解析失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn forecast_alerts_ack(
+    ids: Option<Vec<String>>,
+    runs_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mut args = vec!["forecast-alerts-ack".to_string()];
+    if let Some(list) = ids {
+        let encoded = serde_json::to_string(&list)
+            .map_err(|error| format!("序列化预警 ID 列表失败：{error}"))?;
+        args.push("--ids-json".into());
+        args.push(encoded);
+    }
+    push_optional_runs_dir(&mut args, runs_dir);
+    let json = crate::sidecar::capture_preparation_async(args)
+        .await
+        .map_err(|error| format!("确认预警记录失败：{error}"))?;
+    serde_json::from_str(&json).map_err(|error| format!("确认预警记录返回 JSON 解析失败：{error}"))
+}

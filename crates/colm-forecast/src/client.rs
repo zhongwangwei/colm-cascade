@@ -242,6 +242,30 @@ pub fn fetch_open_meteo_ifs_grid(
     crate::region::RegionalHourlyGrid::from_active_series(spec.clone(), all_series)
 }
 
+/// Deliver a JSON alert webhook payload to an HTTP/HTTPS endpoint with an 8s timeout.
+pub fn post_alert_webhook_json(url: &str, payload: &serde_json::Value) -> Result<u16> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        bail!("Alert webhook URL must start with http:// or https://");
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(8)))
+        .timeout_connect(Some(std::time::Duration::from_secs(5)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let resp = agent
+        .post(trimmed)
+        .header("User-Agent", "colm-forecast-webhook/1.0")
+        .send_json(payload)
+        .with_context(|| format!("Failed sending webhook POST to {trimmed}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        bail!("Webhook endpoint {trimmed} responded with HTTP {status}");
+    }
+    Ok(status)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +313,39 @@ mod tests {
         let json = r#"{"error": true, "reason": "Invalid coordinate"}"#;
         let err = parse_open_meteo_response(json).expect_err("should fail");
         assert!(err.to_string().contains("Invalid coordinate"));
+    }
+
+    #[test]
+    fn post_alert_webhook_json_validates_scheme_and_posts_json() {
+        let invalid = post_alert_webhook_json("ftp://example.com/hook", &serde_json::json!({}));
+        assert!(invalid.is_err());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .ok();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            req
+        });
+
+        let url = format!("http://{addr}/alert");
+        let status = post_alert_webhook_json(
+            &url,
+            &serde_json::json!({"alertId": "al_1", "level": "warning"}),
+        )
+        .expect("webhook POST succeeds");
+        assert_eq!(status, 200);
+
+        let req = server.join().unwrap();
+        assert!(req.starts_with("POST /alert "));
+        assert!(req.to_ascii_lowercase().contains("application/json"));
+        assert!(req.contains("al_1"));
     }
 }

@@ -33,6 +33,7 @@ pub struct ServeConfig {
     pub model_root: PathBuf,
     pub token: Option<String>,
     pub cors_origin: Option<String>,
+    pub schedule_interval_min: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,6 +96,7 @@ struct AppState {
     jobs: Mutex<HashMap<String, Arc<JobHub>>>,
     active_conns: Mutex<usize>,
     active_cv: Condvar,
+    scheduler_wake: (Mutex<()>, Condvar),
 }
 
 impl AppState {
@@ -110,27 +112,33 @@ impl AppState {
 pub struct ServerHandle {
     pub local_addr: std::net::SocketAddr,
     shutdown: Arc<AtomicBool>,
+    state: Arc<AppState>,
     handle: Option<std::thread::JoinHandle<()>>,
+    scheduler_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ServerHandle {
-    #[cfg(test)]
-    pub fn stop(&mut self) {
+    fn shutdown_and_join(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.state.scheduler_wake.1.notify_all();
         let _ = TcpStream::connect(self.local_addr);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.scheduler_handle.take() {
+            let _ = h.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn stop(&mut self) {
+        self.shutdown_and_join();
     }
 }
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(self.local_addr);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        self.shutdown_and_join();
     }
 }
 
@@ -138,6 +146,11 @@ pub fn run_serve(cfg: ServeConfig) -> Result<()> {
     let mut server = start_server(cfg, true)?;
     if let Some(handle) = server.handle.take() {
         let _ = handle.join();
+    }
+    server.shutdown.store(true, Ordering::SeqCst);
+    server.state.scheduler_wake.1.notify_all();
+    if let Some(h) = server.scheduler_handle.take() {
+        let _ = h.join();
     }
     Ok(())
 }
@@ -149,6 +162,9 @@ pub fn start_server(cfg: ServeConfig, announce: bool) -> Result<ServerHandle> {
             cfg.runs_dir.display()
         )
     })?;
+    if let Some(interval_min) = cfg.schedule_interval_min {
+        forecast_store::seed_default_interval_if_missing(&cfg.runs_dir, interval_min)?;
+    }
     let web_dir = match cfg.web_dir {
         Some(ref dir) => {
             let canon = fs::canonicalize(dir)
@@ -174,6 +190,7 @@ pub fn start_server(cfg: ServeConfig, announce: bool) -> Result<ServerHandle> {
         jobs: Mutex::new(HashMap::new()),
         active_conns: Mutex::new(0),
         active_cv: Condvar::new(),
+        scheduler_wake: (Mutex::new(()), Condvar::new()),
     });
 
     if announce {
@@ -240,10 +257,52 @@ pub fn start_server(cfg: ServeConfig, announce: bool) -> Result<ServerHandle> {
             }
         })?;
 
+    let sched_shutdown = Arc::clone(&shutdown);
+    let sched_state = Arc::clone(&state);
+    let scheduler_handle = std::thread::Builder::new()
+        .name("colm-forecast-scheduler".into())
+        .spawn(move || {
+            let (lock, cv) = &sched_state.scheduler_wake;
+            loop {
+                {
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if sched_shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = cv.wait_timeout(guard, Duration::from_secs(15));
+                }
+                if sched_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let sched = forecast_store::load_schedule(&sched_state.runs_dir);
+                if !sched.enabled || sched.job.is_none() || sched_state.active_job_count() > 0 {
+                    continue;
+                }
+                let due = sched
+                    .next_run_epoch_s
+                    .is_some_and(|epoch| forecast_store::now_epoch_s() >= epoch);
+                if due {
+                    if let Err(err) = trigger_scheduled_run_now(Arc::clone(&sched_state)) {
+                        let _ =
+                            forecast_store::update_schedule_runtime(&sched_state.runs_dir, |s| {
+                                s.last_status = Some("error".to_string());
+                                s.last_error = Some(err.to_string());
+                                let next =
+                                    forecast_store::now_epoch_s() + (s.interval_min as i64) * 60;
+                                s.next_run_epoch_s = Some(next);
+                                s.next_run_at_iso = Some(forecast_store::epoch_to_iso_utc(next));
+                            });
+                    }
+                }
+            }
+        })?;
+
     Ok(ServerHandle {
         local_addr,
         shutdown,
+        state,
         handle: Some(handle),
+        scheduler_handle: Some(scheduler_handle),
     })
 }
 
@@ -437,7 +496,7 @@ fn write_http_response(
         header.push_str(&format!(
             "Access-Control-Allow-Origin: {origin}\r\n\
              Vary: Origin\r\n\
-             Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+             Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\
              Access-Control-Allow-Headers: Content-Type, Authorization, X-File-Name\r\n"
         ));
     }
@@ -563,6 +622,7 @@ fn route_api(
     let subpath = req.path.trim_end_matches('/');
     match (req.method.as_str(), subpath) {
         ("GET", "/api/forecast/status") => {
+            let sched_state = forecast_store::get_schedule_state(&state.runs_dir);
             return write_json(
                 &mut stream,
                 200,
@@ -576,6 +636,10 @@ fn route_api(
                     "runsDir": state.runs_dir.display().to_string(),
                     "hasWebDir": state.web_dir.is_some(),
                     "activeJobs": state.active_job_count(),
+                    "scheduleEnabled": sched_state.schedule.enabled,
+                    "nextRunAtIso": sched_state.schedule.next_run_at_iso,
+                    "lastScheduledRunId": sched_state.schedule.last_run_id,
+                    "unreadAlertCount": sched_state.unread_alert_count,
                 }),
             );
         }
@@ -650,9 +714,104 @@ fn route_api(
                 body.params,
                 body.report,
             ) {
-                Ok(rec) => return write_json(&mut stream, 201, "Created", cors, &json!(rec)),
+                Ok(rec) => {
+                    let _ = forecast_store::evaluate_and_record_alert(
+                        &state.runs_dir,
+                        &rec.summary,
+                        &rec.report,
+                    );
+                    return write_json(&mut stream, 201, "Created", cors, &json!(rec));
+                }
                 Err(err) => {
                     return write_error(&mut stream, 400, "Bad Request", cors, &err.to_string())
+                }
+            }
+        }
+        ("GET", "/api/forecast/schedule") => {
+            let payload = forecast_store::get_schedule_state(&state.runs_dir);
+            return write_json(&mut stream, 200, "OK", cors, &json!(payload));
+        }
+        ("PUT", "/api/forecast/schedule") => {
+            let incoming: forecast_store::ForecastScheduleConfig =
+                match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return write_error(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            cors,
+                            &format!("Invalid schedule JSON: {err}"),
+                        );
+                    }
+                };
+            match forecast_store::save_schedule_user_update(&state.runs_dir, incoming) {
+                Ok(_) => {
+                    state.scheduler_wake.1.notify_all();
+                    let payload = forecast_store::get_schedule_state(&state.runs_dir);
+                    return write_json(&mut stream, 200, "OK", cors, &json!(payload));
+                }
+                Err(err) => {
+                    return write_error(&mut stream, 400, "Bad Request", cors, &err.to_string());
+                }
+            }
+        }
+        ("POST", "/api/forecast/schedule/trigger") => {
+            match trigger_scheduled_run_now(Arc::clone(state)) {
+                Ok(job_id) => {
+                    return write_json(
+                        &mut stream,
+                        202,
+                        "Accepted",
+                        cors,
+                        &json!({ "jobId": job_id }),
+                    );
+                }
+                Err(err) => {
+                    let status = if err.to_string().contains("already running") {
+                        (409, "Conflict")
+                    } else {
+                        (400, "Bad Request")
+                    };
+                    return write_error(&mut stream, status.0, status.1, cors, &err.to_string());
+                }
+            }
+        }
+        ("POST", "/api/forecast/alerts/ack") => {
+            #[derive(Deserialize, Default)]
+            struct AckReq {
+                #[serde(default)]
+                ids: Option<Vec<String>>,
+            }
+            let body: AckReq = if req.body.is_empty() {
+                AckReq::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return write_error(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            cors,
+                            &err.to_string(),
+                        );
+                    }
+                }
+            };
+            match forecast_store::acknowledge_alerts(&state.runs_dir, body.ids.as_deref()) {
+                Ok(_) => {
+                    let payload = forecast_store::get_schedule_state(&state.runs_dir);
+                    return write_json(&mut stream, 200, "OK", cors, &json!(payload));
+                }
+                Err(err) => {
+                    return write_error(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        cors,
+                        &err.to_string(),
+                    );
                 }
             }
         }
@@ -774,6 +933,29 @@ struct StartForecastJobRequest {
     physics_json: Option<String>,
 }
 
+impl From<&forecast_store::ForecastScheduleJobSpec> for StartForecastJobRequest {
+    fn from(spec: &forecast_store::ForecastScheduleJobSpec) -> Self {
+        Self {
+            site_name: spec.site_name.clone(),
+            lat: spec.lat,
+            lon: spec.lon,
+            source_id: spec.source_id.clone(),
+            source_label: spec.source_label.clone(),
+            past_days: spec.past_days,
+            forecast_days: spec.forecast_days,
+            run_colm: spec.run_colm,
+            hydro_coupled: spec.hydro_coupled,
+            spatial_mode: spec.spatial_mode.clone(),
+            bbox: spec.bbox,
+            grid_step_deg: spec.grid_step_deg,
+            polygon: spec.polygon.clone(),
+            landtype: spec.landtype,
+            init_mode: spec.init_mode.clone(),
+            physics_json: spec.physics_json.clone(),
+        }
+    }
+}
+
 fn default_spatial_mode() -> String {
     "point".to_string()
 }
@@ -797,7 +979,41 @@ fn slugify_filename(raw: &str) -> String {
     }
 }
 
+fn trigger_scheduled_run_now(state: Arc<AppState>) -> Result<String> {
+    let sched = forecast_store::load_schedule(&state.runs_dir);
+    let Some(job_spec) = sched.job.as_ref() else {
+        bail!("Scheduled forecast job configuration is not set yet");
+    };
+    if state.active_job_count() > 0 {
+        bail!("A forecast job is already running");
+    }
+    let job_id = start_forecast_job_with_kind(
+        StartForecastJobRequest::from(job_spec),
+        Arc::clone(&state),
+        true,
+    )?;
+    let _ = forecast_store::update_schedule_runtime(&state.runs_dir, |s| {
+        s.last_status = Some("running".to_string());
+        s.last_job_id = Some(job_id.clone());
+        s.last_error = None;
+        if s.enabled {
+            let next = forecast_store::now_epoch_s() + (s.interval_min as i64) * 60;
+            s.next_run_epoch_s = Some(next);
+            s.next_run_at_iso = Some(forecast_store::epoch_to_iso_utc(next));
+        }
+    });
+    Ok(job_id)
+}
+
 fn start_forecast_job(req: StartForecastJobRequest, state: Arc<AppState>) -> Result<String> {
+    start_forecast_job_with_kind(req, state, false)
+}
+
+fn start_forecast_job_with_kind(
+    req: StartForecastJobRequest,
+    state: Arc<AppState>,
+    is_scheduled: bool,
+) -> Result<String> {
     if !req.lat.is_finite() || !(-90.0..=90.0).contains(&req.lat) {
         bail!("Invalid latitude");
     }
@@ -814,7 +1030,8 @@ fn start_forecast_job(req: StartForecastJobRequest, state: Arc<AppState>) -> Res
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let job_id = format!("job_{nanos}_{job_seq}");
+    let prefix = if is_scheduled { "job_sched" } else { "job" };
+    let job_id = format!("{prefix}_{nanos}_{job_seq}");
 
     let run_work_dir = state.runs_dir.join("jobs").join(&job_id);
     fs::create_dir_all(&run_work_dir)?;
@@ -1056,15 +1273,38 @@ fn execute_child_job(
             let raw_str = String::from_utf8_lossy(&stdout_bytes);
             match serde_json::from_str::<ForecastReport>(raw_str.trim()) {
                 Ok(report) => {
-                    let run_id = forecast_store::save_run(
+                    let saved = forecast_store::save_run(
                         runs_dir,
                         Some(&job_id),
                         None,
                         params_json,
                         report.clone(),
                     )
-                    .map(|r| r.summary.id)
                     .ok();
+                    if let Some(ref rec) = saved {
+                        let _ = forecast_store::evaluate_and_record_alert(
+                            runs_dir,
+                            &rec.summary,
+                            &report,
+                        );
+                        if job_id.starts_with("job_sched_") {
+                            let sched = forecast_store::load_schedule(runs_dir);
+                            let _ = forecast_store::prune_scheduled_runs(
+                                runs_dir,
+                                sched.retention_runs,
+                            );
+                            let run_id_val = rec.summary.id.clone();
+                            let saved_at = rec.summary.saved_at_iso.clone();
+                            let _ = forecast_store::update_schedule_runtime(runs_dir, |s| {
+                                s.last_status = Some("ok".to_string());
+                                s.last_error = None;
+                                s.last_run_at_iso = Some(saved_at.clone());
+                                s.last_run_epoch_s = Some(forecast_store::now_epoch_s());
+                                s.last_run_id = Some(run_id_val.clone());
+                            });
+                        }
+                    }
+                    let run_id = saved.map(|r| r.summary.id);
                     {
                         let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
                         guard.snapshot.status = "done".to_string();
@@ -1086,6 +1326,12 @@ fn execute_child_job(
                 }
                 Err(err) => {
                     let msg = format!("Failed to parse forecast JSON output: {err}");
+                    if job_id.starts_with("job_sched_") {
+                        let _ = forecast_store::update_schedule_runtime(runs_dir, |s| {
+                            s.last_status = Some("error".to_string());
+                            s.last_error = Some(msg.clone());
+                        });
+                    }
                     {
                         let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
                         guard.snapshot.status = "error".to_string();
@@ -1116,6 +1362,12 @@ fn execute_child_job(
             } else {
                 err_tail
             };
+            if job_id.starts_with("job_sched_") {
+                let _ = forecast_store::update_schedule_runtime(runs_dir, |s| {
+                    s.last_status = Some("error".to_string());
+                    s.last_error = Some(msg.clone());
+                });
+            }
             {
                 let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
                 guard.snapshot.status = "error".to_string();
@@ -1125,6 +1377,12 @@ fn execute_child_job(
         }
         Err(err) => {
             let msg = format!("Failed waiting on forecast process: {err}");
+            if job_id.starts_with("job_sched_") {
+                let _ = forecast_store::update_schedule_runtime(runs_dir, |s| {
+                    s.last_status = Some("error".to_string());
+                    s.last_error = Some(msg.clone());
+                });
+            }
             {
                 let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
                 guard.snapshot.status = "error".to_string();
@@ -1637,6 +1895,7 @@ mod tests {
                 model_root: model_root.clone(),
                 token: Some("secret-xyz".to_string()),
                 cors_origin: None,
+                schedule_interval_min: None,
             },
             false,
         )
@@ -1727,6 +1986,157 @@ mod tests {
 
         srv.stop();
         let _ = fs::remove_dir_all(&web_dir);
+        let _ = fs::remove_dir_all(&runs_dir);
+        let _ = fs::remove_dir_all(&model_root);
+    }
+
+    #[test]
+    fn schedule_endpoints_persist_and_deliver_alert_webhook() {
+        let runs_dir = temp_dir("sched_runs");
+        let model_root = temp_dir("sched_models");
+
+        // Spin up a local mock webhook receiver with nonblocking timeout
+        let hook_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hook_addr = hook_listener.local_addr().unwrap();
+        hook_listener.set_nonblocking(true).unwrap();
+        let hook_thread = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut sock = loop {
+                match hook_listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "Timed out waiting for webhook delivery"
+                        );
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => panic!("Webhook listener accept error: {err}"),
+                }
+            };
+            let _ = sock.set_nonblocking(false);
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).unwrap();
+            let body = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            body
+        });
+
+        let mut srv = start_server(
+            ServeConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                web_dir: None,
+                runs_dir: runs_dir.clone(),
+                model_root: model_root.clone(),
+                token: None,
+                cors_origin: None,
+                schedule_interval_min: Some(120),
+            },
+            false,
+        )
+        .unwrap();
+
+        let (st_get, body_get) =
+            http_raw(srv.local_addr, "GET", "/api/forecast/schedule", &[], b"");
+        assert_eq!(st_get, 200);
+        assert!(body_get.contains("\"intervalMin\":120"));
+
+        let put_payload = serde_json::to_vec(&json!({
+            "enabled": true,
+            "intervalMin": 30,
+            "retentionRuns": 5,
+            "alertMinLevel": "watch",
+            "webhookUrl": format!("http://{hook_addr}/webhook"),
+            "job": {
+                "siteName": "Wenchuan",
+                "lat": 31.1,
+                "lon": 103.6,
+                "sourceId": "ecmwf_ifs025",
+                "sourceLabel": "ECMWF IFS 0.25",
+                "pastDays": 2,
+                "forecastDays": 7,
+                "runColm": false,
+                "hydroCoupled": false,
+                "spatialMode": "point"
+            }
+        }))
+        .unwrap();
+        let (st_put, body_put) = http_raw(
+            srv.local_addr,
+            "PUT",
+            "/api/forecast/schedule",
+            &[("Content-Type", "application/json")],
+            &put_payload,
+        );
+        assert_eq!(st_put, 200, "body_put={body_put}");
+        assert!(body_put.contains("\"enabled\":true"));
+        assert!(body_put.contains("\"nextRunEpochS\":"));
+
+        // Save a high-rainfall run that exceeds "watch" and fires the webhook
+        let heavy_hourly = HourlyData {
+            time: vec![
+                "2026-11-12T00:00".to_string(),
+                "2026-11-12T01:00".to_string(),
+                "2026-11-12T02:00".to_string(),
+            ],
+            temperature_2m: vec![Some(12.0), Some(11.5), Some(11.0)],
+            dew_point_2m: vec![Some(10.0), Some(10.0), Some(10.0)],
+            surface_pressure: vec![Some(1002.0), Some(1000.0), Some(999.0)],
+            precipitation: vec![Some(15.0), Some(38.0), Some(28.0)],
+            wind_speed_10m: vec![Some(5.0), Some(7.0), Some(6.0)],
+            shortwave_radiation: vec![Some(80.0), Some(60.0), Some(40.0)],
+            cloud_cover: vec![Some(90.0), Some(100.0), Some(95.0)],
+            elevation_m: Some(260.0),
+            ..Default::default()
+        };
+        let high_risk_report = colm_forecast::build_forecast_report(
+            &heavy_hourly,
+            "Wenchuan",
+            "ecmwf_ifs025",
+            "ECMWF IFS 0.25",
+            31.1,
+            103.6,
+            0,
+            2,
+            "",
+        )
+        .unwrap();
+        let run_payload = serde_json::to_vec(&json!({
+            "id": "job_sched_mock_1",
+            "params": { "siteName": "Wenchuan" },
+            "report": high_risk_report,
+        }))
+        .unwrap();
+        let (st_save, _) = http_raw(
+            srv.local_addr,
+            "POST",
+            "/api/forecast/runs",
+            &[("Content-Type", "application/json")],
+            &run_payload,
+        );
+        assert_eq!(st_save, 201);
+
+        let hook_req = hook_thread.join().unwrap();
+        assert!(hook_req.contains("colm_forecast_alert"));
+        assert!(hook_req.contains("job_sched_mock_1"));
+
+        let (st_status, body_status) =
+            http_raw(srv.local_addr, "GET", "/api/forecast/status", &[], b"");
+        assert_eq!(st_status, 200);
+        assert!(body_status.contains("\"unreadAlertCount\":1"));
+
+        let (st_ack, body_ack) = http_raw(
+            srv.local_addr,
+            "POST",
+            "/api/forecast/alerts/ack",
+            &[("Content-Type", "application/json")],
+            b"{}",
+        );
+        assert_eq!(st_ack, 200);
+        assert!(body_ack.contains("\"unreadAlertCount\":0"));
+
+        srv.stop();
         let _ = fs::remove_dir_all(&runs_dir);
         let _ = fs::remove_dir_all(&model_root);
     }

@@ -10,6 +10,8 @@ import { buildForecastApiUrl, detectForecastRuntime } from './forecast-api';
 import {
   alignBaselineSeriesToTarget,
   buildCellSpotSeries,
+  buildForecastModelCatalog,
+  buildScheduleJobSpecFromConfig,
   buildWindyStripColumns,
   computeCellComparisonDelta,
   DEFAULT_FORECAST_CONFIG,
@@ -17,6 +19,7 @@ import {
   extractSpotSoilProfile,
   findNearestActiveCell,
   findOutletCell,
+  formatScheduleCountdown,
   formatSignedDelta,
   regionalCellValueAtHour,
   sampleSpatialWindAt,
@@ -648,4 +651,64 @@ test('batch comparison computes cell deltas, FoS risk polarity colors, and epoch
   // FoS negative delta means MORE dangerous stability drop -> danger red; positive delta -> safe blue
   assert.equal(deltaColorScale('fos', -0.45, 'instant'), '#dc2626');
   assert.equal(deltaColorScale('fos', 0.35, 'instant'), '#0284c7');
+});
+
+test('schedule spec builder maps point/watershed configs and formats countdowns', () => {
+  const catalog = buildForecastModelCatalog([], null);
+  const coupledModel = catalog.find((m) => m.kind === 'coupled') ?? catalog[0];
+
+  const pointSpec = buildScheduleJobSpecFromConfig(
+    {
+      ...DEFAULT_FORECAST_CONFIG,
+      siteName: 'Wenchuan_Station',
+      latitude: '31.48',
+      longitude: '103.59',
+      spatialMode: 'point',
+    },
+    coupledModel,
+    true,
+  );
+  assert.equal(pointSpec.siteName, 'Wenchuan_Station');
+  assert.equal(pointSpec.lat, 31.48);
+  assert.equal(pointSpec.lon, 103.59);
+  assert.equal(pointSpec.spatialMode, 'point');
+  assert.equal(pointSpec.bbox, undefined);
+  assert.equal(pointSpec.hydroCoupled, coupledModel.kind === 'coupled');
+
+  const basinSpec = buildScheduleJobSpecFromConfig(
+    {
+      ...DEFAULT_FORECAST_CONFIG,
+      siteName: 'Poyang_Basin',
+      spatialMode: 'watershed',
+      bboxSouth: '28.0',
+      bboxWest: '115.0',
+      bboxNorth: '30.0',
+      bboxEast: '117.0',
+      watershedPolygon: [
+        [28.2, 115.2],
+        [28.2, 116.8],
+        [29.8, 116.8],
+        [29.8, 115.2],
+      ],
+    },
+    coupledModel,
+    false,
+  );
+  assert.deepEqual(basinSpec.bbox, [28, 115, 30, 117]);
+  assert.equal(basinSpec.polygon?.length, 4);
+  assert.equal(basinSpec.lat, 29);
+  assert.equal(basinSpec.lon, 116);
+
+  assert.equal(formatScheduleCountdown(null, 1000, false), '未激活');
+  assert.equal(formatScheduleCountdown(900, 1000, false), '即将起报');
+  assert.equal(formatScheduleCountdown(1000 + 45 * 60, 1000, false), '45m 后');
+  assert.equal(formatScheduleCountdown(1000 + 135 * 60, 1000, true), 'in 2h 15m');
+});
+
+test('ForecastFlow SSR markup renders rolling scheduler and alert center controls', () => {
+  const html = renderToStaticMarkup(
+    createElement(AppProvider, null, createElement(ForecastFlow, { onBackToSelect: () => {} })),
+  );
+  assert.match(html, /data-testid="forecast-schedule-btn"/);
+  assert.match(html, /data-testid="forecast-alerts-btn"/);
 });

@@ -92,11 +92,14 @@ pub fn generate_run_id() -> String {
     format!("fc_{millis}_{seq}")
 }
 
-pub fn now_iso_utc() -> String {
-    let secs = SystemTime::now()
+pub fn now_epoch_s() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+pub fn epoch_to_iso_utc(secs: i64) -> String {
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     let hh = rem / 3600;
@@ -115,12 +118,24 @@ pub fn now_iso_utc() -> String {
     format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
+pub fn now_iso_utc() -> String {
+    epoch_to_iso_utc(now_epoch_s())
+}
+
 fn store_dir(runs_dir: &Path) -> PathBuf {
     runs_dir.join(".store")
 }
 
 fn index_path(runs_dir: &Path) -> PathBuf {
     store_dir(runs_dir).join("index.json")
+}
+
+fn schedule_path(runs_dir: &Path) -> PathBuf {
+    store_dir(runs_dir).join("schedule.json")
+}
+
+fn alerts_path(runs_dir: &Path) -> PathBuf {
+    store_dir(runs_dir).join("alerts.json")
 }
 
 fn record_path(runs_dir: &Path, id: &str) -> PathBuf {
@@ -233,7 +248,12 @@ fn rebuild_index_unlocked(runs_dir: &Path) -> Result<Vec<ForecastRunSummary>> {
         let entry = entry?;
         let path = entry.path();
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name == "index.json" || !name.ends_with(".json") || name.contains(".tmp.") {
+        if name == "index.json"
+            || name == "schedule.json"
+            || name == "alerts.json"
+            || !name.ends_with(".json")
+            || name.contains(".tmp.")
+        {
             continue;
         }
         if let Ok(raw) = fs::read_to_string(&path) {
@@ -344,6 +364,436 @@ pub fn delete_run(runs_dir: &Path, id: &str) -> Result<bool> {
     Ok(existed)
 }
 
+fn default_past_days() -> u32 {
+    2
+}
+
+fn default_forecast_days() -> u32 {
+    7
+}
+
+fn default_spatial_mode() -> String {
+    "point".to_string()
+}
+
+fn default_interval_min() -> u32 {
+    360
+}
+
+fn default_retention_runs() -> usize {
+    24
+}
+
+fn default_alert_min_level() -> String {
+    "warning".to_string()
+}
+
+pub fn normalize_alert_min_level(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "watch" => "watch".to_string(),
+        "danger" => "danger".to_string(),
+        _ => "warning".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForecastScheduleJobSpec {
+    pub site_name: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub source_id: String,
+    pub source_label: String,
+    #[serde(default = "default_past_days")]
+    pub past_days: u32,
+    #[serde(default = "default_forecast_days")]
+    pub forecast_days: u32,
+    #[serde(default)]
+    pub run_colm: bool,
+    #[serde(default)]
+    pub hydro_coupled: bool,
+    #[serde(default = "default_spatial_mode")]
+    pub spatial_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_step_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polygon: Option<Vec<[f64; 2]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landtype: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForecastScheduleConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_interval_min")]
+    pub interval_min: u32,
+    #[serde(default = "default_retention_runs")]
+    pub retention_runs: usize,
+    #[serde(default = "default_alert_min_level")]
+    pub alert_min_level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<ForecastScheduleJobSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at_iso: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_epoch_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_epoch_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at_iso: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+impl Default for ForecastScheduleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_min: default_interval_min(),
+            retention_runs: default_retention_runs(),
+            alert_min_level: default_alert_min_level(),
+            webhook_url: None,
+            job: None,
+            last_run_at_iso: None,
+            last_run_epoch_s: None,
+            next_run_epoch_s: None,
+            next_run_at_iso: None,
+            last_job_id: None,
+            last_run_id: None,
+            last_status: Some("idle".to_string()),
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForecastAlertRecord {
+    pub id: String,
+    pub created_at_iso: String,
+    pub run_id: String,
+    pub site_name: String,
+    pub source_label: String,
+    pub hazard_type: String,
+    pub level: String,
+    pub score: f64,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub webhook_attempted: bool,
+    #[serde(default)]
+    pub webhook_delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_error: Option<String>,
+    #[serde(default)]
+    pub acknowledged: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForecastScheduleStateResponse {
+    pub schedule: ForecastScheduleConfig,
+    pub alerts: Vec<ForecastAlertRecord>,
+    pub unread_alert_count: usize,
+}
+
+fn load_schedule_unlocked(runs_dir: &Path) -> ForecastScheduleConfig {
+    let path = schedule_path(runs_dir);
+    if path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(mut cfg) = serde_json::from_str::<ForecastScheduleConfig>(&raw) {
+                cfg.interval_min = cfg.interval_min.clamp(5, 1440);
+                cfg.retention_runs = cfg.retention_runs.clamp(1, 200);
+                cfg.alert_min_level = normalize_alert_min_level(&cfg.alert_min_level);
+                return cfg;
+            }
+        }
+    }
+    ForecastScheduleConfig::default()
+}
+
+fn load_alerts_unlocked(runs_dir: &Path) -> Vec<ForecastAlertRecord> {
+    let path = alerts_path(runs_dir);
+    if path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(items) = serde_json::from_str::<Vec<ForecastAlertRecord>>(&raw) {
+                return items;
+            }
+        }
+    }
+    Vec::new()
+}
+
+pub fn load_schedule(runs_dir: &Path) -> ForecastScheduleConfig {
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    load_schedule_unlocked(runs_dir)
+}
+
+pub fn seed_default_interval_if_missing(runs_dir: &Path, interval_min: u32) -> Result<()> {
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let path = schedule_path(runs_dir);
+    if !path.is_file() {
+        let cfg = ForecastScheduleConfig {
+            interval_min: interval_min.clamp(5, 1440),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec_pretty(&cfg)?;
+        write_atomic(&path, &bytes)?;
+    }
+    Ok(())
+}
+
+pub fn get_schedule_state(runs_dir: &Path) -> ForecastScheduleStateResponse {
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let schedule = load_schedule_unlocked(runs_dir);
+    let alerts = load_alerts_unlocked(runs_dir);
+    let unread_alert_count = alerts.iter().filter(|a| !a.acknowledged).count();
+    ForecastScheduleStateResponse {
+        schedule,
+        alerts,
+        unread_alert_count,
+    }
+}
+
+pub fn save_schedule_user_update(
+    runs_dir: &Path,
+    mut incoming: ForecastScheduleConfig,
+) -> Result<ForecastScheduleConfig> {
+    if let Some(url) = incoming.webhook_url.as_mut() {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty() {
+            incoming.webhook_url = None;
+        } else {
+            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                bail!("Alert webhook URL must start with http:// or https://");
+            }
+            *url = trimmed;
+        }
+    }
+    incoming.interval_min = incoming.interval_min.clamp(5, 1440);
+    incoming.retention_runs = incoming.retention_runs.clamp(1, 200);
+    incoming.alert_min_level = normalize_alert_min_level(&incoming.alert_min_level);
+
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = load_schedule_unlocked(runs_dir);
+
+    // Preserve runtime status & telemetry managed by the scheduler loop.
+    incoming.last_run_at_iso = prev.last_run_at_iso;
+    incoming.last_run_epoch_s = prev.last_run_epoch_s;
+    incoming.last_job_id = prev.last_job_id;
+    incoming.last_run_id = prev.last_run_id;
+    incoming.last_status = prev.last_status.or_else(|| Some("idle".to_string()));
+    incoming.last_error = prev.last_error;
+
+    if incoming.enabled && incoming.job.is_some() {
+        let next = now_epoch_s() + (incoming.interval_min as i64) * 60;
+        incoming.next_run_epoch_s = Some(next);
+        incoming.next_run_at_iso = Some(epoch_to_iso_utc(next));
+    } else {
+        incoming.next_run_epoch_s = None;
+        incoming.next_run_at_iso = None;
+    }
+
+    let bytes = serde_json::to_vec_pretty(&incoming)?;
+    write_atomic(&schedule_path(runs_dir), &bytes)?;
+    Ok(incoming)
+}
+
+pub fn update_schedule_runtime(
+    runs_dir: &Path,
+    mut f: impl FnMut(&mut ForecastScheduleConfig),
+) -> Result<ForecastScheduleConfig> {
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = load_schedule_unlocked(runs_dir);
+    f(&mut cfg);
+    let bytes = serde_json::to_vec_pretty(&cfg)?;
+    write_atomic(&schedule_path(runs_dir), &bytes)?;
+    Ok(cfg)
+}
+
+pub fn acknowledge_alerts(
+    runs_dir: &Path,
+    ids: Option<&[String]>,
+) -> Result<Vec<ForecastAlertRecord>> {
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let mut alerts = load_alerts_unlocked(runs_dir);
+    for alert in &mut alerts {
+        match ids {
+            None => alert.acknowledged = true,
+            Some(target_ids) if target_ids.iter().any(|id| id == &alert.id) => {
+                alert.acknowledged = true;
+            }
+            _ => {}
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&alerts)?;
+    write_atomic(&alerts_path(runs_dir), &bytes)?;
+    Ok(alerts)
+}
+
+pub fn evaluate_and_record_alert(
+    runs_dir: &Path,
+    summary: &ForecastRunSummary,
+    report: &ForecastReport,
+) -> Result<Option<ForecastAlertRecord>> {
+    let (mut record, webhook_url) = {
+        let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let sched = load_schedule_unlocked(runs_dir);
+        let min_rank = risk_rank(&sched.alert_min_level).max(1);
+        if risk_rank(&summary.peak_level) < min_rank {
+            return Ok(None);
+        }
+        let existing = load_alerts_unlocked(runs_dir);
+        if existing.iter().any(|a| a.run_id == summary.id) {
+            return Ok(None);
+        }
+
+        let top_hazard = report.hazards.iter().max_by(|a, b| {
+            risk_rank(&a.level).cmp(&risk_rank(&b.level)).then_with(|| {
+                a.score
+                    .partial_cmp(&b.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+        let (hazard_type, title, detail) = match top_hazard {
+            Some(h) => {
+                let label = match h.id.as_str() {
+                    "flash_flood" => "山洪/涝渍",
+                    "landslide" => "滑坡失稳",
+                    "debris_flow" => "泥石流",
+                    "frost_freeze" => "冻融/寒潮",
+                    "drought_wildfire" => "干旱/火险",
+                    _ => h.id.as_str(),
+                };
+                (
+                    h.id.clone(),
+                    format!(
+                        "{} {} ({:.0})",
+                        summary.site_name, label, summary.peak_score
+                    ),
+                    h.detail_zh.clone(),
+                )
+            }
+            None => (
+                "comprehensive".to_string(),
+                format!(
+                    "{} 灾害风险预警 ({:.0})",
+                    summary.site_name, summary.peak_score
+                ),
+                format!(
+                    "{} 最高风险等级达到 {}",
+                    summary.site_name, summary.peak_level
+                ),
+            ),
+        };
+
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rec = ForecastAlertRecord {
+            id: format!("alert_{millis}_{seq}"),
+            created_at_iso: now_iso_utc(),
+            run_id: summary.id.clone(),
+            site_name: summary.site_name.clone(),
+            source_label: summary.source_label.clone(),
+            hazard_type,
+            level: summary.peak_level.clone(),
+            score: summary.peak_score,
+            title,
+            detail,
+            webhook_attempted: sched.webhook_url.is_some(),
+            webhook_delivered: false,
+            webhook_error: None,
+            acknowledged: false,
+        };
+        (rec, sched.webhook_url)
+    };
+
+    if let Some(url) = webhook_url {
+        let payload = serde_json::json!({
+            "event": "colm_forecast_alert",
+            "alert": &record,
+            "runSummary": summary,
+        });
+        match colm_forecast::post_alert_webhook_json(&url, &payload) {
+            Ok(_) => {
+                record.webhook_delivered = true;
+                record.webhook_error = None;
+            }
+            Err(err) => {
+                record.webhook_delivered = false;
+                record.webhook_error = Some(err.to_string());
+            }
+        }
+    }
+
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let mut alerts = load_alerts_unlocked(runs_dir);
+    if alerts.iter().any(|a| a.run_id == record.run_id) {
+        return Ok(None);
+    }
+    alerts.insert(0, record.clone());
+    alerts.truncate(100);
+    let bytes = serde_json::to_vec_pretty(&alerts)?;
+    write_atomic(&alerts_path(runs_dir), &bytes)?;
+    Ok(Some(record))
+}
+
+pub fn prune_scheduled_runs(runs_dir: &Path, retention_runs: usize) -> Result<usize> {
+    let keep = retention_runs.max(1);
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let idx = index_path(runs_dir);
+    let mut items = if idx.is_file() {
+        fs::read_to_string(&idx)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<ForecastRunSummary>>(&s).ok())
+            .unwrap_or_else(|| rebuild_index_unlocked(runs_dir).unwrap_or_default())
+    } else {
+        rebuild_index_unlocked(runs_dir)?
+    };
+    sort_summaries(&mut items);
+
+    let mut sched_seen = 0usize;
+    let mut removed_ids = Vec::new();
+    items.retain(|item| {
+        if item.id.starts_with("job_sched_") {
+            sched_seen += 1;
+            if sched_seen > keep {
+                removed_ids.push(item.id.clone());
+                return false;
+            }
+        }
+        true
+    });
+
+    for id in &removed_ids {
+        let _ = fs::remove_file(record_path(runs_dir, id));
+    }
+    if !removed_ids.is_empty() {
+        let bytes = serde_json::to_vec_pretty(&items)?;
+        write_atomic(&idx, &bytes)?;
+    }
+    Ok(removed_ids.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,5 +893,88 @@ mod tests {
         assert!(sanitize_run_id(".hidden").is_err());
         assert!(sanitize_run_id("a/b").is_err());
         assert!(sanitize_run_id("ok_run-2026.v1").is_ok());
+    }
+
+    #[test]
+    fn schedule_and_alerts_roundtrip_and_prunes_only_scheduled_runs() {
+        let dir = temp_runs_dir("sched_alerts");
+
+        // Create 3 scheduled runs and 1 manual run
+        for (id, ts) in [
+            ("job_sched_100_1", "2026-11-12T01:00:00Z"),
+            ("job_sched_200_2", "2026-11-12T02:00:00Z"),
+            ("fc_manual_1", "2026-11-12T02:30:00Z"),
+            ("job_sched_300_3", "2026-11-12T03:00:00Z"),
+        ] {
+            save_run(
+                &dir,
+                Some(id),
+                Some(ts.to_string()),
+                serde_json::json!({ "siteName": "Wenchuan" }),
+                sample_report("Wenchuan"),
+            )
+            .unwrap();
+        }
+
+        // Rebuild index must ignore schedule.json & alerts.json
+        let cfg = ForecastScheduleConfig {
+            enabled: true,
+            interval_min: 60,
+            retention_runs: 2,
+            alert_min_level: "watch".to_string(),
+            job: Some(ForecastScheduleJobSpec {
+                site_name: "Wenchuan".to_string(),
+                lat: 31.1,
+                lon: 103.6,
+                source_id: "ecmwf_ifs025".to_string(),
+                source_label: "ECMWF IFS 0.25".to_string(),
+                past_days: 2,
+                forecast_days: 7,
+                run_colm: false,
+                hydro_coupled: false,
+                spatial_mode: "point".to_string(),
+                bbox: None,
+                grid_step_deg: None,
+                polygon: None,
+                landtype: None,
+                init_mode: None,
+                physics_json: None,
+            }),
+            ..Default::default()
+        };
+        let saved_cfg = save_schedule_user_update(&dir, cfg).unwrap();
+        assert!(saved_cfg.enabled);
+        assert!(saved_cfg.next_run_epoch_s.is_some());
+
+        // Evaluate alert for a warning/watch run
+        let rec = get_run(&dir, "job_sched_300_3").unwrap();
+        let alert = evaluate_and_record_alert(&dir, &rec.summary, &rec.report)
+            .unwrap()
+            .expect("alert should be created for peak >= watch");
+        assert!(!alert.acknowledged);
+
+        // Rebuild index must not fail or absorb schedule/alert files
+        fs::remove_file(index_path(&dir)).unwrap();
+        let rebuilt = list_runs(&dir).unwrap();
+        assert_eq!(rebuilt.len(), 4);
+
+        // Prune to 2 scheduled runs -> deletes job_sched_100_1, preserves fc_manual_1
+        let removed = prune_scheduled_runs(&dir, 2).unwrap();
+        assert_eq!(removed, 1);
+        let after_prune = list_runs(&dir).unwrap();
+        let ids: Vec<&str> = after_prune.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["job_sched_300_3", "fc_manual_1", "job_sched_200_2"]
+        );
+
+        // Acknowledge alert and verify unread count drops to 0
+        let state_before = get_schedule_state(&dir);
+        assert_eq!(state_before.unread_alert_count, 1);
+        acknowledge_alerts(&dir, Some(&[alert.id.clone()])).unwrap();
+        let state_after = get_schedule_state(&dir);
+        assert_eq!(state_after.unread_alert_count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

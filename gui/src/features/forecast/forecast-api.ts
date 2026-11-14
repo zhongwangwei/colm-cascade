@@ -2,12 +2,15 @@ import { hasBackend, invoke, listen } from '../../lib/ipc';
 import type { FrozenRevision } from '../../lib/types';
 import {
   DEFAULT_FORECAST_CONFIG,
+  DEFAULT_SCHEDULE_CONFIG,
   loadSavedForecastRuns,
   parseGeoJsonWatershed,
   saveForecastRun,
   type ForecastConfigState,
   type ForecastModelOption,
   type ForecastReport,
+  type ForecastScheduleConfig,
+  type ForecastScheduleState,
   type ForecastSummary,
   type HazardId,
   type InitMode,
@@ -32,6 +35,10 @@ export type ForecastBackendStatus = {
   runsDir: string;
   hasWebDir: boolean;
   activeJobs: number;
+  scheduleEnabled?: boolean;
+  nextRunAtIso?: string | null;
+  lastScheduledRunId?: string | null;
+  unreadAlertCount?: number;
 };
 
 export type ForecastPersistedSummary = {
@@ -671,4 +678,60 @@ function mergeSavedRuns(
 
 export function summarizeRunForHistory(report: ForecastReport): ForecastSummary {
   return report.summary;
+}
+
+const EMPTY_SCHEDULE_STATE: ForecastScheduleState = {
+  schedule: DEFAULT_SCHEDULE_CONFIG,
+  alerts: [],
+  unreadAlertCount: 0,
+};
+
+export async function fetchForecastScheduleState(): Promise<ForecastScheduleState> {
+  try {
+    if (hasBackend()) {
+      return await invoke<ForecastScheduleState>('forecast_schedule_get', {});
+    }
+    if (typeof fetch !== 'function') return EMPTY_SCHEDULE_STATE;
+    const res = await fetchForecastApi('/api/forecast/schedule');
+    return (await res.json()) as ForecastScheduleState;
+  } catch {
+    return EMPTY_SCHEDULE_STATE;
+  }
+}
+
+export async function saveForecastScheduleConfig(
+  schedule: ForecastScheduleConfig,
+): Promise<ForecastScheduleState> {
+  if (hasBackend()) {
+    return await invoke<ForecastScheduleState>('forecast_schedule_save', {
+      payloadJson: JSON.stringify(schedule),
+    });
+  }
+  const res = await fetchForecastApi('/api/forecast/schedule', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(schedule),
+  });
+  return (await res.json()) as ForecastScheduleState;
+}
+
+export async function triggerScheduledForecastNow(): Promise<{ jobId: string }> {
+  const res = await fetchForecastApi('/api/forecast/schedule/trigger', {
+    method: 'POST',
+  });
+  return (await res.json()) as { jobId: string };
+}
+
+export async function acknowledgeForecastAlerts(ids?: string[]): Promise<ForecastScheduleState> {
+  if (hasBackend()) {
+    return await invoke<ForecastScheduleState>('forecast_alerts_ack', {
+      ids: ids ?? null,
+    });
+  }
+  const res = await fetchForecastApi('/api/forecast/alerts/ack', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(ids && ids.length > 0 ? { ids } : {}),
+  });
+  return (await res.json()) as ForecastScheduleState;
 }

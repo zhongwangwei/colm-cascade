@@ -1406,6 +1406,8 @@ pub(crate) enum ChildOwner {
     Replay,
     /// U01 历史仓库同步（`history-sync`，可能 fetch/clone 两个仓库）。同一时间只跑一件。
     HistorySync,
+    /// 实时灾害预报后台调度（`forecast-fetch`）。
+    Forecast,
 }
 
 fn detached_children() -> &'static Mutex<HashMap<u32, (ChildOwner, bool)>> {
@@ -1596,6 +1598,12 @@ pub fn cancel_preparation() -> Result<usize, String> {
     cancel_children_where(|owner| *owner == ChildOwner::Preparation)
 }
 
+/// 停掉正在运行的实时灾害预报任务。返回终止的进程数；0 表示没有在跑的。
+#[tauri::command]
+pub fn cancel_forecast() -> Result<usize, String> {
+    cancel_children_where(|owner| *owner == ChildOwner::Forecast)
+}
+
 /// 停掉正在跑的历史重跑。返回终止的进程数。
 #[tauri::command]
 pub fn history_replay_cancel() -> Result<usize, String> {
@@ -1673,6 +1681,107 @@ fn capture_preparation(args: &[String]) -> Result<String, String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// 实时灾害预报专用的流式 sidecar 捕获：将 `@@FORECAST_STAGE:...` / `@@FORECAST_LOG:...`
+/// 逐行转发为 `forecast://progress` 事件，同时保持进程组登记以支持取消与关窗清理。
+pub(crate) async fn capture_forecast_async(
+    app: tauri::AppHandle,
+    args: Vec<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        capture_with(&args, |final_args| capture_forecast(&app, final_args))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn capture_forecast(app: &tauri::AppHandle, args: &[String]) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Read};
+    use tauri::Emitter;
+
+    let cli = resolve_cli();
+    let mut command = sidecar_command(&cli);
+    command
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = colm_kernel::run::top_level_sidecar(&mut command)
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", cli.display()))?;
+    let guard = register_child(child.id(), ChildOwner::Forecast);
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let mut err_lines: Vec<String> = Vec::new();
+    if let Some(err_pipe) = stderr {
+        let reader = BufReader::new(err_pipe);
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else {
+                break;
+            };
+            if let Some(rest) = line.strip_prefix("@@FORECAST_STAGE:") {
+                let mut parts = rest.splitn(3, ':');
+                let stage = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
+                let progress = parts
+                    .next()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(50);
+                let message = parts.next().unwrap_or("").trim().to_string();
+                let _ = app.emit(
+                    "forecast://progress",
+                    serde_json::json!({
+                        "kind": "stage",
+                        "stage": stage,
+                        "progress": progress,
+                        "message": message,
+                    }),
+                );
+            } else {
+                let clean = line
+                    .strip_prefix("@@FORECAST_LOG:")
+                    .unwrap_or(&line)
+                    .trim()
+                    .to_string();
+                if !clean.is_empty() {
+                    if err_lines.len() >= 16 {
+                        err_lines.remove(0);
+                    }
+                    err_lines.push(clean.clone());
+                    let _ = app.emit(
+                        "forecast://progress",
+                        serde_json::json!({
+                            "kind": "log",
+                            "line": clean,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    if !status.success() {
+        if guard.stopped() {
+            return Err("已停止：实时预报任务被中断".into());
+        }
+        let msg = err_lines.join("\n").trim().to_string();
+        return Err(if msg.is_empty() {
+            format!("colm-cli forecast-fetch exited with {status}")
+        } else {
+            msg
+        });
+    }
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
 /// 与 `colm-cli` 的 `study::runner::RUN_ID_ENV` 必须同名。GUI 不依赖 CLI crate（窗口进程要

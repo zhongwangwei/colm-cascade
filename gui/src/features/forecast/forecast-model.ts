@@ -125,6 +125,33 @@ export type RegionalCellSeries = {
   runoff_mm_h: number[];
   soil_sat_pct: number[];
   routed_discharge_m3s?: number[];
+  temp_c?: number[];
+  dewpoint_c?: number[];
+  rh_pct?: number[];
+  wind_ms?: number[];
+  psurf_hpa?: number[];
+  sw_down_w_m2?: number[];
+  lw_down_w_m2?: number[];
+  cloud_pct?: number[];
+  api_mm?: number[];
+  colm_rsur_mm_h?: number[];
+  colm_rsub_mm_h?: number[];
+  colm_qinfl_mm_h?: number[];
+  colm_h2osoi_surf_m3m3?: number[];
+  colm_h2osoi_root_m3m3?: number[];
+  colm_scv_mm?: number[];
+  colm_snowdp_m?: number[];
+  colm_t_grnd_c?: number[];
+  colm_lfevpa_w_m2?: number[];
+  colm_fsena_w_m2?: number[];
+  colm_rnet_w_m2?: number[];
+  colm_etr_mm_h?: number[];
+  slope_fos?: number[];
+  precip_p10_mm_h?: number[];
+  precip_p50_mm_h?: number[];
+  precip_p90_mm_h?: number[];
+  precip_prob_ge3_pct?: number[];
+  precip_prob_ge10_pct?: number[];
 };
 
 export type RegionalCellSummary = {
@@ -156,6 +183,8 @@ export type RegionalCellSummary = {
   ensemble_precip_p90_mm?: number | null;
   prob_24h_ge25_pct?: number | null;
   prob_24h_ge50_pct?: number | null;
+  landtype?: number | null;
+  hazards?: HazardAssessment[];
   cell_series?: RegionalCellSeries | null;
 };
 
@@ -299,6 +328,7 @@ export type ForecastConfigState = {
   restartPath: string;
   hazardsFocus: HazardId[];
   outputDir: string;
+  runColm?: boolean;
 };
 
 export type SavedForecastRun = {
@@ -554,6 +584,7 @@ export const DEFAULT_FORECAST_CONFIG: ForecastConfigState = {
   restartPath: '',
   hazardsFocus: ['flood', 'landslide', 'snowmelt', 'drought'],
   outputDir: 'forcing',
+  runColm: true,
 };
 
 const STORAGE_KEY = 'colm-disaster:forecast-history:v1';
@@ -2341,4 +2372,495 @@ export function formatRegionalGeoJson(report: ForecastReport): string | null {
     null,
     2,
   );
+}
+
+// ── Windy Spatial-Temporal Workbench Helpers ──────────────────────────────────
+
+export type SpatialLayerId =
+  'risk' | 'precip' | 'runoff' | 'soil_sat' | 'discharge' | 'fos' | 'temp' | 'wind' | 'snow';
+
+export type SpatialValueMode = 'instant' | 'peak';
+
+export type SpatialLayerOption = {
+  id: SpatialLayerId;
+  labelZh: string;
+  labelEn: string;
+  unit: string;
+  shortUnit: string;
+  requiresHydro?: boolean;
+};
+
+export const SPATIAL_LAYER_OPTIONS: SpatialLayerOption[] = [
+  { id: 'risk', labelZh: '综合致灾', labelEn: 'Hazard', unit: 'score', shortUnit: '' },
+  { id: 'precip', labelZh: '降水强迫', labelEn: 'Precip', unit: 'mm/h', shortUnit: 'mm/h' },
+  { id: 'runoff', labelZh: 'CoLM 产流', labelEn: 'Runoff', unit: 'mm/h', shortUnit: 'mm/h' },
+  { id: 'soil_sat', labelZh: '土壤饱和', labelEn: 'Soil Sat', unit: '%', shortUnit: '%' },
+  {
+    id: 'discharge',
+    labelZh: 'D8 汇流 Q',
+    labelEn: 'Discharge',
+    unit: 'm³/s',
+    shortUnit: 'm³/s',
+    requiresHydro: true,
+  },
+  {
+    id: 'fos',
+    labelZh: '边坡 FoS',
+    labelEn: 'Slope FoS',
+    unit: 'FoS',
+    shortUnit: '',
+    requiresHydro: true,
+  },
+  { id: 'temp', labelZh: '气温 T2m', labelEn: 'Temp', unit: '°C', shortUnit: '°C' },
+  { id: 'wind', labelZh: '风速 10m', labelEn: 'Wind', unit: 'm/s', shortUnit: 'm/s' },
+  { id: 'snow', labelZh: '雪水当量', labelEn: 'Snow SWE', unit: 'mm', shortUnit: 'mm' },
+];
+
+export type WindyWeatherIcon =
+  'clear' | 'partly' | 'cloudy' | 'rain' | 'heavy_rain' | 'storm' | 'snow';
+
+export type WindyStripColumn = {
+  hourIndex: number;
+  timeIso: string;
+  dayKey: string;
+  hourLabel: string;
+  isT0: boolean;
+  isPeak: boolean;
+  icon: WindyWeatherIcon;
+  tempC: number;
+  precipMmH: number;
+  runoffMmH: number;
+  soilSatPct: number;
+  windMs: number;
+  dischargeM3s: number | null;
+  slopeFos: number | null;
+  riskLevel: RiskLevel;
+  riskScore: number;
+};
+
+export function stepRiskFromState(
+  precipMmH: number,
+  runoffMmH: number,
+  soilSatPct: number,
+  slopeFos?: number | null,
+  scvMm?: number | null,
+): { score: number; level: RiskLevel } {
+  const precipTerm = Math.min(48, Math.max(0, precipMmH) * 2.4);
+  const runoffTerm = Math.min(35, Math.max(0, runoffMmH) * 5.0);
+  const satTerm = Math.min(35, Math.max(0, soilSatPct - 45) * 0.75);
+  const fosTerm =
+    slopeFos != null && Number.isFinite(slopeFos) && slopeFos < 2.0
+      ? Math.min(55, Math.max(0, ((2.0 - slopeFos) / 0.85) * 55))
+      : 0;
+  const snowTerm = scvMm != null && scvMm > 15 && precipMmH > 1.0 ? 8 : 0;
+  const rawScore = Math.min(
+    100,
+    Math.max(precipTerm + satTerm * 0.65, runoffTerm + satTerm * 0.75, fosTerm + snowTerm),
+  );
+  const score = Math.round(rawScore * 10) / 10;
+  const level: RiskLevel =
+    score >= 70 ? 'danger' : score >= 45 ? 'warning' : score >= 22 ? 'watch' : 'normal';
+  return { score, level };
+}
+
+export function buildCellSpotSeries(
+  report: ForecastReport,
+  cell: RegionalCellSummary,
+): ForecastSeries {
+  const base = report.series;
+  const cs = cell.cell_series;
+  if (!cs) return base;
+
+  const n = base.time_iso.length;
+  const t0 = Math.max(0, Math.min(report.summary.t0_index ?? 0, n - 1));
+  const fillFrom = (cellArr: number[] | undefined, fallbackArr?: number[]): number[] => {
+    const fb = fallbackArr ?? [];
+    if (cellArr && cellArr.length === n) return cellArr;
+    if (cellArr && cellArr.length > 0) {
+      return Array.from(
+        { length: n },
+        (_, i) => cellArr[Math.min(i, cellArr.length - 1)] ?? fb[i] ?? 0,
+      );
+    }
+    return fb;
+  };
+
+  const precip = fillFrom(cs.precip_mm_h, base.precip_mm_h);
+  const runoff = fillFrom(
+    cs.runoff_mm_h,
+    report.summary.colm_executed ? base.colm_rnof_mm_h : base.runoff_proxy_mm_h,
+  );
+  const soilSat = fillFrom(
+    cs.soil_sat_pct,
+    report.summary.colm_executed ? base.colm_soil_sat_pct : base.saturation_proxy_pct,
+  );
+
+  let cum = 0;
+  const forecastCumPrecip = precip.map((p, idx) => {
+    if (idx < t0) return 0;
+    cum += Math.max(0, p ?? 0);
+    return Math.round(cum * 10) / 10;
+  });
+
+  const hasColmSurf =
+    (cs.colm_rsur_mm_h?.length ?? 0) > 0 || (cs.colm_h2osoi_surf_m3m3?.length ?? 0) > 0;
+  const colmActive = report.summary.colm_executed || hasColmSurf;
+
+  return {
+    ...base,
+    temp_c: fillFrom(cs.temp_c, base.temp_c),
+    dewpoint_c: fillFrom(cs.dewpoint_c, base.dewpoint_c),
+    rh_pct: fillFrom(cs.rh_pct, base.rh_pct),
+    psurf_hpa: fillFrom(cs.psurf_hpa, base.psurf_hpa),
+    precip_mm_h: precip,
+    forecast_cum_precip_mm: forecastCumPrecip,
+    wind_ms: fillFrom(cs.wind_ms, base.wind_ms),
+    sw_down_w_m2: fillFrom(cs.sw_down_w_m2, base.sw_down_w_m2),
+    lw_down_w_m2: fillFrom(cs.lw_down_w_m2, base.lw_down_w_m2),
+    cloud_pct: fillFrom(cs.cloud_pct, base.cloud_pct),
+    api_mm: fillFrom(cs.api_mm, base.api_mm),
+    saturation_proxy_pct: soilSat,
+    runoff_proxy_mm_h: runoff,
+    colm_rsur_mm_h: colmActive
+      ? fillFrom(cs.colm_rsur_mm_h, base.colm_rsur_mm_h?.length ? base.colm_rsur_mm_h : runoff)
+      : [],
+    colm_rsub_mm_h: colmActive ? fillFrom(cs.colm_rsub_mm_h, base.colm_rsub_mm_h) : [],
+    colm_rnof_mm_h: colmActive ? runoff : [],
+    colm_qinfl_mm_h: colmActive ? fillFrom(cs.colm_qinfl_mm_h, base.colm_qinfl_mm_h) : [],
+    colm_h2osoi_surf_m3m3: colmActive
+      ? fillFrom(cs.colm_h2osoi_surf_m3m3, base.colm_h2osoi_surf_m3m3)
+      : [],
+    colm_h2osoi_root_m3m3: colmActive
+      ? fillFrom(cs.colm_h2osoi_root_m3m3, base.colm_h2osoi_root_m3m3)
+      : [],
+    colm_soil_sat_pct: colmActive ? soilSat : [],
+    colm_scv_mm: colmActive ? fillFrom(cs.colm_scv_mm, base.colm_scv_mm) : [],
+    colm_snowdp_m: colmActive ? fillFrom(cs.colm_snowdp_m, base.colm_snowdp_m) : [],
+    colm_t_grnd_c: colmActive ? fillFrom(cs.colm_t_grnd_c, base.colm_t_grnd_c) : [],
+    colm_lfevpa_w_m2: colmActive ? fillFrom(cs.colm_lfevpa_w_m2, base.colm_lfevpa_w_m2) : [],
+    colm_fsena_w_m2: colmActive ? fillFrom(cs.colm_fsena_w_m2, base.colm_fsena_w_m2) : [],
+    colm_rnet_w_m2: colmActive ? fillFrom(cs.colm_rnet_w_m2, base.colm_rnet_w_m2) : [],
+    colm_etr_mm_h: colmActive ? fillFrom(cs.colm_etr_mm_h, base.colm_etr_mm_h) : [],
+    routed_discharge_m3s:
+      cs.routed_discharge_m3s && cs.routed_discharge_m3s.length > 0
+        ? fillFrom(cs.routed_discharge_m3s, [])
+        : [],
+    min_slope_fos: cs.slope_fos && cs.slope_fos.length > 0 ? fillFrom(cs.slope_fos, []) : [],
+    precip_p10_mm_h:
+      cs.precip_p10_mm_h && cs.precip_p10_mm_h.length > 0
+        ? fillFrom(cs.precip_p10_mm_h, base.precip_p10_mm_h)
+        : base.precip_p10_mm_h,
+    precip_p50_mm_h:
+      cs.precip_p50_mm_h && cs.precip_p50_mm_h.length > 0
+        ? fillFrom(cs.precip_p50_mm_h, base.precip_p50_mm_h)
+        : base.precip_p50_mm_h,
+    precip_p90_mm_h:
+      cs.precip_p90_mm_h && cs.precip_p90_mm_h.length > 0
+        ? fillFrom(cs.precip_p90_mm_h, base.precip_p90_mm_h)
+        : base.precip_p90_mm_h,
+    precip_prob_ge3_pct:
+      cs.precip_prob_ge3_pct && cs.precip_prob_ge3_pct.length > 0
+        ? fillFrom(cs.precip_prob_ge3_pct, base.precip_prob_ge3_pct)
+        : base.precip_prob_ge3_pct,
+    precip_prob_ge10_pct:
+      cs.precip_prob_ge10_pct && cs.precip_prob_ge10_pct.length > 0
+        ? fillFrom(cs.precip_prob_ge10_pct, base.precip_prob_ge10_pct)
+        : base.precip_prob_ge10_pct,
+  };
+}
+
+export function regionalCellValueAtHour(
+  cell: RegionalCellSummary,
+  layer: SpatialLayerId,
+  hourIdx: number,
+  mode: SpatialValueMode,
+  report?: ForecastReport,
+): number {
+  const cs = cell.cell_series;
+  if (mode === 'peak' || !cs || !cs.precip_mm_h?.length) {
+    switch (layer) {
+      case 'risk':
+        return cell.overall_score;
+      case 'precip':
+        return mode === 'peak' ? cell.forecast_precip_total_mm : cell.max_precip_1h_mm;
+      case 'runoff':
+        return cell.colm_runoff_peak_mm_h;
+      case 'soil_sat':
+        return cell.soil_sat_peak_pct;
+      case 'discharge':
+        return cell.routed_discharge_peak_m3s ?? 0;
+      case 'fos':
+        return cell.slope_fos_min ?? 3.5;
+      case 'temp':
+        return cs?.temp_c?.length ? Math.max(...cs.temp_c) : (report?.summary.temp_max_c ?? 15);
+      case 'wind':
+        return cs?.wind_ms?.length ? Math.max(...cs.wind_ms) : (report?.summary.wind_max_ms ?? 3);
+      case 'snow':
+        return cell.colm_scv_peak_mm;
+    }
+  }
+
+  const maxIdx = Math.max(0, cs.precip_mm_h.length - 1);
+  const idx = Math.max(0, Math.min(Math.round(hourIdx), maxIdx));
+  const p = cs.precip_mm_h[idx] ?? 0;
+  const r = cs.runoff_mm_h[idx] ?? 0;
+  const sat = cs.soil_sat_pct[idx] ?? 0;
+  const fos = cs.slope_fos?.[idx] ?? cell.slope_fos_min ?? null;
+  const scv = cs.colm_scv_mm?.[idx] ?? null;
+
+  switch (layer) {
+    case 'risk':
+      return stepRiskFromState(p, r, sat, fos, scv).score;
+    case 'precip':
+      return p;
+    case 'runoff':
+      return r;
+    case 'soil_sat':
+      return sat;
+    case 'discharge':
+      return cs.routed_discharge_m3s?.[idx] ?? cell.routed_discharge_peak_m3s ?? 0;
+    case 'fos':
+      return fos ?? 3.5;
+    case 'temp':
+      return cs.temp_c?.[idx] ?? report?.series.temp_c[idx] ?? 15;
+    case 'wind':
+      return cs.wind_ms?.[idx] ?? report?.series.wind_ms[idx] ?? 3;
+    case 'snow':
+      return scv ?? cell.colm_scv_peak_mm ?? 0;
+  }
+}
+
+export function formatLayerValue(layer: SpatialLayerId, value: number): string {
+  if (!Number.isFinite(value)) return '—';
+  switch (layer) {
+    case 'risk':
+      return `${value.toFixed(0)}`;
+    case 'precip':
+    case 'runoff':
+    case 'fos':
+    case 'wind':
+      return value.toFixed(1);
+    case 'discharge':
+      return value >= 100 ? value.toFixed(0) : value.toFixed(1);
+    case 'soil_sat':
+    case 'snow':
+      return value.toFixed(0);
+    case 'temp':
+      return value.toFixed(1);
+  }
+}
+
+export function layerColorScale(
+  layer: SpatialLayerId,
+  value: number,
+  mode: SpatialValueMode = 'instant',
+): string {
+  const v = Number.isFinite(value) ? value : 0;
+  if (layer === 'fos') {
+    if (v <= 1.05) return '#ef4444';
+    if (v <= 1.25) return '#f97316';
+    if (v <= 1.55) return '#eab308';
+    if (v <= 2.2) return '#22c55e';
+    return '#14b8a6';
+  }
+  if (layer === 'temp') {
+    if (v <= -10) return '#3b82f6';
+    if (v <= 0) return '#06b6d4';
+    if (v <= 12) return '#22c55e';
+    if (v <= 24) return '#eab308';
+    if (v <= 32) return '#f97316';
+    return '#ef4444';
+  }
+  if (layer === 'risk') {
+    if (v >= 70) return '#ef4444';
+    if (v >= 45) return '#f97316';
+    if (v >= 22) return '#eab308';
+    return '#10b981';
+  }
+
+  let t = 0;
+  switch (layer) {
+    case 'precip':
+      t = mode === 'peak' ? v / 120 : v / 20;
+      break;
+    case 'runoff':
+      t = v / 10;
+      break;
+    case 'soil_sat':
+      t = (v - 25) / 70;
+      break;
+    case 'discharge':
+      t = Math.log10(Math.max(1, v + 1)) / 3.2;
+      break;
+    case 'wind':
+      t = v / 18;
+      break;
+    case 'snow':
+      t = v / 120;
+      break;
+  }
+  const c = Math.max(0, Math.min(1, t));
+  if (c < 0.16) return '#1e3a5f';
+  if (c < 0.34) return '#0284c7';
+  if (c < 0.52) return '#10b981';
+  if (c < 0.7) return '#eab308';
+  if (c < 0.86) return '#f97316';
+  return '#ef4444';
+}
+
+export function getLayerLegendStops(
+  layer: SpatialLayerId,
+  en: boolean,
+  mode: SpatialValueMode = 'instant',
+): { label: string; color: string }[] {
+  if (layer === 'risk') {
+    return [
+      { label: en ? 'Normal <22' : '低 <22', color: '#10b981' },
+      { label: en ? 'Watch 22+' : '注意 22+', color: '#eab308' },
+      { label: en ? 'Warn 45+' : '预警 45+', color: '#f97316' },
+      { label: en ? 'Danger 70+' : '高危 70+', color: '#ef4444' },
+    ];
+  }
+  if (layer === 'fos') {
+    return [
+      { label: en ? 'Safe >2.2' : '稳定 >2.2', color: '#14b8a6' },
+      { label: '1.55', color: '#22c55e' },
+      { label: '1.25', color: '#eab308' },
+      { label: '<1.05', color: '#ef4444' },
+    ];
+  }
+  if (layer === 'temp') {
+    return [
+      { label: '≤-10°C', color: '#3b82f6' },
+      { label: '0°C', color: '#06b6d4' },
+      { label: '12°C', color: '#22c55e' },
+      { label: '24°C', color: '#eab308' },
+      { label: '>32°C', color: '#ef4444' },
+    ];
+  }
+  const presets: Record<string, string[]> = {
+    precip: mode === 'peak' ? ['0', '30', '60', '100', '120+mm'] : ['0', '2', '6', '12', '20+mm/h'],
+    runoff: ['0', '1', '3', '6', '10+mm/h'],
+    soil_sat: ['30', '50', '68', '82', '95+%'],
+    discharge: ['1', '10', '60', '300', '1500+m³/s'],
+    wind: ['0', '4', '8', '13', '18+m/s'],
+    snow: ['0', '20', '50', '85', '120+mm'],
+  };
+  const colors = ['#1e3a5f', '#0284c7', '#10b981', '#eab308', '#ef4444'];
+  const labels = presets[layer] ?? ['0', '25', '50', '75', '100'];
+  return labels.map((label, i) => ({ label, color: colors[i] ?? '#ef4444' }));
+}
+
+export function buildWindyStripColumns(
+  series: ForecastSeries,
+  summary: ForecastSummary,
+  maxCols = 42,
+): WindyStripColumn[] {
+  const n = series.time_iso.length;
+  if (n === 0) return [];
+  const t0 = Math.max(0, Math.min(summary.t0_index ?? 0, n - 1));
+  const runoffArr =
+    series.colm_rnof_mm_h?.length === n ? series.colm_rnof_mm_h : series.runoff_proxy_mm_h;
+  const satArr =
+    series.colm_soil_sat_pct?.length === n ? series.colm_soil_sat_pct : series.saturation_proxy_pct;
+
+  let peakPrecipIdx = t0;
+  let peakPrecipVal = -1;
+  let peakRunoffIdx = t0;
+  let peakRunoffVal = -1;
+  for (let i = 0; i < n; i++) {
+    const p = series.precip_mm_h[i] ?? 0;
+    if (p > peakPrecipVal) {
+      peakPrecipVal = p;
+      peakPrecipIdx = i;
+    }
+    const r = runoffArr[i] ?? 0;
+    if (r > peakRunoffVal) {
+      peakRunoffVal = r;
+      peakRunoffIdx = i;
+    }
+  }
+
+  const step = Math.max(1, Math.ceil(n / Math.max(12, maxCols)));
+  const idxSet = new Set<number>([0, t0, peakPrecipIdx, peakRunoffIdx, n - 1]);
+  for (let i = 0; i < n; i += step) {
+    idxSet.add(i);
+  }
+  const indices = Array.from(idxSet).sort((a, b) => a - b);
+
+  return indices.map((i) => {
+    const iso = series.time_iso[i] ?? '';
+    const temp = series.temp_c[i] ?? 0;
+    const p = series.precip_mm_h[i] ?? 0;
+    const r = runoffArr[i] ?? 0;
+    const sat = satArr[i] ?? 0;
+    const w = series.wind_ms[i] ?? 0;
+    const cloud = series.cloud_pct[i] ?? 0;
+    const q = series.routed_discharge_m3s?.[i];
+    const fos = series.min_slope_fos?.[i];
+    const scv = series.colm_scv_mm?.[i] ?? 0;
+
+    let icon: WindyWeatherIcon = 'clear';
+    if (p >= 0.4 && temp <= 1.0) icon = 'snow';
+    else if (p >= 12) icon = 'storm';
+    else if (p >= 4) icon = 'heavy_rain';
+    else if (p >= 0.3) icon = 'rain';
+    else if (cloud >= 70) icon = 'cloudy';
+    else if (cloud >= 30) icon = 'partly';
+
+    const { score, level } = stepRiskFromState(p, r, sat, Number.isFinite(fos) ? fos : null, scv);
+    const dayKey = iso.slice(5, 10) || 'Day';
+    const hourLabel = iso.slice(11, 16) || `${i}h`;
+    return {
+      hourIndex: i,
+      timeIso: iso,
+      dayKey,
+      hourLabel,
+      isT0: i === t0,
+      isPeak: i === peakPrecipIdx && peakPrecipVal > 0.2,
+      icon,
+      tempC: Math.round(temp * 10) / 10,
+      precipMmH: Math.round(p * 10) / 10,
+      runoffMmH: Math.round(r * 100) / 100,
+      soilSatPct: Math.round(sat),
+      windMs: Math.round(w * 10) / 10,
+      dischargeM3s: q != null && Number.isFinite(q) ? Math.round(q * 10) / 10 : null,
+      slopeFos: fos != null && Number.isFinite(fos) ? Math.round(fos * 100) / 100 : null,
+      riskLevel: level,
+      riskScore: score,
+    };
+  });
+}
+
+export function findNearestActiveCell(
+  regional: RegionalSummary,
+  lat: number,
+  lon: number,
+): { cell: RegionalCellSummary; withinCell: boolean } | null {
+  if (!regional.cells.length) return null;
+  let best = regional.cells[0];
+  let bestDist2 = Number.POSITIVE_INFINITY;
+  for (const c of regional.cells) {
+    const dLat = c.lat - lat;
+    const dLon = c.lon - lon;
+    const d2 = dLat * dLat + dLon * dLon;
+    if (d2 < bestDist2) {
+      bestDist2 = d2;
+      best = c;
+    }
+  }
+  const half = Math.max(0.05, regional.step_deg * 0.58);
+  const withinCell = Math.abs(best.lat - lat) <= half && Math.abs(best.lon - lon) <= half;
+  return { cell: best, withinCell };
+}
+
+export function findOutletCell(regional: RegionalSummary): RegionalCellSummary | null {
+  if (!regional.cells.length) return null;
+  if (regional.outlet_lat != null && regional.outlet_lon != null) {
+    const match = findNearestActiveCell(regional, regional.outlet_lat, regional.outlet_lon);
+    if (match) return match.cell;
+  }
+  return [...regional.cells].sort(
+    (a, b) => (b.drainage_area_km2 ?? 0) - (a.drainage_area_km2 ?? 0),
+  )[0];
 }

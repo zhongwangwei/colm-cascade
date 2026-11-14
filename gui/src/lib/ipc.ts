@@ -12,7 +12,7 @@ declare global {
     __TAURI__?: Tauri;
   }
 }
-export const hasBackend = () => !!window.__TAURI__?.core?.invoke;
+export const hasBackend = () => typeof window !== 'undefined' && !!window.__TAURI__?.core?.invoke;
 /**
  * Bound one startup/background call so a backend that never answers becomes a reported failure
  * instead of leaving the window busy forever (GUI 审查 2026-10-22 P1-3).
@@ -129,6 +129,7 @@ export type AppEvent =
   | 'bench://log'
   | 'assistant://event'
   | 'remote-create://progress'
+  | 'forecast://progress'
   | 'colm-about'
   | 'app://close-requested';
 export async function listen<T = unknown>(

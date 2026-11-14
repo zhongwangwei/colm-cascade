@@ -1052,12 +1052,56 @@ export const commandContract = {
     "hydroCoupled": {
       "required": false,
       "rust_type": "Option<bool>"
+    },
+    "runModel": {
+      "required": false,
+      "rust_type": "Option<bool>"
     }
   },
   "import_forecast_watershed": {
     "path": {
       "required": true,
       "rust_type": "String"
+    }
+  },
+  "forecast_runs_list": {
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    }
+  },
+  "forecast_run_get": {
+    "id": {
+      "required": true,
+      "rust_type": "String"
+    },
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    }
+  },
+  "forecast_run_save": {
+    "payloadJson": {
+      "required": true,
+      "rust_type": "String"
+    },
+    "id": {
+      "required": false,
+      "rust_type": "Option<String>"
+    },
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    }
+  },
+  "forecast_run_delete": {
+    "id": {
+      "required": true,
+      "rust_type": "String"
+    },
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
     }
   },
   "history_list": {
@@ -2256,6 +2300,7 @@ export const commandContract = {
     }
   },
   "cancel_preparation": {},
+  "cancel_forecast": {},
   "history_replay_cancel": {},
   "list_kernels": {},
   "run_case": {

@@ -939,6 +939,7 @@ fn forecast_source_spatial_slug(source_id: &str) -> &str {
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_forecast_analysis(
+    app: tauri::AppHandle,
     dst: String,
     site_name: String,
     latitude: f64,
@@ -956,6 +957,7 @@ pub async fn run_forecast_analysis(
     polygon: Option<Vec<Vec<f64>>>,
     grid_step_deg: Option<f64>,
     hydro_coupled: Option<bool>,
+    run_model: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let src_id = source_id.unwrap_or_else(|| "ecmwf_ifs025".to_string());
     let past = past_days.unwrap_or(5);
@@ -1071,8 +1073,6 @@ pub async fn run_forecast_analysis(
         src_id,
         "--source-label".into(),
         source_label.unwrap_or_else(|| "ECMWF IFS 0.25° (Open-Meteo)".to_string()),
-        "--run-model".into(),
-        "1".into(),
         "--case-dir".into(),
         case_dir.display().to_string(),
         "--landtype".into(),
@@ -1081,9 +1081,15 @@ pub async fn run_forecast_analysis(
         init_mode.unwrap_or_else(|| "warm_spinup".to_string()),
         "--spatial-mode".into(),
         mode_str.clone(),
+        "--progress-stderr".into(),
+        "1".into(),
         "--json".into(),
         "1".into(),
     ];
+    if run_model.unwrap_or(true) {
+        args.push("--run-model".into());
+        args.push("1".into());
+    }
     if let Some(b) = bbox {
         if b.len() == 4 {
             args.push("--bbox".into());
@@ -1133,7 +1139,7 @@ pub async fn run_forecast_analysis(
         args.push("1".into());
     }
 
-    let json = crate::sidecar::capture_preparation_async(args)
+    let json = crate::sidecar::capture_forecast_async(app, args)
         .await
         .map_err(|error| format!("实时预报拉取与 CoLM-rs 运行异常：{error}"))?;
     serde_json::from_str(&json)
@@ -1144,7 +1150,7 @@ pub async fn run_forecast_analysis(
 pub async fn import_forecast_watershed(path: String) -> Result<serde_json::Value, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        return Err("请选择有效的流域边界文件（.shp / .geojson / .json）。".into());
+        return Err("请选择有效的流域边界文件（.shp / .geojson / .json / .zip）。".into());
     }
     let args = vec![
         "forecast-parse-boundary".into(),
@@ -1159,4 +1165,83 @@ pub async fn import_forecast_watershed(path: String) -> Result<serde_json::Value
         .map_err(|error| format!("流域边界解析失败：{error}"))?;
     serde_json::from_str(&json)
         .map_err(|error| format!("colm-cli forecast-parse-boundary 输出解析失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn forecast_runs_list(runs_dir: Option<String>) -> Result<serde_json::Value, String> {
+    let mut args = vec!["forecast-runs-list".to_string()];
+    if let Some(dir) = runs_dir.filter(|s| !s.trim().is_empty()) {
+        args.push("--runs-dir".into());
+        args.push(dir);
+    }
+    let json = crate::sidecar::capture_preparation_async(args)
+        .await
+        .map_err(|error| format!("读取预报历史列表失败：{error}"))?;
+    serde_json::from_str(&json).map_err(|error| format!("预报历史列表 JSON 解析失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn forecast_run_get(
+    id: String,
+    runs_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mut args = vec!["forecast-run-get".to_string(), id];
+    if let Some(dir) = runs_dir.filter(|s| !s.trim().is_empty()) {
+        args.push("--runs-dir".into());
+        args.push(dir);
+    }
+    let json = crate::sidecar::capture_preparation_async(args)
+        .await
+        .map_err(|error| format!("读取预报记录详情失败：{error}"))?;
+    serde_json::from_str(&json).map_err(|error| format!("预报记录详情 JSON 解析失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn forecast_run_save(
+    payload_json: String,
+    id: Option<String>,
+    runs_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "colm_forecast_save_{}_{nanos}.json",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, payload_json.as_bytes())
+        .map_err(|error| format!("写入临时预报归档文件失败：{error}"))?;
+    let mut args = vec![
+        "forecast-run-save".to_string(),
+        tmp_path.display().to_string(),
+    ];
+    if let Some(run_id) = id.filter(|s| !s.trim().is_empty()) {
+        args.push("--id".into());
+        args.push(run_id);
+    }
+    if let Some(dir) = runs_dir.filter(|s| !s.trim().is_empty()) {
+        args.push("--runs-dir".into());
+        args.push(dir);
+    }
+    let res = crate::sidecar::capture_preparation_async(args).await;
+    let _ = std::fs::remove_file(&tmp_path);
+    let json = res.map_err(|error| format!("保存预报记录失败：{error}"))?;
+    serde_json::from_str(&json).map_err(|error| format!("保存预报记录返回 JSON 解析失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn forecast_run_delete(
+    id: String,
+    runs_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mut args = vec!["forecast-run-delete".to_string(), id];
+    if let Some(dir) = runs_dir.filter(|s| !s.trim().is_empty()) {
+        args.push("--runs-dir".into());
+        args.push(dir);
+    }
+    let json = crate::sidecar::capture_preparation_async(args)
+        .await
+        .map_err(|error| format!("删除预报记录失败：{error}"))?;
+    serde_json::from_str(&json).map_err(|error| format!("删除预报记录返回 JSON 解析失败：{error}"))
 }

@@ -1326,7 +1326,39 @@ pub fn build_regional_forecast_report_with_options(
         } else {
             Vec::new()
         };
+        let cell_fos_series: Vec<f64> = if let Some(ref sol) = hydro_sol {
+            let raw_slope = sol.slopes_deg[flat_idx];
+            cell_sat_series
+                .iter()
+                .map(|&sat| {
+                    round2(crate::hydro_routing::compute_infinite_slope_fos(
+                        raw_slope, sat,
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
+        let mut cell_hazards = cell_report.hazards.clone();
+        if hydro_sol.is_some() {
+            if let Some(flood_h) = cell_hazards.iter_mut().find(|h| h.id == "flood") {
+                flood_h.score = round1(flood_score);
+                let lvl = level_from_score(flood_h.score);
+                if risk_rank(lvl) > risk_rank(&flood_h.level) {
+                    flood_h.level = lvl.to_string();
+                }
+            }
+            if let Some(slide_h) = cell_hazards.iter_mut().find(|h| h.id == "landslide") {
+                slide_h.score = round1(landslide_score);
+                let lvl = level_from_score(slide_h.score);
+                if risk_rank(lvl) > risk_rank(&slide_h.level) {
+                    slide_h.level = lvl.to_string();
+                }
+            }
+        }
+
+        let cell_series_src = cell_report.series;
         cell_summaries.push(RegionalCellSummary {
             iy,
             ix,
@@ -1356,11 +1388,40 @@ pub fn build_regional_forecast_report_with_options(
             ensemble_precip_p90_mm: hourly.total_precip_quantiles_mm.map(|v| round1(v.2)),
             prob_24h_ge25_pct: hourly.prob_24h_ge25_pct.map(round1),
             prob_24h_ge50_pct: hourly.prob_24h_ge50_pct.map(round1),
+            landtype: cell_report.summary.colm_landtype,
+            hazards: cell_hazards,
             cell_series: Some(RegionalCellSeries {
-                precip_mm_h: cell_report.series.precip_mm_h,
+                precip_mm_h: cell_series_src.precip_mm_h,
                 runoff_mm_h: cell_runoff_series,
                 soil_sat_pct: cell_sat_series,
                 routed_discharge_m3s: cell_routed_series,
+                temp_c: cell_series_src.temp_c,
+                dewpoint_c: cell_series_src.dewpoint_c,
+                rh_pct: cell_series_src.rh_pct,
+                wind_ms: cell_series_src.wind_ms,
+                psurf_hpa: cell_series_src.psurf_hpa,
+                sw_down_w_m2: cell_series_src.sw_down_w_m2,
+                lw_down_w_m2: cell_series_src.lw_down_w_m2,
+                cloud_pct: cell_series_src.cloud_pct,
+                api_mm: cell_series_src.api_mm,
+                colm_rsur_mm_h: cell_series_src.colm_rsur_mm_h,
+                colm_rsub_mm_h: cell_series_src.colm_rsub_mm_h,
+                colm_qinfl_mm_h: cell_series_src.colm_qinfl_mm_h,
+                colm_h2osoi_surf_m3m3: cell_series_src.colm_h2osoi_surf_m3m3,
+                colm_h2osoi_root_m3m3: cell_series_src.colm_h2osoi_root_m3m3,
+                colm_scv_mm: cell_series_src.colm_scv_mm,
+                colm_snowdp_m: cell_series_src.colm_snowdp_m,
+                colm_t_grnd_c: cell_series_src.colm_t_grnd_c,
+                colm_lfevpa_w_m2: cell_series_src.colm_lfevpa_w_m2,
+                colm_fsena_w_m2: cell_series_src.colm_fsena_w_m2,
+                colm_rnet_w_m2: cell_series_src.colm_rnet_w_m2,
+                colm_etr_mm_h: cell_series_src.colm_etr_mm_h,
+                slope_fos: cell_fos_series,
+                precip_p10_mm_h: cell_series_src.precip_p10_mm_h,
+                precip_p50_mm_h: cell_series_src.precip_p50_mm_h,
+                precip_p90_mm_h: cell_series_src.precip_p90_mm_h,
+                precip_prob_ge3_pct: cell_series_src.precip_prob_ge3_pct,
+                precip_prob_ge10_pct: cell_series_src.precip_prob_ge10_pct,
             }),
         });
     }
@@ -1837,5 +1898,14 @@ mod tests {
         assert_eq!(reg_report.summary.ensemble_member_count, Some(3));
         let reg = reg_report.regional.unwrap();
         assert!((reg.max_prob_24h_ge25_pct.unwrap() - 66.7).abs() < 1e-6);
+        let first_cell = &reg.cells[0];
+        assert_eq!(first_cell.hazards.len(), 4);
+        let cs = first_cell.cell_series.as_ref().unwrap();
+        assert_eq!(cs.temp_c.len(), 3);
+        assert_eq!(cs.rh_pct.len(), 3);
+        assert_eq!(cs.wind_ms.len(), 3);
+        assert_eq!(cs.api_mm.len(), 3);
+        assert_eq!(cs.precip_p10_mm_h.len(), 3);
+        assert_eq!(cs.precip_p90_mm_h.len(), 3);
     }
 }

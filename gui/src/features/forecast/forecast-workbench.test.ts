@@ -1,0 +1,433 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { AppProvider } from '../../lib/app-state';
+import ForecastFlow from './ForecastFlow';
+import ForecastMapCanvas from './ForecastMapCanvas';
+import ForecastSpotDrawer from './ForecastSpotDrawer';
+import { buildForecastApiUrl, detectForecastRuntime } from './forecast-api';
+import {
+  buildCellSpotSeries,
+  buildWindyStripColumns,
+  DEFAULT_FORECAST_CONFIG,
+  findNearestActiveCell,
+  findOutletCell,
+  regionalCellValueAtHour,
+  type ForecastReport,
+  type RegionalCellSummary,
+} from './forecast-model';
+
+function makeSyntheticRegionalReport(): {
+  report: ForecastReport;
+  upstreamCell: RegionalCellSummary;
+  outletCell: RegionalCellSummary;
+} {
+  const hours = 10;
+  const t0Index = 3;
+  const baseEpoch = 1794614400; // 2026-11-14T00:00:00Z
+  const timeIso = Array.from({ length: hours }, (_, i) => {
+    const dt = new Date((baseEpoch + i * 3600) * 1000);
+    return dt.toISOString().slice(0, 19) + 'Z';
+  });
+  const epochS = timeIso.map((_, i) => baseEpoch + i * 3600);
+
+  const upstreamCell: RegionalCellSummary = {
+    iy: 0,
+    ix: 0,
+    lat: 29.25,
+    lon: 115.75,
+    elevation_m: 840,
+    slope_deg: 24.5,
+    landtype: 4,
+    forecast_precip_total_mm: 52.4,
+    max_precip_1h_mm: 16.2,
+    colm_runoff_total_mm: 30.6,
+    soil_sat_peak_pct: 91.5,
+    colm_runoff_peak_mm_h: 9.4,
+    colm_scv_peak_mm: 12,
+    routed_discharge_peak_m3s: 42.0,
+    slope_fos_min: 1.18,
+    flow_to_iy: 0,
+    flow_to_ix: 1,
+    drainage_area_km2: 600,
+    overall_level: 'danger',
+    overall_score: 88,
+    flood_score: 68,
+    landslide_score: 88,
+    snowmelt_score: 18,
+    drought_score: 5,
+    cell_series: {
+      precip_mm_h: [0.5, 1.0, 2.0, 6.0, 16.2, 12.0, 8.0, 4.2, 2.0, 0.5],
+      temp_c: [11, 10.5, 10, 9.8, 9.5, 9.2, 9.4, 9.9, 10.4, 10.8],
+      dewpoint_c: [9, 9, 9.2, 9.1, 9.0, 8.9, 8.9, 8.8, 8.7, 8.6],
+      rh_pct: [88, 90, 94, 96, 98, 97, 96, 92, 88, 85],
+      psurf_hpa: Array(hours).fill(920),
+      wind_ms: [2.1, 2.5, 3.0, 4.2, 6.8, 5.4, 4.0, 3.1, 2.5, 2.0],
+      sw_down_w_m2: Array(hours).fill(110),
+      lw_down_w_m2: Array(hours).fill(310),
+      cloud_pct: Array(hours).fill(92),
+      api_mm: [18, 19, 21, 27, 43, 52, 56, 54, 49, 44],
+      runoff_mm_h: [0.4, 0.5, 1.1, 3.2, 9.4, 7.6, 4.5, 2.1, 1.0, 0.6],
+      soil_sat_pct: [65, 67, 70, 78, 91.5, 90.2, 86.0, 81.0, 77.0, 74.0],
+      colm_rsur_mm_h: [0.3, 0.4, 0.9, 2.7, 8.1, 6.4, 3.6, 1.5, 0.7, 0.4],
+      colm_rsub_mm_h: [0.1, 0.1, 0.2, 0.5, 1.3, 1.2, 0.9, 0.6, 0.3, 0.2],
+      colm_qinfl_mm_h: [0.2, 0.6, 1.1, 3.3, 8.1, 5.6, 4.4, 2.7, 1.3, 0.1],
+      colm_h2osoi_surf_m3m3: [0.28, 0.29, 0.31, 0.36, 0.43, 0.42, 0.39, 0.35, 0.33, 0.31],
+      colm_h2osoi_root_m3m3: Array(hours).fill(0.32),
+      colm_scv_mm: [12, 12, 11, 10, 6, 3, 1, 0, 0, 0],
+      colm_snowdp_m: [0.05, 0.05, 0.04, 0.04, 0.02, 0.01, 0.005, 0, 0, 0],
+      colm_t_grnd_c: [10.5, 10.2, 9.8, 9.5, 9.1, 9.0, 9.2, 9.6, 10.0, 10.4],
+      colm_lfevpa_w_m2: Array(hours).fill(18),
+      colm_fsena_w_m2: Array(hours).fill(-12),
+      colm_rnet_w_m2: Array(hours).fill(45),
+      colm_etr_mm_h: Array(hours).fill(0.03),
+      routed_discharge_m3s: [3.2, 3.8, 5.5, 12.0, 42.0, 38.5, 24.0, 14.2, 8.1, 5.3],
+      slope_fos: [1.65, 1.61, 1.54, 1.36, 1.18, 1.21, 1.29, 1.39, 1.46, 1.52],
+      precip_p10_mm_h: [0.2, 0.5, 1.1, 3.5, 11.0, 8.5, 5.1, 2.1, 1.0, 0.2],
+      precip_p50_mm_h: [0.5, 1.0, 2.0, 6.0, 16.0, 12.0, 8.0, 4.0, 2.0, 0.5],
+      precip_p90_mm_h: [0.9, 1.8, 3.2, 9.5, 22.4, 17.8, 12.2, 7.1, 3.5, 1.0],
+      precip_prob_ge3_pct: [10, 15, 25, 65, 95, 88, 70, 40, 20, 10],
+      precip_prob_ge10_pct: [0, 0, 5, 25, 78, 58, 32, 10, 0, 0],
+    },
+  };
+
+  const outletCell: RegionalCellSummary = {
+    iy: 0,
+    ix: 1,
+    lat: 29.25,
+    lon: 116.0,
+    elevation_m: 145,
+    slope_deg: 6.0,
+    landtype: 12,
+    forecast_precip_total_mm: 39.5,
+    max_precip_1h_mm: 11.4,
+    colm_runoff_total_mm: 21.1,
+    soil_sat_peak_pct: 84.0,
+    colm_runoff_peak_mm_h: 6.1,
+    colm_scv_peak_mm: 0,
+    routed_discharge_peak_m3s: 165.0,
+    slope_fos_min: 1.72,
+    flow_to_iy: null,
+    flow_to_ix: null,
+    drainage_area_km2: 1200,
+    overall_level: 'warning',
+    overall_score: 72,
+    flood_score: 76,
+    landslide_score: 38,
+    snowmelt_score: 0,
+    drought_score: 5,
+    cell_series: {
+      precip_mm_h: [0.2, 0.8, 1.5, 4.5, 11.4, 9.2, 6.1, 3.5, 1.8, 0.5],
+      temp_c: [14, 13.8, 13.5, 13.2, 13.0, 12.8, 12.9, 13.3, 13.7, 14.0],
+      dewpoint_c: [],
+      rh_pct: [],
+      psurf_hpa: [],
+      wind_ms: [],
+      sw_down_w_m2: [],
+      lw_down_w_m2: [],
+      cloud_pct: [],
+      api_mm: [],
+      runoff_mm_h: [0.2, 0.3, 0.8, 2.0, 6.1, 5.2, 3.4, 1.8, 0.9, 0.4],
+      soil_sat_pct: [60, 62, 66, 74, 84, 82, 79, 75, 72, 70],
+      routed_discharge_m3s: [18.0, 21.0, 29.0, 65.0, 140.0, 165.0, 120.0, 82.0, 48.0, 31.0],
+      slope_fos: [2.1, 2.05, 1.98, 1.85, 1.72, 1.74, 1.8, 1.88, 1.94, 2.0],
+    },
+  };
+
+  const report: ForecastReport = {
+    site_name: 'CN-Pyl-Basin',
+    source_id: 'open_meteo_gfs_ifs',
+    source_label: 'Open-Meteo GFS/IFS',
+    latitude: 29.25,
+    longitude: 115.875,
+    past_days: 1,
+    forecast_days: 3,
+    generated_at_iso: '2026-11-14T03:00:00Z',
+    forcing_nc_path: '/tmp/CN-Pyl-Basin_forcing.nc',
+    summary: {
+      t0_index: t0Index,
+      t0_time: timeIso[t0Index],
+      t0_epoch_s: epochS[t0Index],
+      past_hours: 3,
+      forecast_hours: 7,
+      past_precip_total_mm: 3.5,
+      forecast_precip_total_mm: 52.4,
+      max_precip_1h_mm: 16.2,
+      max_precip_1h_time: timeIso[4],
+      max_precip_24h_mm: 48.0,
+      max_precip_24h_time: timeIso[6],
+      temp_min_c: 9.2,
+      temp_max_c: 14.0,
+      wind_max_ms: 6.8,
+      api_at_t0_mm: 24.0,
+      api_peak_forecast_mm: 56.0,
+      saturation_peak_pct: 91.5,
+      zero_crossings_forecast: 0,
+      max_dry_spell_hours: 0,
+      rainy_hours_forecast: 7,
+      mean_sw_down_w_m2: 110,
+      mean_lw_down_w_m2: 310,
+      colm_executed: true,
+      colm_case_dir: '/tmp/colm_case',
+      colm_runtime_ms: 420,
+      colm_landtype: 4,
+      colm_runoff_total_mm: 28.1,
+      colm_runoff_peak_mm_h: 9.4,
+      colm_soil_sat_peak_pct: 91.5,
+      colm_scv_peak_mm: 12,
+      hydro_coupled: true,
+      routed_discharge_peak_m3s: 165.0,
+      min_slope_fos: 1.18,
+    },
+    hazards: [
+      {
+        id: 'flood',
+        level: 'warning',
+        score: 76,
+        peak_value: 165.0,
+        unit: 'm³/s',
+        peak_time: timeIso[5],
+        detail_zh: '流域出口峰值流量 165.0 m³/s',
+        detail_en: 'Outlet peak routed discharge 165.0 m³/s',
+      },
+      {
+        id: 'landslide',
+        level: 'danger',
+        score: 88,
+        peak_value: 1.18,
+        unit: 'FoS',
+        peak_time: timeIso[4],
+        detail_zh: '上游陡坡最小稳定系数 1.18',
+        detail_en: 'Minimum slope FoS 1.18',
+      },
+      {
+        id: 'snowmelt',
+        level: 'normal',
+        score: 18,
+        peak_value: 12,
+        unit: 'mm',
+        peak_time: timeIso[0],
+        detail_zh: '高海拔微量积雪融化',
+        detail_en: 'Minor high-elevation snowmelt',
+      },
+      {
+        id: 'drought',
+        level: 'normal',
+        score: 5,
+        peak_value: 91.5,
+        unit: '%',
+        peak_time: timeIso[4],
+        detail_zh: '墒情充足，无干旱风险',
+        detail_en: 'No drought risk',
+      },
+    ],
+    risk_windows: [
+      {
+        hazard_id: 'landslide',
+        level: 'danger',
+        start_time: timeIso[4],
+        end_time: timeIso[6],
+        peak_value: 1.18,
+        unit: 'FoS',
+        summary_zh: '强降水期边坡失稳高风险',
+        summary_en: 'Peak landslide instability window',
+      },
+    ],
+    series: {
+      time_iso: timeIso,
+      epoch_s: epochS,
+      temp_c: [12, 11.8, 11.5, 11.2, 11.0, 10.9, 11.1, 11.5, 12.0, 12.3],
+      dewpoint_c: Array(hours).fill(10),
+      rh_pct: Array(hours).fill(90),
+      qair_g_kg: Array(hours).fill(7.5),
+      psurf_hpa: Array(hours).fill(960),
+      precip_mm_h: [0.4, 0.9, 1.8, 5.2, 13.8, 10.6, 7.0, 3.8, 1.9, 0.5],
+      forecast_cum_precip_mm: [0, 0, 0, 5.2, 19.0, 29.6, 36.6, 40.4, 42.3, 42.8],
+      wind_ms: [2, 2.2, 2.5, 3.5, 5.2, 4.4, 3.5, 2.8, 2.2, 1.9],
+      sw_down_w_m2: Array(hours).fill(120),
+      lw_down_w_m2: Array(hours).fill(315),
+      cloud_pct: Array(hours).fill(88),
+      api_mm: [15, 16, 18, 23, 36, 44, 48, 45, 41, 37],
+      saturation_proxy_pct: [62, 64, 68, 76, 88, 86, 82, 78, 74, 72],
+      runoff_proxy_mm_h: [0.3, 0.4, 0.9, 2.6, 7.8, 6.4, 4.0, 1.9, 1.0, 0.5],
+      colm_rsur_mm_h: [0.2, 0.3, 0.7, 2.1, 6.6, 5.3, 3.2, 1.4, 0.7, 0.3],
+      colm_rsub_mm_h: [0.1, 0.1, 0.2, 0.5, 1.2, 1.1, 0.8, 0.5, 0.3, 0.2],
+      colm_rnof_mm_h: [0.3, 0.4, 0.9, 2.6, 7.8, 6.4, 4.0, 1.9, 1.0, 0.5],
+      colm_qinfl_mm_h: Array(hours).fill(2.5),
+      colm_h2osoi_surf_m3m3: Array(hours).fill(0.35),
+      colm_h2osoi_root_m3m3: Array(hours).fill(0.33),
+      colm_soil_sat_pct: [62, 64, 68, 76, 88, 86, 82, 78, 74, 72],
+      colm_scv_mm: [8, 8, 7, 6, 4, 2, 1, 0, 0, 0],
+      colm_snowdp_m: Array(hours).fill(0.02),
+      colm_t_grnd_c: Array(hours).fill(11),
+      colm_lfevpa_w_m2: Array(hours).fill(20),
+      colm_fsena_w_m2: Array(hours).fill(-10),
+      colm_rnet_w_m2: Array(hours).fill(50),
+      colm_etr_mm_h: Array(hours).fill(0.04),
+      routed_discharge_m3s: [18, 21, 29, 65, 140, 165, 120, 82, 48, 31],
+      min_slope_fos: [1.65, 1.61, 1.54, 1.36, 1.18, 1.21, 1.29, 1.39, 1.46, 1.52],
+    },
+    regional: {
+      spatial_mode: 'watershed',
+      bbox: [29.0, 115.6, 29.5, 116.2],
+      step_deg: 0.25,
+      ny: 1,
+      nx: 2,
+      active_cells: 2,
+      area_km2: 1200,
+      area_at_risk_pct: 100,
+      hotspot_lat: 29.25,
+      hotspot_lon: 115.75,
+      hotspot_level: 'danger',
+      hotspot_score: 88,
+      polygon: [
+        [29.05, 115.65],
+        [29.05, 116.15],
+        [29.45, 116.15],
+        [29.45, 115.65],
+      ],
+      hydro_coupled: true,
+      outlet_lat: 29.25,
+      outlet_lon: 116.0,
+      outlet_discharge_peak_m3s: 165.0,
+      min_slope_fos: 1.18,
+      cells: [upstreamCell, outletCell],
+    },
+  };
+
+  return { report, upstreamCell, outletCell };
+}
+
+test('buildCellSpotSeries maps CoLM-rs, CoLM-Hydro and ensemble fields with clean fallbacks', () => {
+  const { report, upstreamCell, outletCell } = makeSyntheticRegionalReport();
+
+  const fullSpot = buildCellSpotSeries(report, upstreamCell);
+  assert.equal(fullSpot.precip_mm_h[4], 16.2);
+  assert.equal(fullSpot.colm_rnof_mm_h?.[4], 9.4);
+  assert.equal(fullSpot.colm_rsur_mm_h?.[4], 8.1);
+  assert.equal(fullSpot.colm_soil_sat_pct?.[4], 91.5);
+  assert.equal(fullSpot.routed_discharge_m3s?.[4], 42.0);
+  assert.equal(fullSpot.min_slope_fos?.[4], 1.18);
+  assert.equal(fullSpot.precip_p90_mm_h?.[4], 22.4);
+  assert.equal(fullSpot.precip_prob_ge10_pct?.[4], 78);
+
+  // Outlet cell leaves meteo optionals empty — should cleanly inherit domain meteo fallback
+  const fallbackSpot = buildCellSpotSeries(report, outletCell);
+  assert.equal(fallbackSpot.precip_mm_h[4], 11.4);
+  assert.equal(fallbackSpot.routed_discharge_m3s?.[5], 165.0);
+  assert.equal(fallbackSpot.rh_pct.length, report.series.time_iso.length);
+  assert.equal(fallbackSpot.wind_ms[4], report.series.wind_ms[4]);
+});
+
+test('regionalCellValueAtHour handles instant vs peak across all physical layers', () => {
+  const { report, upstreamCell } = makeSyntheticRegionalReport();
+
+  assert.equal(regionalCellValueAtHour(upstreamCell, 'precip', 4, 'instant', report), 16.2);
+  assert.equal(regionalCellValueAtHour(upstreamCell, 'precip', 0, 'peak', report), 52.4);
+  assert.equal(regionalCellValueAtHour(upstreamCell, 'runoff', 4, 'instant', report), 9.4);
+  assert.equal(regionalCellValueAtHour(upstreamCell, 'runoff', 0, 'peak', report), 9.4);
+  assert.equal(regionalCellValueAtHour(upstreamCell, 'discharge', 4, 'instant', report), 42.0);
+  assert.equal(regionalCellValueAtHour(upstreamCell, 'soil_sat', 4, 'instant', report), 91.5);
+  assert.equal(regionalCellValueAtHour(upstreamCell, 'fos', 0, 'instant', report), 1.65);
+  assert.equal(regionalCellValueAtHour(upstreamCell, 'fos', 0, 'peak', report), 1.18);
+  assert.equal(regionalCellValueAtHour(upstreamCell, 'snow', 4, 'instant', report), 6);
+  assert.equal(regionalCellValueAtHour(upstreamCell, 'wind', 4, 'instant', report), 6.8);
+  assert.equal(regionalCellValueAtHour(upstreamCell, 'temp', 4, 'instant', report), 9.5);
+});
+
+test('buildWindyStripColumns includes T0 and peak precipitation columns with state flags', () => {
+  const { report, upstreamCell } = makeSyntheticRegionalReport();
+  const series = buildCellSpotSeries(report, upstreamCell);
+  const cols = buildWindyStripColumns(series, report.summary, 14);
+
+  assert.ok(cols.length > 0 && cols.length <= 14);
+  const t0Col = cols.find((c) => c.hourIndex === report.summary.t0_index);
+  assert.ok(t0Col?.isT0);
+  const peakPrecipCol = cols.find((c) => c.hourIndex === 4);
+  assert.ok(peakPrecipCol?.isPeak);
+  assert.equal(peakPrecipCol?.precipMmH, 16.2);
+  assert.equal(peakPrecipCol?.riskLevel, 'warning');
+  assert.ok(cols.some((c) => c.hourIndex < report.summary.t0_index));
+});
+
+test('findNearestActiveCell distinguishes inside grid clicks vs outside ad-hoc clicks, and findOutletCell resolves max Q', () => {
+  const { report, outletCell } = makeSyntheticRegionalReport();
+  const reg = report.regional!;
+
+  const hit = findNearestActiveCell(reg, 29.26, 115.76);
+  assert.ok(hit && hit.withinCell);
+  assert.equal(hit.cell.ix, 0);
+
+  const outside = findNearestActiveCell(reg, 35.0, 120.0);
+  assert.ok(outside && !outside.withinCell);
+
+  const outlet = findOutletCell(reg);
+  assert.ok(outlet);
+  assert.equal(outlet.ix, outletCell.ix);
+  assert.equal(outlet.routed_discharge_peak_m3s, 165.0);
+});
+
+test('forecast-api detects web runtime in Node and constructs query URLs', () => {
+  assert.equal(detectForecastRuntime(), 'web');
+  assert.equal(
+    buildForecastApiUrl('/api/forecast/runs/r1/download/forcing', { v: '1' }),
+    '/api/forecast/runs/r1/download/forcing?v=1',
+  );
+});
+
+test('Node SSR renders ForecastMapCanvas, ForecastSpotDrawer, and ForecastFlow without browser globals', () => {
+  const { report, upstreamCell } = makeSyntheticRegionalReport();
+
+  const mapHtml = renderToStaticMarkup(
+    createElement(ForecastMapCanvas, {
+      en: false,
+      config: DEFAULT_FORECAST_CONFIG,
+      report,
+      activeLayer: 'discharge',
+      valueMode: 'instant',
+      activeHourIdx: 4,
+      playing: false,
+      selectedCellKey: '0,0',
+      adhocPoint: null,
+      basemap: 'dark',
+      onBasemapChange: () => {},
+      onLayerChange: () => {},
+      onValueModeChange: () => {},
+      onHourChange: () => {},
+      onTogglePlay: () => {},
+      onSelectCell: () => {},
+      onPickAdhocPoint: () => {},
+    }),
+  );
+  assert.match(mapHtml, /data-testid="map-cell-0-0"/);
+  assert.match(mapHtml, /data-testid="map-cell-0-1"/);
+  assert.match(mapHtml, /wf-spot-callout/);
+  assert.match(mapHtml, /wf-time-scrubber/);
+
+  const drawerHtml = renderToStaticMarkup(
+    createElement(ForecastSpotDrawer, {
+      en: false,
+      theme: 'dark',
+      report,
+      selectedCell: upstreamCell,
+      activeHourIdx: 4,
+      expanded: true,
+      onToggleExpanded: () => {},
+      onSelectCell: () => {},
+      onHourChange: () => {},
+    }),
+  );
+  assert.match(drawerHtml, /data-testid="forecast-spot-drawer"/);
+  assert.match(drawerHtml, /wf-windy-strip/);
+  assert.match(drawerHtml, /is-active">42<\/td>/);
+  assert.match(drawerHtml, /1\.18/);
+  assert.match(drawerHtml, /is-danger/);
+
+  const flowHtml = renderToStaticMarkup(
+    createElement(AppProvider, null, createElement(ForecastFlow, { onBackToSelect: () => {} })),
+  );
+  assert.match(flowHtml, /data-testid="forecast-workbench"/);
+  assert.match(flowHtml, /data-testid="forecast-runtime-pill"/);
+  assert.match(flowHtml, /Server Web/);
+});

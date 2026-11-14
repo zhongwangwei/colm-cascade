@@ -5,7 +5,7 @@
 <h1 align="center">CoLM Disaster</h1>
 
 <p align="center">
-  面向 CoLM202X 实时灾害预报与站点、区域及全球陆面模拟的跨平台桌面工作台<br>
+  面向 CoLM202X 实时灾害预报与站点、区域及全球陆面模拟的跨平台桌面与网页工作台<br>
   <strong>中文</strong> | <a href="README.en.md">English</a>
 </p>
 
@@ -23,7 +23,7 @@ CoLM Disaster 基于 CoLM202X，将**实时水文/滑坡灾害预报（Real-Time
 > **当前版本为 `0.3.0-beta.8` 测试版。** 功能仍在快速迭代，可能存在已知或未知缺陷。请保留原始数据与算例备份，正式科研或业务预警使用前务必独立核验结果。
 
 > [!IMPORTANT]
-> 支持**站点**与**空间**两类模拟，并提供「实时灾害预报」与「历史回报 / 陆面模拟」双模式入口。实时灾害预报覆盖气象起报源接入（ECMWF IFS ENS、Open-Meteo 等）、`CoLM-Hydro` / `SHALSTAB` / `TRIGRS` 水文滑坡耦合风险分析、区域 GIS 预警地图与多模式集合预报；陆面空间模拟覆盖流域、区域与 **0.1° 全球**范围，可用经纬度网格、非结构网格与流域网格，支持 **Linux 集群多节点**（`srun`/`mpiexec`）与块级 SPMD。
+> 支持**站点**与**空间**两类模拟，并提供「实时灾害预报」与「历史回报 / 陆面模拟」双模式入口。**实时灾害预报**现已升级为 **Windy 风格时空交互工作台**，可在**桌面端（Tauri）、IDE 预览（Vite Dev Proxy）与独立服务器网页端（`colm-cli forecast-serve`）**三端运行：支持气象起报源接入（ECMWF IFS ENS、Open-Meteo 等）、`CoLM-Hydro` / `SHALSTAB` / `TRIGRS` 水文滑坡耦合风险分析、`.geojson`/`.shp`/`.zip` 流域裁剪、地图格点点击透视（浮动摘要气泡、D8 上下游河道高亮、Windy 横向多要素时间条带、同步 `uPlot` 曲线与网格外坐标即点即算）。**历史回报 / 陆面模拟**继续在桌面工作台运行，覆盖流域、区域与 **0.1° 全球**范围，支持 **Linux 集群多节点**（`srun`/`mpiexec`）与块级 SPMD。
 
 ## 下载
 
@@ -189,11 +189,40 @@ cd gui
 cargo tauri dev
 ```
 
-`cargo tauri dev` 启动 Vite 开发服务和原生窗口；sidecar 暂存步骤编译配套 CLI、引擎与助手，并绑定源码/程序摘要。修改 Rust 源码后重新暂存，避免把旧程序当成新源码的执行结果。只打开浏览器预览没有原生模型和助手后端。
+`cargo tauri dev` 启动 Vite 开发服务和原生窗口；sidecar 暂存步骤编译配套 CLI、引擎与助手，并绑定源码/程序摘要。修改 Rust 源码后重新暂存，避免把旧程序当成新源码的执行结果。**历史回报 / AI 助手**需要原生 Tauri 后端；而**实时灾害预报**已实现全端打通，可通过下方 `colm-cli forecast-serve` 或 `cd gui && npm run dev` 直接在浏览器中完整运行。
 
 要使用构建后的前端而不运行 Vite，在 `gui/` 执行 `cargo tauri build --no-bundle`，再运行构建输出中的原生程序（默认 `src-tauri/target/release/colm-disaster-gui`，Windows 加 `.exe`）。此命令按配置重建前端；构建目录可随 Cargo 配置变化。
 
 启动日志报告 WebView 与后端连接、解析到的 `colm-cli` 路径和可用内核。启动后的模型、算例和助手入口与上面的工作台流程一致。
+
+### 启动实时灾害预报网页端（服务器部署 / IDE 预览）
+
+无需安装桌面端窗口框架，即可在服务器部署或在 IDE 中实时预览完整的 Windy 风格预报工作台：
+
+```bash
+# 方式 1：一键构建并启动独立网页服务（推荐服务器部署）
+COLM_FORECAST_BIND=0.0.0.0:8787 \
+COLM_FORECAST_RUNS_DIR=~/CoLM-cases/forecast \
+  ./scripts/serve-forecast-web.sh
+
+# 如已自行构建前端 gui/build 与 Rust 二进制，也可跳过构建直接启动（支持可选 Bearer Token 鉴权）：
+target/release/colm-cli forecast-serve \
+  --bind 0.0.0.0:8787 \
+  --web-dir gui/build \
+  --runs-dir ~/CoLM-cases/forecast \
+  --token "<your-secret-token>"
+
+# 方式 2：IDE / 本地前端热更新预览（Vite 自动拉起并代理 /api/forecast -> 127.0.0.1:18823）
+cd gui && npm run dev
+```
+
+- **Windy 风格交互工作台**：内置高清离线地理底图（并支持切换 Esri Dark/Topo 瓦片）、9 类逐时/极值空间图层与时间轴播放器（`TimeScrubber`）；点击任意格点自动弹出浮动气泡并高亮 D8 上下游汇流路径，底部同步展开多要素横向时间条带（`WindyTimeStrip`）与 4 组 `uPlot` 物理曲线（支持逐格点 CSV 导出）；点击网格外空白坐标可一键发起该经纬度的实时单点模拟。
+- **服务端 REST + SSE 接口（`/api/forecast/*`）**：
+  - `GET /api/forecast/status`、`GET /api/forecast/models`：查询引擎二进制、可用模型修订与鉴权要求。
+  - `POST /api/forecast/jobs`、`GET /api/forecast/jobs/:id`、`GET /api/forecast/jobs/:id/events`、`POST /api/forecast/jobs/:id/cancel`：提交后台异步起报作业，通过 SSE 推送 `--progress-stderr` 真实阶段进度与日志并支持取消；刷新或关闭网页后后台计算仍持续完成。
+  - `GET/POST/DELETE /api/forecast/runs`、`GET /api/forecast/runs/:id`、`GET /api/forecast/runs/:id/download/:kind`：基于 `--runs-dir`（`.store/index.json` + `<id>.json`）实现磁盘级起报历史持久化，并支持 NetCDF/JSON 产物下载。
+  - `POST /api/forecast/watershed`：直接上传并解析 `.geojson`、`.json`、`.shp` 或 Shapefile `.zip` 压缩包完成流域边界裁剪。
+  - 开启 `--token` 后，所有写操作与受保护接口均采用常量时间比较校验 `Authorization: Bearer <token>`（SSE 支持 `?token=` 查询参数）。
 
 ### 命令行工作流
 
@@ -237,20 +266,21 @@ cargo run -p colm-cli -- series /path/to/cases/site-name \
 ## 架构
 
 ```text
-React + TypeScript GUI (Vite)
-          │ Tauri IPC
-          ▼
-Rust window backend ──► colm-cli sidecar ──► mksrfdata-rs / mkinidata-rs / colm-rs
-          │                    │
-          ├── schema           ├── forcing / surface data
-          ├── namelist         ├── stage orchestration
-          └── history gates    └── metrics / time series
+React + TypeScript GUI (Vite / Server Web)
+     │                          │
+     │ Tauri IPC (Desktop)      │ HTTP + SSE (/api/forecast, Web & IDE)
+     ▼                          ▼
+Rust window backend ──► colm-cli (sidecar / forecast-serve) ──► mksrfdata-rs / mkinidata-rs / colm-rs
+                             │                                         │
+                             ├── schema / forcing / runs store         ├── stage orchestration
+                             └── namelist / history gates              └── colm-forecast & metrics
 ```
 
 | 模块 | 职责 |
 |---|---|
-| `gui/src` | React 页面、模型/算例上下文、图表与助手页面契约 |
+| `gui/src` | React 页面（含 `features/forecast` Windy 实时预报工作台）、模型/算例上下文、图表与助手页面契约 |
 | `gui/src-tauri` | Tauri 窗口、文件选择、IPC、批量任务与事件转发 |
+| `crates/colm-forecast` | 实时气象与集合预报拉取、区域/流域网格与 Shapefile/ZIP 裁剪、格点级 `CoLM-rs` 求解、D8 汇流、无限边坡 `FoS` 与多灾种风险诊断 |
 | `crates/colm-model` | 模型草稿、不可变修订、稀疏覆盖和运行副本 |
 | `crates/colm-history` | SQLite 操作台账、旧记录导入与证据引用 |
 | `crates/colm-cli` | GUI 与命令行共用的唯一编排入口 |

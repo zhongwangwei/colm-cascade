@@ -1413,7 +1413,7 @@ test('parseGeoJsonWatershed, formatRegionalGeoJson, Wizard watershed import butt
       onSwitchMode: () => {},
     }),
   );
-  assert.match(wizStep3, /导入边界 \(\.geojson\/\.shp\)/);
+  assert.match(wizStep3, /导入边界 \(\.geojson\/\.shp\/\.zip\)/);
 });
 
 test('ForecastStage watershed header consistency and traceCellHydroTopology upstream/downstream path highlighting', () => {

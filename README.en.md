@@ -5,7 +5,7 @@
 <h1 align="center">CoLM Disaster</h1>
 
 <p align="center">
-  A cross-platform desktop workbench for CoLM202X real-time disaster forecasting and site, regional, and global land-surface simulations<br>
+  A cross-platform desktop and web workbench for CoLM202X real-time disaster forecasting and site, regional, and global land-surface simulations<br>
   <a href="README.md">中文</a> | <strong>English</strong>
 </p>
 
@@ -23,7 +23,7 @@ Built on CoLM202X, CoLM Disaster integrates **Real-Time Hydrometeorological & La
 > **This is the `0.3.0-beta.8` prerelease.** Features are still changing quickly and there may be known or unknown defects. Keep backups of your original data and cases, and validate results independently before research or operational warning use.
 
 > [!IMPORTANT]
-> Both **site** and **spatial** simulations are supported alongside dual **Real-Time Disaster Forecast** and **Historical Hindcast / Land Modeling** workflows. Real-Time Disaster Forecast supports ensemble forecast ingest (ECMWF IFS ENS, Open-Meteo, etc.), `CoLM-Hydro` / `SHALSTAB` / `TRIGRS` coupled hydrological-landslide hazard assessment, regional GIS risk maps, and multi-model ensembles. Spatial land-surface simulations cover watershed, regional, and **0.1° global** extents with **Linux multi-node** (`srun`/`mpiexec`) block-level SPMD.
+> Both **site** and **spatial** simulations are supported alongside dual **Real-Time Disaster Forecast** and **Historical Hindcast / Land Modeling** workflows. **Real-Time Disaster Forecast** now features a **Windy-style spatial-temporal interactive workbench** runnable across **Desktop (Tauri)**, **IDE preview (Vite Dev Proxy)**, and **Standalone Server Web (`colm-cli forecast-serve`)**: it supports meteorological & ensemble ingest (ECMWF IFS ENS, Open-Meteo), `CoLM-Hydro` / `SHALSTAB` / `TRIGRS` coupled hydrological-landslide hazard assessment, `.geojson`/`.shp`/`.zip` watershed boundary cropping, and click-to-inspect grid cells (floating spot callout pins, D8 upstream/downstream channel highlights, horizontal multi-variable time-strips, synchronized `uPlot` curves, and outside-grid ad-hoc spot runs). **Historical Hindcast / Land Modeling** continues to run in the desktop workbench across watershed, regional, and **0.1° global** extents with **Linux multi-node** (`srun`/`mpiexec`) block-level SPMD.
 
 ## Download
 
@@ -189,11 +189,40 @@ cd gui
 cargo tauri dev
 ```
 
-`cargo tauri dev` starts the Vite server and native window. Staging builds the CLI, engines and assistant and binds their source/program hashes. Restage after Rust source changes so old binaries are not treated as results from new source. A browser preview has no native model or assistant backend.
+`cargo tauri dev` starts the Vite server and native window. Staging builds the CLI, engines and assistant and binds their source/program hashes. Restage after Rust source changes so old binaries are not treated as results from new source. **Historical Hindcast and the AI assistant** require the native Tauri backend, whereas **Real-Time Disaster Forecast** runs directly in any browser via `colm-cli forecast-serve` or `cd gui && npm run dev`.
 
 To use the built frontend without Vite, run `cargo tauri build --no-bundle` in `gui/`, then start the native program reported by the build (default `src-tauri/target/release/colm-disaster-gui`, with `.exe` on Windows). The configured command rebuilds the frontend; Cargo settings may change the output directory.
 
 The startup log reports the WebView/backend connection, resolved `colm-cli` path and available kernels. Model, case and assistant entry points follow the workbench workflow above.
+
+### Start the real-time forecast web workbench (server & IDE)
+
+Deploy the full Windy-style Real-Time Disaster Forecast workbench headless on a server or preview it live in your IDE without Tauri:
+
+```bash
+# Option 1: Build and start the standalone web server (recommended for servers)
+COLM_FORECAST_BIND=0.0.0.0:8787 \
+COLM_FORECAST_RUNS_DIR=~/CoLM-cases/forecast \
+  ./scripts/serve-forecast-web.sh
+
+# Or launch a prebuilt binary directly (supports optional Bearer token authentication):
+target/release/colm-cli forecast-serve \
+  --bind 0.0.0.0:8787 \
+  --web-dir gui/build \
+  --runs-dir ~/CoLM-cases/forecast \
+  --token "<your-secret-token>"
+
+# Option 2: IDE / local frontend HMR preview (Vite auto-spawns and proxies /api/forecast -> 127.0.0.1:18823)
+cd gui && npm run dev
+```
+
+- **Windy-style interactive workbench**: Includes built-in HD offline geographic basemaps (plus Esri Dark/Topo tiles), 9 hourly/peak spatial layers with an animated `TimeScrubber`, click-to-inspect grid cells (floating spot callouts + D8 upstream/downstream flow path highlighting + collapsible `WindyTimeStrip` table + 4 synchronized `uPlot` tabs + per-cell CSV export), and one-click ad-hoc point runs anywhere outside the grid.
+- **Server REST + SSE API (`/api/forecast/*`)**:
+  - `GET /api/forecast/status`, `GET /api/forecast/models`: inspect resolved engine binaries, frozen model revisions, and auth status.
+  - `POST /api/forecast/jobs`, `GET /api/forecast/jobs/:id`, `GET /api/forecast/jobs/:id/events`, `POST /api/forecast/jobs/:id/cancel`: submit asynchronous forecast jobs, stream live `--progress-stderr` stages/logs via SSE, and cancel in-flight jobs; jobs continue running on the server even if you close or reload the browser tab.
+  - `GET/POST/DELETE /api/forecast/runs`, `GET /api/forecast/runs/:id`, `GET /api/forecast/runs/:id/download/:kind`: persist forecast reports on disk under `--runs-dir` (`.store/index.json` + `<id>.json`) and download NetCDF/JSON outputs.
+  - `POST /api/forecast/watershed`: upload and parse `.geojson`, `.json`, `.shp`, or `.zip` Shapefile archives directly from the browser.
+  - When `--token` is set, protected endpoints verify `Authorization: Bearer <token>` (`?token=` for `EventSource`) using constant-time comparison.
 
 ### Command line
 
@@ -237,20 +266,21 @@ The `--kernel` folder supplies the compile-time configuration (site, lat-lon, un
 ## Architecture
 
 ```text
-React + TypeScript GUI (Vite)
-          │ Tauri IPC
-          ▼
-Rust window backend ──► colm-cli sidecar ──► mksrfdata-rs / mkinidata-rs / colm-rs
-          │                    │
-          ├── schema           ├── forcing / surface data
-          ├── namelist         ├── stage orchestration
-          └── history gates    └── metrics / time series
+React + TypeScript GUI (Vite / Server Web)
+     │                          │
+     │ Tauri IPC (Desktop)      │ HTTP + SSE (/api/forecast, Web & IDE)
+     ▼                          ▼
+Rust window backend ──► colm-cli (sidecar / forecast-serve) ──► mksrfdata-rs / mkinidata-rs / colm-rs
+                             │                                         │
+                             ├── schema / forcing / runs store         ├── stage orchestration
+                             └── namelist / history gates              └── colm-forecast & metrics
 ```
 
 | Module | Role |
 |---|---|
-| `gui/src` | React pages, model/case context, charts and assistant page contracts |
+| `gui/src` | React pages (including `features/forecast` Windy workbench), model/case contexts, charts and assistant page contracts |
 | `gui/src-tauri` | Tauri window, file pickers, IPC, batch jobs and event forwarding |
+| `crates/colm-forecast` | Real-time & ensemble forcing ingest, regional/watershed grids with Shapefile/ZIP masking, per-cell `CoLM-rs` execution, D8 routing, infinite-slope `FoS`, and multi-hazard diagnostics |
 | `crates/colm-model` | Model drafts, immutable revisions, sparse overlays and run copies |
 | `crates/colm-history` | SQLite operation ledger, legacy imports and evidence references |
 | `crates/colm-cli` | The single orchestration entry shared by the GUI and the command line |

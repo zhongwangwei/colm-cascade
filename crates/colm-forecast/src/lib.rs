@@ -59,7 +59,7 @@ pub use pipeline::{
 };
 pub use radiation::{calculate_forcing_step, ForcingStep};
 pub use region::{
-    decimate_polygon_lat_lon, parse_geojson_polygon_lat_lon, point_in_polygon, BoundingBox,
-    RegionalCellSeries, RegionalCellSummary, RegionalGridSpec, RegionalHourlyGrid, RegionalSummary,
-    SpatialDomainKind,
+    decimate_polygon_lat_lon, extract_zip_boundary_files, find_primary_boundary_file,
+    parse_geojson_polygon_lat_lon, point_in_polygon, BoundingBox, RegionalCellSeries,
+    RegionalCellSummary, RegionalGridSpec, RegionalHourlyGrid, RegionalSummary, SpatialDomainKind,
 };

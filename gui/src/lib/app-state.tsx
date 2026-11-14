@@ -511,12 +511,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     );
     if (!hasBackend()) {
       update({ starting: false, startup: undefined });
-      notify(
-        bilingual(
-          '请使用桌面软件执行模型操作；浏览器仅能查看界面。',
-          'Model operations require the desktop application.',
-        ),
-      );
       return () => {
         alive = false;
         bindRunningTargets(() => new Set());

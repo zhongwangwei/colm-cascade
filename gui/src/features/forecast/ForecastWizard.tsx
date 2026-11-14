@@ -1,7 +1,8 @@
 import { useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { Button, Card, Field, Input, Notice, Select } from '../../components/ui';
-import { hasBackend, invoke } from '../../lib/ipc';
+import { hasBackend } from '../../lib/ipc';
 import { errorText } from '../../lib/utils';
+import { pickAndImportWatershedDesktop, uploadWatershedBoundaryFile } from './forecast-api';
 import GeoPreviewMap from './GeoPreviewMap';
 import {
   FORECAST_SOURCES,
@@ -13,7 +14,6 @@ import {
   expectedForcingFilename,
   hazardTitle,
   igbpLandtypeLabel,
-  parseGeoJsonWatershed,
   polygonBboxPatch,
   recenterRegionalPatch,
   resolvedForcingHostDir,
@@ -127,17 +127,9 @@ export default function ForecastWizard({
       return;
     }
     try {
-      const picked = await invoke<string | null>('pick_file', {
-        key: 'forecast-watershed',
-        filter: 'shp,geojson,json',
-      });
-      if (!picked) return;
-      const parsed = await invoke<{
-        polygon: [number, number][];
-        bbox: [number, number, number, number];
-        file_name?: string;
-      }>('import_forecast_watershed', { path: picked });
-      applyImportedBoundary(parsed.polygon, parsed.bbox, parsed.file_name || picked);
+      const parsed = await pickAndImportWatershedDesktop();
+      if (!parsed) return;
+      applyImportedBoundary(parsed.polygon, parsed.bbox, parsed.file_name);
     } catch (error) {
       setBoundaryNotice({ tone: 'error', text: errorText(error) });
     }
@@ -148,19 +140,9 @@ export default function ForecastWizard({
     e.currentTarget.value = '';
     if (!file) return;
     setBoundaryNotice(null);
-    if (file.name.toLowerCase().endsWith('.shp')) {
-      setBoundaryNotice({
-        tone: 'error',
-        text: en
-          ? 'Browser preview only imports self-contained .geojson/.json files directly (shapefiles require a sibling .prj file); run in Desktop Tauri mode or convert .shp to GeoJSON.'
-          : '纯浏览器模式下仅支持自包含的 .geojson / .json 边界文件（ESRI .shp 需同目录配套 .prj 投影文件，请在桌面端运行导入）。',
-      });
-      return;
-    }
     try {
-      const rawText = await file.text();
-      const parsed = parseGeoJsonWatershed(rawText, 160);
-      applyImportedBoundary(parsed.polygon, parsed.bbox, file.name, parsed.suggestedName);
+      const parsed = await uploadWatershedBoundaryFile(file);
+      applyImportedBoundary(parsed.polygon, parsed.bbox, parsed.file_name || file.name);
     } catch (error) {
       setBoundaryNotice({ tone: 'error', text: errorText(error) });
     }
@@ -892,12 +874,14 @@ export default function ForecastWizard({
                               variant="secondary"
                               onClick={() => void handleImportBoundaryClick()}
                             >
-                              {en ? 'Import .geojson / .shp' : '导入边界 (.geojson/.shp)'}
+                              {en
+                                ? 'Import .geojson / .shp / .zip'
+                                : '导入边界 (.geojson/.shp/.zip)'}
                             </Button>
                             <input
                               ref={boundaryInputRef}
                               type="file"
-                              accept=".geojson,.json,.shp"
+                              accept=".geojson,.json,.zip,.shp"
                               style={{ display: 'none' }}
                               onChange={(ev) => void handleBrowserBoundaryFile(ev)}
                             />

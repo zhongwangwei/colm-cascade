@@ -1,0 +1,1291 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type PointerEvent,
+  type WheelEvent,
+} from 'react';
+import {
+  formatLayerValue,
+  getLayerLegendStops,
+  layerColorScale,
+  regionalCellValueAtHour,
+  regionalFlowEdges,
+  severityLabel,
+  SPATIAL_LAYER_OPTIONS,
+  traceCellHydroTopology,
+  type ForecastConfigState,
+  type ForecastReport,
+  type RegionalCellSummary,
+  type SpatialLayerId,
+  type SpatialValueMode,
+} from './forecast-model';
+
+const MAX_MERC_LAT = 85.0511;
+
+export function lonToWorldX(lon: number): number {
+  return (lon + 180) / 360;
+}
+
+export function latToWorldY(lat: number): number {
+  const clamped = Math.max(-MAX_MERC_LAT, Math.min(MAX_MERC_LAT, lat));
+  const rad = (clamped * Math.PI) / 180;
+  return 0.5 - Math.log(Math.tan(Math.PI / 4 + rad / 2)) / (2 * Math.PI);
+}
+
+export function worldXToLon(wx: number): number {
+  return wx * 360 - 180;
+}
+
+export function worldYToLat(wy: number): number {
+  const n = Math.PI - 2 * Math.PI * wy;
+  return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+}
+
+export type BasemapKind = 'vector' | 'terrain' | 'dark';
+
+// Coarse built-in vector polygons & rivers so offline / air-gapped servers render cleanly
+const OFFLINE_COASTLINES: [number, number][][] = [
+  // East / Southeast / South Asia outline
+  [
+    [1.3, 103.8],
+    [7.0, 100.5],
+    [13.7, 100.5],
+    [10.0, 105.0],
+    [16.0, 108.2],
+    [21.0, 107.0],
+    [22.3, 114.2],
+    [25.0, 119.5],
+    [30.8, 121.8],
+    [35.0, 119.5],
+    [37.5, 122.0],
+    [39.0, 117.8],
+    [40.7, 121.0],
+    [38.9, 121.6],
+    [35.1, 129.0],
+    [38.0, 128.5],
+    [42.5, 130.8],
+    [52.0, 141.0],
+    [60.0, 165.0],
+    [66.0, 170.0],
+    [72.0, 130.0],
+    [73.0, 80.0],
+    [69.0, 60.0],
+  ],
+  // Indochina / India / Arabian west flank
+  [
+    [1.3, 103.8],
+    [5.5, 95.3],
+    [16.8, 96.1],
+    [22.3, 91.8],
+    [16.5, 82.0],
+    [8.1, 77.5],
+    [19.0, 72.8],
+    [24.8, 67.0],
+    [25.2, 55.3],
+    [12.8, 45.0],
+  ],
+  // Japan Archipelago
+  [
+    [31.4, 130.5],
+    [33.6, 130.4],
+    [34.7, 135.5],
+    [35.6, 139.8],
+    [38.3, 141.0],
+    [41.4, 141.3],
+    [45.4, 141.7],
+    [43.0, 145.0],
+    [38.0, 140.9],
+    [34.0, 136.9],
+    [31.4, 130.5],
+  ],
+  // Taiwan & Philippines
+  [
+    [21.9, 120.8],
+    [25.1, 121.5],
+    [24.0, 121.6],
+    [22.5, 121.0],
+    [21.9, 120.8],
+  ],
+  // Europe simplified coastline
+  [
+    [36.0, -5.6],
+    [43.5, -9.3],
+    [48.4, -4.5],
+    [51.0, 1.4],
+    [54.0, 8.5],
+    [57.7, 10.6],
+    [63.5, 10.0],
+    [70.0, 20.0],
+    [66.0, 24.0],
+    [59.9, 30.3],
+    [54.4, 19.0],
+    [55.7, 12.6],
+    [51.9, 4.5],
+    [43.3, 5.4],
+    [41.9, 12.5],
+    [38.0, 15.6],
+    [37.9, 23.7],
+    [41.0, 29.0],
+    [36.0, -5.6],
+  ],
+  // North America simplified
+  [
+    [25.0, -80.2],
+    [30.4, -81.4],
+    [38.9, -77.0],
+    [42.3, -71.0],
+    [47.5, -52.7],
+    [60.0, -64.0],
+    [70.0, -95.0],
+    [71.3, -156.8],
+    [61.2, -150.0],
+    [48.6, -124.7],
+    [37.8, -122.4],
+    [32.5, -117.1],
+    [23.0, -109.9],
+    [16.0, -95.0],
+    [21.2, -86.8],
+    [29.9, -90.1],
+    [25.0, -80.2],
+  ],
+];
+
+const OFFLINE_RIVERS: { name: string; pts: [number, number][] }[] = [
+  {
+    name: 'Yangtze',
+    pts: [
+      [33.5, 91.5],
+      [31.5, 97.5],
+      [27.0, 101.8],
+      [28.8, 104.6],
+      [29.6, 106.5],
+      [30.6, 114.3],
+      [29.7, 116.0],
+      [31.3, 121.6],
+    ],
+  },
+  {
+    name: 'Yellow River',
+    pts: [
+      [34.8, 97.5],
+      [36.0, 103.8],
+      [38.5, 106.3],
+      [40.6, 110.0],
+      [34.6, 112.4],
+      [34.8, 113.7],
+      [37.7, 119.1],
+    ],
+  },
+  {
+    name: 'Pearl',
+    pts: [
+      [24.5, 104.0],
+      [23.9, 108.0],
+      [23.4, 111.3],
+      [23.1, 113.3],
+      [22.2, 113.5],
+    ],
+  },
+];
+
+const REFERENCE_CITIES: { nameZh: string; nameEn: string; lat: number; lon: number }[] = [
+  { nameZh: '北京', nameEn: 'Beijing', lat: 39.9, lon: 116.4 },
+  { nameZh: '上海', nameEn: 'Shanghai', lat: 31.2, lon: 121.5 },
+  { nameZh: '武汉', nameEn: 'Wuhan', lat: 30.6, lon: 114.3 },
+  { nameZh: '南昌', nameEn: 'Nanchang', lat: 28.68, lon: 115.86 },
+  { nameZh: '成都', nameEn: 'Chengdu', lat: 30.6, lon: 104.1 },
+  { nameZh: '广州', nameEn: 'Guangzhou', lat: 23.1, lon: 113.3 },
+  { nameZh: '拉萨', nameEn: 'Lhasa', lat: 29.6, lon: 91.1 },
+  { nameZh: '乌鲁木齐', nameEn: 'Urumqi', lat: 43.8, lon: 87.6 },
+];
+
+function renderWarpedRaster(
+  prefix: string,
+  href: string,
+  bounds: { lonMin: number; lonMax: number; latMin: number; latMax: number },
+  size: { width: number; height: number },
+  project: (lat: number, lon: number) => [number, number],
+  opacity = 1,
+) {
+  const bands = 16;
+  const bandH = 1000 / bands;
+  const out = [];
+  for (let k = 0; k < bands; k++) {
+    const latTop = bounds.latMax - (k / bands) * (bounds.latMax - bounds.latMin);
+    const latBot = bounds.latMax - ((k + 1) / bands) * (bounds.latMax - bounds.latMin);
+    const [x1, y1] = project(latTop, bounds.lonMin);
+    const [x2, y2] = project(latBot, bounds.lonMax);
+    if (x2 < -20 || x1 > size.width + 20 || y2 < -20 || y1 > size.height + 20) continue;
+    out.push(
+      <svg
+        key={`${prefix}-${k}`}
+        x={x1}
+        y={y1}
+        width={Math.max(1, x2 - x1)}
+        height={Math.max(1, y2 - y1 + 0.6)}
+        viewBox={`0 ${k * bandH} 1000 ${bandH}`}
+        preserveAspectRatio="none"
+        opacity={opacity}
+      >
+        <image href={href} x={0} y={0} width={1000} height={1000} preserveAspectRatio="none" />
+      </svg>,
+    );
+  }
+  return out;
+}
+
+function cellKey(cell: Pick<RegionalCellSummary, 'iy' | 'ix'>): string {
+  return `${cell.iy},${cell.ix}`;
+}
+
+export type ForecastMapCanvasProps = {
+  en: boolean;
+  theme?: 'dark' | 'light';
+  config: ForecastConfigState;
+  report: ForecastReport | null;
+  activeLayer: SpatialLayerId;
+  valueMode: SpatialValueMode;
+  activeHourIdx: number;
+  playing: boolean;
+  selectedCellKey: string | null;
+  adhocPoint: { lat: number; lon: number } | null;
+  basemap: BasemapKind;
+  onBasemapChange: (kind: BasemapKind) => void;
+  onLayerChange: (layer: SpatialLayerId) => void;
+  onValueModeChange: (mode: SpatialValueMode) => void;
+  onHourChange: (hourIdx: number) => void;
+  onTogglePlay: () => void;
+  onSelectCell: (cell: RegionalCellSummary | null) => void;
+  onPickAdhocPoint: (lat: number, lon: number) => void;
+  onLaunchPointAt?: (lat: number, lon: number) => void;
+  onUpdateConfig?: (patch: Partial<ForecastConfigState>) => void;
+};
+
+export default function ForecastMapCanvas({
+  en,
+  theme = 'dark',
+  config,
+  report,
+  activeLayer,
+  valueMode,
+  activeHourIdx,
+  playing,
+  selectedCellKey,
+  adhocPoint,
+  basemap,
+  onBasemapChange,
+  onLayerChange,
+  onValueModeChange,
+  onHourChange,
+  onTogglePlay,
+  onSelectCell,
+  onPickAdhocPoint,
+  onLaunchPointAt,
+}: ForecastMapCanvasProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [size, setSize] = useState({ width: 920, height: 560 });
+
+  // Center & zoom computed from active report or draft config
+  const domainTarget = useMemo(() => {
+    if (report?.regional) {
+      const [s, w, n, e] = report.regional.bbox;
+      return {
+        south: s,
+        west: w,
+        north: n,
+        east: e,
+        centerLat: 0.5 * (s + n),
+        centerLon: 0.5 * (w + e),
+        isPoint: false,
+      };
+    }
+    if (report) {
+      return {
+        south: report.latitude - 0.8,
+        west: report.longitude - 0.8,
+        north: report.latitude + 0.8,
+        east: report.longitude + 0.8,
+        centerLat: report.latitude,
+        centerLon: report.longitude,
+        isPoint: true,
+      };
+    }
+    if (config.spatialMode === 'point') {
+      const lat = Number.parseFloat(config.latitude) || 35.0;
+      const lon = Number.parseFloat(config.longitude) || 105.0;
+      return {
+        south: lat - 1.2,
+        west: lon - 1.2,
+        north: lat + 1.2,
+        east: lon + 1.2,
+        centerLat: lat,
+        centerLon: lon,
+        isPoint: true,
+      };
+    }
+    const s = Number.parseFloat(config.bboxSouth) || 29.0;
+    const w = Number.parseFloat(config.bboxWest) || 103.0;
+    const n = Number.parseFloat(config.bboxNorth) || 32.0;
+    const e = Number.parseFloat(config.bboxEast) || 106.0;
+    return {
+      south: Math.min(s, n),
+      west: Math.min(w, e),
+      north: Math.max(s, n),
+      east: Math.max(w, e),
+      centerLat: 0.5 * (s + n),
+      centerLon: 0.5 * (w + e),
+      isPoint: false,
+    };
+  }, [
+    report,
+    config.spatialMode,
+    config.latitude,
+    config.longitude,
+    config.bboxSouth,
+    config.bboxWest,
+    config.bboxNorth,
+    config.bboxEast,
+  ]);
+
+  const computeFitView = (target: typeof domainTarget, wPx: number, hPx: number) => {
+    const padSpanLon = Math.max(0.45, target.east - target.west);
+    const padSpanLat = Math.max(0.45, target.north - target.south);
+    const wxSpan = Math.max(1e-5, lonToWorldX(target.west + padSpanLon) - lonToWorldX(target.west));
+    const wySpan = Math.max(
+      1e-5,
+      latToWorldY(target.centerLat - padSpanLat / 2) -
+        latToWorldY(target.centerLat + padSpanLat / 2),
+    );
+    const usableW = Math.max(240, wPx * 0.58);
+    const usableH = Math.max(180, hPx * 0.56);
+    const neededScale = Math.min(usableW / wxSpan, usableH / wySpan);
+    const z = Math.max(2.5, Math.min(11.5, Math.log2(neededScale / 256)));
+    return {
+      centerLat: target.centerLat,
+      centerLon: target.centerLon,
+      zoom: Number(z.toFixed(2)),
+    };
+  };
+
+  const [viewport, setViewport] = useState(() => computeFitView(domainTarget, 920, 560));
+  const [cursorCoords, setCursorCoords] = useState<{ lat: number; lon: number } | null>(null);
+  const [hoveredCell, setHoveredCell] = useState<RegionalCellSummary | null>(null);
+  const dragStateRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    startX: number;
+    startY: number;
+    startCenterLat: number;
+    startCenterLon: number;
+  } | null>(null);
+
+  // Measure container size in browser (never fails SSR)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !containerRef.current) return;
+    const el = containerRef.current;
+    const syncSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 40 && rect.height > 40) {
+        setSize({ width: Math.round(rect.width), height: Math.round(rect.height) });
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver !== 'undefined') {
+      const obs = new ResizeObserver(syncSize);
+      obs.observe(el);
+      return () => obs.disconnect();
+    }
+    window.addEventListener('resize', syncSize);
+    return () => window.removeEventListener('resize', syncSize);
+  }, []);
+
+  // Refit map when report or target coordinates change intentionally
+  const fitSignature = report
+    ? `rep:${report.generated_at_iso}:${report.latitude}:${report.longitude}:${report.regional?.bbox.join(',') ?? ''}`
+    : `cfg:${config.spatialMode}:${config.latitude}:${config.longitude}:${config.bboxSouth}:${config.bboxWest}:${config.bboxNorth}:${config.bboxEast}`;
+
+  useEffect(() => {
+    setViewport(computeFitView(domainTarget, size.width, size.height));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fitSignature]);
+
+  const worldScale = 256 * Math.pow(2, viewport.zoom);
+  const centerWx = lonToWorldX(viewport.centerLon);
+  const centerWy = latToWorldY(viewport.centerLat);
+
+  const project = (lat: number, lon: number): [number, number] => {
+    const x = size.width / 2 + (lonToWorldX(lon) - centerWx) * worldScale;
+    const y = size.height / 2 + (latToWorldY(lat) - centerWy) * worldScale;
+    return [x, y];
+  };
+
+  const unproject = (px: number, py: number): { lat: number; lon: number } => {
+    const wx = centerWx + (px - size.width / 2) / worldScale;
+    const wy = Math.max(0.01, Math.min(0.99, centerWy + (py - size.height / 2) / worldScale));
+    let lon = worldXToLon(wx);
+    while (lon > 180) lon -= 360;
+    while (lon < -180) lon += 360;
+    const lat = Math.max(-85, Math.min(85, worldYToLat(wy)));
+    return { lat, lon };
+  };
+
+  const reg = report?.regional ?? null;
+  const cells = useMemo(() => reg?.cells ?? [], [reg]);
+  const selectedCell = useMemo(() => {
+    if (!reg || !selectedCellKey) return null;
+    return reg.cells.find((c) => cellKey(c) === selectedCellKey) ?? null;
+  }, [reg, selectedCellKey]);
+
+  const topology = useMemo(() => {
+    if (!selectedCell || !reg?.hydro_coupled || !cells.length) return null;
+    return traceCellHydroTopology(cells, selectedCell);
+  }, [selectedCell, reg?.hydro_coupled, cells]);
+
+  const downstreamCellKeys = useMemo(() => {
+    if (!topology) return new Set<string>();
+    return new Set(topology.downstreamPathCells.map((c) => cellKey(c)));
+  }, [topology]);
+
+  const flowEdges = useMemo(() => {
+    if (!reg?.hydro_coupled || !cells.length) return [];
+    return regionalFlowEdges(cells);
+  }, [reg?.hydro_coupled, cells]);
+
+  const totalHours = report?.series.time_iso.length ?? 0;
+  const clampedHour = totalHours > 0 ? Math.max(0, Math.min(activeHourIdx, totalHours - 1)) : 0;
+  const activeTimeIso = report?.series.time_iso[clampedHour] ?? '';
+  const t0Index = report?.summary.t0_index ?? 0;
+  const hasHydro = Boolean(report?.summary.hydro_coupled || reg?.hydro_coupled);
+
+  const visibleLayers = useMemo(
+    () => SPATIAL_LAYER_OPTIONS.filter((opt) => !opt.requiresHydro || hasHydro),
+    [hasHydro],
+  );
+  const legendStops = useMemo(
+    () => getLayerLegendStops(activeLayer, en, valueMode),
+    [activeLayer, en, valueMode],
+  );
+  const activeLayerMeta =
+    SPATIAL_LAYER_OPTIONS.find((l) => l.id === activeLayer) ?? SPATIAL_LAYER_OPTIONS[0];
+
+  const graticuleTicks = useMemo(() => {
+    const lats: number[] = [];
+    const lons: number[] = [];
+    const gridStep =
+      viewport.zoom >= 8.5 ? 0.25 : viewport.zoom >= 6.5 ? 1 : viewport.zoom >= 4.5 ? 5 : 15;
+    const nwLat = Math.max(
+      -75,
+      Math.min(
+        75,
+        worldYToLat(Math.max(0.01, Math.min(0.99, centerWy - size.height / 2 / worldScale))),
+      ),
+    );
+    const seLat = Math.max(
+      -75,
+      Math.min(
+        75,
+        worldYToLat(Math.max(0.01, Math.min(0.99, centerWy + size.height / 2 / worldScale))),
+      ),
+    );
+    const minLat = Math.floor(Math.min(nwLat, seLat) / gridStep) * gridStep;
+    const maxLat = Math.ceil(Math.max(nwLat, seLat) / gridStep) * gridStep;
+    const rawMinLon = worldXToLon(centerWx - size.width / 2 / worldScale);
+    const rawMaxLon = worldXToLon(centerWx + size.width / 2 / worldScale);
+    const minLon = Math.max(-180, Math.floor(Math.min(rawMinLon, rawMaxLon) / gridStep) * gridStep);
+    const maxLon = Math.min(180, Math.ceil(Math.max(rawMinLon, rawMaxLon) / gridStep) * gridStep);
+    for (let la = minLat; la <= maxLat + 1e-6 && lats.length < 28; la += gridStep) {
+      lats.push(Number(la.toFixed(4)));
+    }
+    for (let lo = minLon; lo <= maxLon + 1e-6 && lons.length < 32; lo += gridStep) {
+      lons.push(Number(lo.toFixed(4)));
+    }
+    return { lats, lons, gridStep };
+  }, [viewport.zoom, centerWx, centerWy, worldScale, size.width, size.height]);
+
+  // Online XYZ tiles (computed cleanly only when terrain/dark basemap selected)
+  const tileImages = useMemo(() => {
+    if (basemap === 'vector') return [];
+    const tz = Math.max(2, Math.min(12, Math.floor(viewport.zoom)));
+    const nTiles = 1 << tz;
+    const tilePx = worldScale / nTiles;
+    const halfW = size.width / 2;
+    const halfH = size.height / 2;
+    const minX = Math.floor((centerWx * worldScale - halfW) / tilePx);
+    const maxX = Math.floor((centerWx * worldScale + halfW) / tilePx);
+    const minY = Math.max(0, Math.floor((centerWy * worldScale - halfH) / tilePx));
+    const maxY = Math.min(nTiles - 1, Math.floor((centerWy * worldScale + halfH) / tilePx));
+
+    const tiles: { key: string; url: string; left: number; top: number; sizePx: number }[] = [];
+    for (let ty = minY; ty <= maxY; ty++) {
+      for (let tx = minX; tx <= maxX; tx++) {
+        if (tiles.length >= 42) break;
+        const wrapX = ((tx % nTiles) + nTiles) % nTiles;
+        const left = halfW + tx * tilePx - centerWx * worldScale;
+        const top = halfH + ty * tilePx - centerWy * worldScale;
+        const url =
+          basemap === 'dark'
+            ? `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/${tz}/${ty}/${wrapX}`
+            : `https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/${tz}/${ty}/${wrapX}`;
+        tiles.push({ key: `${tz}-${tx}-${ty}`, url, left, top, sizePx: tilePx + 0.6 });
+      }
+    }
+    return tiles;
+  }, [basemap, viewport.zoom, worldScale, size.width, size.height, centerWx, centerWy]);
+
+  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('[data-map-control="true"]')) return;
+    dragStateRef.current = {
+      active: true,
+      moved: false,
+      startX: e.clientX,
+      startY: e.clientY,
+      startCenterLat: viewport.centerLat,
+      startCenterLon: viewport.centerLon,
+    };
+  };
+
+  const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (rect) {
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      const geo = unproject(px, py);
+      setCursorCoords(geo);
+    }
+    const drag = dragStateRef.current;
+    if (!drag?.active) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+      drag.moved = true;
+    }
+    if (drag.moved) {
+      const startWx = lonToWorldX(drag.startCenterLon);
+      const startWy = latToWorldY(drag.startCenterLat);
+      const nextWx = startWx - dx / worldScale;
+      const nextWy = Math.max(0.05, Math.min(0.95, startWy - dy / worldScale));
+      setViewport((v) => ({
+        ...v,
+        centerLat: worldYToLat(nextWy),
+        centerLon: worldXToLon(nextWx),
+      }));
+    }
+  };
+
+  const handlePointerUp = () => {
+    if (dragStateRef.current) {
+      const moved = dragStateRef.current.moved;
+      dragStateRef.current.active = false;
+      // Preserve moved flag briefly for the ensuing onClick handler
+      setTimeout(() => {
+        if (dragStateRef.current) dragStateRef.current.moved = false;
+      }, 20);
+      void moved;
+    }
+  };
+
+  const handleWheel = (e: WheelEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('[data-map-control="true"]')) return;
+    const delta = e.deltaY < 0 ? 0.45 : -0.45;
+    setViewport((v) => ({
+      ...v,
+      zoom: Math.max(2.0, Math.min(13.0, Number((v.zoom + delta).toFixed(2)))),
+    }));
+  };
+
+  const handleCanvasClick = (e: MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('[data-map-control="true"]')) return;
+    if (dragStateRef.current?.moved) return;
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+    const geo = unproject(px, py);
+
+    // If user clicked directly on a rendered SVG cell button, that handler stops propagation.
+    // Reaching here means click landed outside grid cells (or in pre-run / point mode):
+    onSelectCell(null);
+    onPickAdhocPoint(Number(geo.lat.toFixed(4)), Number(geo.lon.toFixed(4)));
+  };
+
+  // Pin position for selected regional cell OR simulated single-point target
+  const calloutTarget = useMemo(() => {
+    if (selectedCell) {
+      const [sx, sy] = project(selectedCell.lat, selectedCell.lon);
+      const val = regionalCellValueAtHour(
+        selectedCell,
+        activeLayer,
+        clampedHour,
+        valueMode,
+        report ?? undefined,
+      );
+      const cs = selectedCell.cell_series;
+      const idx = cs?.precip_mm_h?.length
+        ? Math.max(0, Math.min(clampedHour, cs.precip_mm_h.length - 1))
+        : 0;
+      return {
+        kind: 'cell' as const,
+        x: sx,
+        y: sy,
+        title: `(${selectedCell.iy}, ${selectedCell.ix}) · ${selectedCell.lat.toFixed(2)}°, ${selectedCell.lon.toFixed(2)}°`,
+        elev: selectedCell.elevation_m,
+        riskLevel: selectedCell.overall_level,
+        mainVal: `${formatLayerValue(activeLayer, val)} ${activeLayerMeta.shortUnit}`.trim(),
+        precip:
+          valueMode === 'peak'
+            ? selectedCell.forecast_precip_total_mm
+            : (cs?.precip_mm_h[idx] ?? selectedCell.max_precip_1h_mm),
+        runoff:
+          valueMode === 'peak'
+            ? selectedCell.colm_runoff_peak_mm_h
+            : (cs?.runoff_mm_h[idx] ?? selectedCell.colm_runoff_peak_mm_h),
+        sat:
+          valueMode === 'peak'
+            ? selectedCell.soil_sat_peak_pct
+            : (cs?.soil_sat_pct[idx] ?? selectedCell.soil_sat_peak_pct),
+        discharge: hasHydro
+          ? valueMode === 'peak'
+            ? (selectedCell.routed_discharge_peak_m3s ?? 0)
+            : (cs?.routed_discharge_m3s?.[idx] ?? selectedCell.routed_discharge_peak_m3s ?? 0)
+          : null,
+        fos: hasHydro
+          ? valueMode === 'peak'
+            ? (selectedCell.slope_fos_min ?? null)
+            : (cs?.slope_fos?.[idx] ?? selectedCell.slope_fos_min ?? null)
+          : null,
+      };
+    }
+    if (report && !reg) {
+      const [sx, sy] = project(report.latitude, report.longitude);
+      const s = report.series;
+      const idx = Math.max(0, Math.min(clampedHour, s.time_iso.length - 1));
+      const runoffArr = s.colm_rnof_mm_h?.length ? s.colm_rnof_mm_h : s.runoff_proxy_mm_h;
+      const satArr = s.colm_soil_sat_pct?.length ? s.colm_soil_sat_pct : s.saturation_proxy_pct;
+      return {
+        kind: 'point' as const,
+        x: sx,
+        y: sy,
+        title: `${report.site_name} · ${report.latitude.toFixed(2)}°, ${report.longitude.toFixed(2)}°`,
+        elev: null,
+        riskLevel: report.hazards[0]?.level ?? 'normal',
+        mainVal: `${(s.precip_mm_h[idx] ?? 0).toFixed(1)} mm/h`,
+        precip: s.precip_mm_h[idx] ?? 0,
+        runoff: runoffArr[idx] ?? 0,
+        sat: satArr[idx] ?? 0,
+        discharge: hasHydro ? (s.routed_discharge_m3s?.[idx] ?? null) : null,
+        fos: hasHydro ? (s.min_slope_fos?.[idx] ?? null) : null,
+      };
+    }
+    return null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    selectedCell,
+    report,
+    reg,
+    activeLayer,
+    clampedHour,
+    valueMode,
+    size.width,
+    size.height,
+    viewport,
+  ]);
+
+  const draftPolyPoints =
+    config.spatialMode === 'watershed' && config.watershedPolygon.length >= 3
+      ? config.watershedPolygon.map(([la, lo]) => project(la, lo).join(',')).join(' ')
+      : null;
+
+  const repPolyPoints =
+    reg?.polygon && reg.polygon.length >= 3
+      ? reg.polygon.map(([la, lo]) => project(la, lo).join(',')).join(' ')
+      : null;
+
+  return (
+    <div
+      ref={containerRef}
+      className="wf-map-stage"
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onWheel={handleWheel}
+      onClick={handleCanvasClick}
+      data-testid="forecast-map-canvas"
+    >
+      {/* Online Slippy Map Tile Underlay (when basemap !== 'vector') */}
+      {basemap !== 'vector' && (
+        <div className="wf-map-tiles" aria-hidden="true">
+          {tileImages.map((t) => (
+            <img
+              key={t.key}
+              src={t.url}
+              alt=""
+              draggable={false}
+              style={{
+                left: t.left,
+                top: t.top,
+                width: t.sizePx,
+                height: t.sizePx,
+              }}
+              onError={(ev) => {
+                ev.currentTarget.style.display = 'none';
+              }}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Synchronized Mercator SVG Layer: Vector coastlines, rivers, cells, D8 flow, boundaries & markers */}
+      <svg
+        className="wf-map-svg"
+        viewBox={`0 0 ${size.width} ${size.height}`}
+        width={size.width}
+        height={size.height}
+      >
+        <defs>
+          <marker
+            id="wf-flow-arrow"
+            viewBox="0 0 8 8"
+            refX="6"
+            refY="4"
+            markerWidth="5"
+            markerHeight="5"
+            orient="auto-start-reverse"
+          >
+            <path d="M0,1 L7,4 L0,7 z" fill="#38bdf8" />
+          </marker>
+          <marker
+            id="wf-flow-arrow-hi"
+            viewBox="0 0 8 8"
+            refX="6"
+            refY="4"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M0,1 L7,4 L0,7 z" fill="#fbbf24" />
+          </marker>
+        </defs>
+
+        {/* Bundled Local HD Geographic Raster Basemaps (warped to Mercator, zero external tile dependency) */}
+        {basemap === 'vector' && (
+          <g pointerEvents="none">
+            {renderWarpedRaster(
+              'hd-global',
+              theme === 'light' ? 'assets/map-global-light.webp' : 'assets/map-global-dark.webp',
+              { lonMin: -180, lonMax: 180, latMin: -65, latMax: 85 },
+              size,
+              project,
+              0.92,
+            )}
+            {renderWarpedRaster(
+              'hd-east-asia',
+              theme === 'light'
+                ? 'assets/map-east-asia-light.webp'
+                : 'assets/map-east-asia-dark.webp',
+              { lonMin: 70, lonMax: 140, latMin: 2, latMax: 55 },
+              size,
+              project,
+              1,
+            )}
+          </g>
+        )}
+
+        {/* Lat/Lon Graticule */}
+        {graticuleTicks.lats.map((lat) => {
+          const [, y] = project(lat, 0);
+          if (y < -20 || y > size.height + 20) return null;
+          return (
+            <g key={`glat-${lat}`}>
+              <line x1={0} y1={y} x2={size.width} y2={y} className="wf-graticule" />
+              <text x={8} y={y - 3} className="wf-graticule-label">
+                {lat >= 0 ? `${lat}°N` : `${-lat}°S`}
+              </text>
+            </g>
+          );
+        })}
+        {graticuleTicks.lons.map((lon) => {
+          const [x] = project(0, lon);
+          if (x < -20 || x > size.width + 20) return null;
+          return (
+            <g key={`glon-${lon}`}>
+              <line x1={x} y1={0} x2={x} y2={size.height} className="wf-graticule" />
+              <text x={x + 4} y={Math.max(24, size.height - 104)} className="wf-graticule-label">
+                {lon >= 0 ? `${lon}°E` : `${-lon}°W`}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Built-in Offline Vector Basemap (or faint vector reference on online tiles) */}
+        <g opacity={basemap === 'vector' ? 0.55 : 0.28}>
+          {OFFLINE_COASTLINES.map((ring, idx) => (
+            <polygon
+              key={`coast-${idx}`}
+              points={ring.map(([la, lo]) => project(la, lo).join(',')).join(' ')}
+              className="wf-vector-land"
+            />
+          ))}
+          {OFFLINE_RIVERS.map((rv) => (
+            <polyline
+              key={rv.name}
+              points={rv.pts.map(([la, lo]) => project(la, lo).join(',')).join(' ')}
+              className="wf-vector-river"
+            />
+          ))}
+        </g>
+
+        {/* Subtle Geographic Reference Cities */}
+        <g pointerEvents="none" opacity={basemap === 'vector' ? 0.88 : 0.72}>
+          {REFERENCE_CITIES.map((city) => {
+            const [cx, cy] = project(city.lat, city.lon);
+            if (cx < 12 || cx > size.width - 12 || cy < 12 || cy > size.height - 12) return null;
+            return (
+              <g key={city.nameEn} transform={`translate(${cx}, ${cy})`}>
+                <circle r={2.3} fill="#94a3b8" stroke="rgba(2, 6, 23, 0.85)" strokeWidth={1} />
+                <text
+                  x={5}
+                  y={3}
+                  fontSize={10}
+                  fontWeight={600}
+                  fill={theme === 'light' ? '#334155' : '#cbd5e1'}
+                  stroke={theme === 'light' ? 'rgba(248, 250, 252, 0.85)' : 'rgba(2, 6, 23, 0.85)'}
+                  strokeWidth={2.5}
+                  style={{ paintOrder: 'stroke' }}
+                >
+                  {en ? city.nameEn : city.nameZh}
+                </text>
+              </g>
+            );
+          })}
+        </g>
+
+        {/* Draft Target Geometry Preview */}
+        {!report &&
+          config.spatialMode === 'bbox' &&
+          (() => {
+            const [x1, y1] = project(domainTarget.north, domainTarget.west);
+            const [x2, y2] = project(domainTarget.south, domainTarget.east);
+            return (
+              <rect
+                x={Math.min(x1, x2)}
+                y={Math.min(y1, y2)}
+                width={Math.max(8, Math.abs(x2 - x1))}
+                height={Math.max(8, Math.abs(y2 - y1))}
+                className="wf-draft-bbox"
+              />
+            );
+          })()}
+        {!report && draftPolyPoints && (
+          <polygon points={draftPolyPoints} className="wf-draft-poly" />
+        )}
+        {!report &&
+          config.spatialMode === 'point' &&
+          (() => {
+            const [px, py] = project(domainTarget.centerLat, domainTarget.centerLon);
+            return (
+              <g transform={`translate(${px}, ${py})`}>
+                <circle r={11} className="wf-point-halo" />
+                <circle r={5.5} className="wf-point-core" />
+              </g>
+            );
+          })()}
+
+        {/* Simulated Regional Active Cells Choropleth */}
+        {reg &&
+          cells.map((cell) => {
+            const half = Math.max(0.02, reg.step_deg * 0.5);
+            const [x1, y1] = project(cell.lat + half, cell.lon - half);
+            const [x2, y2] = project(cell.lat - half, cell.lon + half);
+            const rx = Math.min(x1, x2);
+            const ry = Math.min(y1, y2);
+            const rw = Math.max(6, Math.abs(x2 - x1));
+            const rh = Math.max(6, Math.abs(y2 - y1));
+            const key = cellKey(cell);
+            const isSelected = key === selectedCellKey;
+            const isUpstream = Boolean(topology?.upstreamCellKeys.has(key));
+            const isDownstream = downstreamCellKeys.has(key);
+            const val = regionalCellValueAtHour(
+              cell,
+              activeLayer,
+              clampedHour,
+              valueMode,
+              report ?? undefined,
+            );
+            const fill = layerColorScale(activeLayer, val, valueMode);
+
+            return (
+              <g
+                key={key}
+                data-testid={`map-cell-${cell.iy}-${cell.ix}`}
+                style={{ cursor: 'pointer' }}
+                onMouseEnter={() => setHoveredCell(cell)}
+                onMouseLeave={() =>
+                  setHoveredCell((cur) => (cur && cellKey(cur) === key ? null : cur))
+                }
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  if (dragStateRef.current?.moved) return;
+                  onSelectCell(cell);
+                }}
+              >
+                <rect
+                  x={rx + 0.6}
+                  y={ry + 0.6}
+                  width={Math.max(4, rw - 1.2)}
+                  height={Math.max(4, rh - 1.2)}
+                  rx={3}
+                  fill={fill}
+                  fillOpacity={isSelected ? 0.92 : 0.78}
+                  stroke={
+                    isSelected
+                      ? '#ffffff'
+                      : isDownstream
+                        ? '#fbbf24'
+                        : isUpstream
+                          ? '#38bdf8'
+                          : 'rgba(15, 23, 42, 0.55)'
+                  }
+                  strokeWidth={isSelected ? 2.6 : isUpstream || isDownstream ? 1.8 : 0.8}
+                />
+                {rw >= 34 && rh >= 24 && (
+                  <text
+                    x={rx + rw / 2}
+                    y={ry + rh / 2 + 4}
+                    textAnchor="middle"
+                    className="wf-cell-num"
+                    pointerEvents="none"
+                  >
+                    {formatLayerValue(activeLayer, val)}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+
+        {/* Reported Watershed Boundary */}
+        {repPolyPoints && <polygon points={repPolyPoints} className="wf-report-poly" />}
+
+        {/* CoLM-Hydro D8 Channel Flow Network Overlay */}
+        {flowEdges.map((edge, idx) => {
+          const [x1, y1] = project(edge.from.lat, edge.from.lon);
+          const [x2, y2] = project(edge.to.lat, edge.to.lon);
+          const mx = x1 + (x2 - x1) * 0.76;
+          const my = y1 + (y2 - y1) * 0.76;
+          const fKey = cellKey(edge.from);
+          const tKey = cellKey(edge.to);
+          const edgeKey = `${fKey}->${tKey}`;
+          const isPath = Boolean(
+            topology &&
+            (topology.upstreamEdgeKeys.has(edgeKey) || topology.downstreamEdgeKeys.has(edgeKey)),
+          );
+          const q = edge.from.routed_discharge_peak_m3s ?? 1;
+          const strokeW = isPath ? 2.6 : Math.min(3.2, 1.0 + Math.log10(Math.max(1, q)) * 0.7);
+          return (
+            <line
+              key={`edge-${idx}`}
+              x1={x1}
+              y1={y1}
+              x2={mx}
+              y2={my}
+              stroke={isPath ? '#fbbf24' : 'rgba(125, 211, 252, 0.75)'}
+              strokeWidth={strokeW}
+              markerEnd={isPath ? 'url(#wf-flow-arrow-hi)' : 'url(#wf-flow-arrow)'}
+              pointerEvents="none"
+            />
+          );
+        })}
+
+        {/* Catchment Outlet & Hotspot Markers */}
+        {reg?.hydro_coupled &&
+          reg.outlet_lat != null &&
+          reg.outlet_lon != null &&
+          (() => {
+            const [ox, oy] = project(reg.outlet_lat, reg.outlet_lon);
+            return (
+              <g transform={`translate(${ox}, ${oy})`} pointerEvents="none">
+                <circle r={8} fill="rgba(14, 165, 233, 0.25)" stroke="#38bdf8" strokeWidth={2} />
+                <text x={11} y={4} className="wf-marker-tag">
+                  🌊 {en ? 'Outlet' : '出口'}
+                </text>
+              </g>
+            );
+          })()}
+        {reg &&
+          (() => {
+            const [hx, hy] = project(reg.hotspot_lat, reg.hotspot_lon);
+            return (
+              <g transform={`translate(${hx}, ${hy})`} pointerEvents="none">
+                <circle
+                  r={6}
+                  fill="none"
+                  stroke="#f43f5e"
+                  strokeWidth={1.8}
+                  strokeDasharray="3 2"
+                />
+              </g>
+            );
+          })()}
+
+        {/* Single-point simulated target marker */}
+        {report &&
+          !reg &&
+          (() => {
+            const [px, py] = project(report.latitude, report.longitude);
+            return (
+              <g
+                transform={`translate(${px}, ${py})`}
+                style={{ cursor: 'pointer' }}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onSelectCell(null);
+                }}
+              >
+                <circle r={13} className="wf-point-halo" />
+                <circle r={6.5} className="wf-point-core" />
+              </g>
+            );
+          })()}
+
+        {/* Ad-hoc Spot Probe Marker (outside grid or exploring new point) */}
+        {adhocPoint &&
+          (() => {
+            const [ax, ay] = project(adhocPoint.lat, adhocPoint.lon);
+            return (
+              <g transform={`translate(${ax}, ${ay})`} pointerEvents="none">
+                <circle r={10} fill="rgba(251, 191, 36, 0.22)" stroke="#fbbf24" strokeWidth={1.8} />
+                <circle r={4} fill="#fbbf24" />
+              </g>
+            );
+          })()}
+      </svg>
+
+      {/* Top-Right Basemap, Zoom & Cursor Controls */}
+      <div className="wf-map-topright" data-map-control="true">
+        <div className="wf-basemap-pills">
+          {(
+            [
+              ['vector', en ? 'Built-in HD' : '内置高清'],
+              ['dark', en ? 'Esri Dark' : '暗色瓦片'],
+              ['terrain', en ? 'Esri Topo' : '地形瓦片'],
+            ] as [BasemapKind, string][]
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`wf-pill-btn ${basemap === id ? 'is-active' : ''}`}
+              onClick={() => onBasemapChange(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="wf-zoom-stack">
+          <button
+            type="button"
+            title={en ? 'Zoom in' : '放大'}
+            onClick={() =>
+              setViewport((v) => ({ ...v, zoom: Math.min(13, Number((v.zoom + 0.8).toFixed(2))) }))
+            }
+          >
+            +
+          </button>
+          <button
+            type="button"
+            title={en ? 'Zoom out' : '缩小'}
+            onClick={() =>
+              setViewport((v) => ({ ...v, zoom: Math.max(2, Number((v.zoom - 0.8).toFixed(2))) }))
+            }
+          >
+            −
+          </button>
+          <button
+            type="button"
+            title={en ? 'Fit domain' : '居中全览'}
+            onClick={() => setViewport(computeFitView(domainTarget, size.width, size.height))}
+          >
+            ⌖
+          </button>
+        </div>
+        <div className="wf-coord-chip">
+          {cursorCoords
+            ? `${cursorCoords.lat.toFixed(2)}°N, ${cursorCoords.lon.toFixed(2)}°E`
+            : `${viewport.centerLat.toFixed(2)}°N, ${viewport.centerLon.toFixed(2)}°E`}
+          {hoveredCell &&
+            ` · ${formatLayerValue(activeLayer, regionalCellValueAtHour(hoveredCell, activeLayer, clampedHour, valueMode, report ?? undefined))} ${activeLayerMeta.shortUnit}`}
+        </div>
+      </div>
+
+      {/* Floating Legend Box */}
+      <div className="wf-map-legend" data-map-control="true">
+        <div className="wf-legend-title">
+          {en ? activeLayerMeta.labelEn : activeLayerMeta.labelZh}{' '}
+          {activeLayerMeta.unit && <span>({activeLayerMeta.unit})</span>}
+        </div>
+        <div className="wf-legend-stops">
+          {legendStops.map((st, idx) => (
+            <span key={idx} className="wf-legend-stop">
+              <i style={{ background: st.color }} />
+              {st.label}
+            </span>
+          ))}
+        </div>
+      </div>
+
+      {/* Windy-Style Spot Callout Flag above Clicked Grid Cell */}
+      {calloutTarget && (
+        <div
+          className="wf-spot-callout"
+          data-map-control="true"
+          data-testid="windy-spot-callout"
+          style={{
+            left: Math.max(16, Math.min(size.width - 260, calloutTarget.x - 115)),
+            top: Math.max(14, Math.min(size.height - 150, calloutTarget.y - 118)),
+          }}
+        >
+          <div className="wf-callout-head">
+            <span className={`wf-risk-dot is-${calloutTarget.riskLevel}`} />
+            <span className="wf-callout-title">{calloutTarget.title}</span>
+            {calloutTarget.kind === 'cell' && (
+              <button
+                type="button"
+                className="wf-callout-close"
+                aria-label={en ? 'Close spot callout' : '关闭点位浮标'}
+                onClick={() => onSelectCell(null)}
+              >
+                ×
+              </button>
+            )}
+          </div>
+          <div className="wf-callout-main">
+            <strong>{calloutTarget.mainVal}</strong>
+            <span className="wf-callout-badge">{severityLabel(calloutTarget.riskLevel, en)}</span>
+            {calloutTarget.elev != null && (
+              <span className="wf-callout-meta">{calloutTarget.elev.toFixed(0)}m</span>
+            )}
+          </div>
+          <div className="wf-callout-metrics">
+            <span>P: {calloutTarget.precip.toFixed(1)}mm</span>
+            <span>R: {calloutTarget.runoff.toFixed(2)}mm/h</span>
+            <span>Sat: {calloutTarget.sat.toFixed(0)}%</span>
+            {calloutTarget.discharge != null && (
+              <span>Q: {calloutTarget.discharge.toFixed(1)}m³/s</span>
+            )}
+            {calloutTarget.fos != null && <span>FoS: {calloutTarget.fos.toFixed(2)}</span>}
+          </div>
+        </div>
+      )}
+
+      {/* Ad-hoc Point Probe Card (when user clicks outside simulated grid or anywhere before running) */}
+      {adhocPoint && onLaunchPointAt && (
+        <div className="wf-adhoc-banner" data-map-control="true" data-testid="adhoc-probe-card">
+          <span>
+            📍 {en ? 'Selected Spot' : '探测坐标'}: {adhocPoint.lat.toFixed(3)}°N,{' '}
+            {adhocPoint.lon.toFixed(3)}°E
+          </span>
+          <button
+            type="button"
+            className="wf-adhoc-launch"
+            onClick={() => onLaunchPointAt(adhocPoint.lat, adhocPoint.lon)}
+          >
+            ⚡ {en ? 'Simulate Spot Now' : '立即单点模拟该坐标'}
+          </button>
+        </div>
+      )}
+
+      {/* Floating Bottom Windy TimeScrubber & Layer Bar */}
+      <div className="wf-bottom-controls" data-map-control="true">
+        {report && totalHours > 0 && (
+          <div className="wf-time-scrubber" data-testid="windy-time-scrubber">
+            <button
+              type="button"
+              className="wf-play-btn"
+              onClick={onTogglePlay}
+              aria-label={playing ? (en ? 'Pause' : '暂停') : en ? 'Play' : '播放'}
+            >
+              {playing ? '⏸' : '▶'}
+            </button>
+            <div className="wf-step-btns">
+              <button type="button" onClick={() => onHourChange(Math.max(0, clampedHour - 3))}>
+                -3h
+              </button>
+              <button type="button" onClick={() => onHourChange(Math.max(0, clampedHour - 1))}>
+                -1h
+              </button>
+              <button type="button" onClick={() => onHourChange(t0Index)} className="is-t0">
+                T0
+              </button>
+              <button
+                type="button"
+                onClick={() => onHourChange(Math.min(totalHours - 1, clampedHour + 1))}
+              >
+                +1h
+              </button>
+              <button
+                type="button"
+                onClick={() => onHourChange(Math.min(totalHours - 1, clampedHour + 3))}
+              >
+                +3h
+              </button>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={Math.max(0, totalHours - 1)}
+              value={clampedHour}
+              onChange={(ev) => onHourChange(Number(ev.currentTarget.value))}
+              aria-label={en ? 'Forecast timeline scrubber' : '预报时间轴滑块'}
+              className="wf-time-slider"
+            />
+            <div className="wf-time-readout" data-testid="scrubber-time-readout">
+              <strong>{activeTimeIso.replace('T', ' ').slice(0, 16)}</strong>
+              <span>
+                {clampedHour < t0Index
+                  ? `${en ? 'Past' : '实况'} T${clampedHour - t0Index}h`
+                  : clampedHour === t0Index
+                    ? 'T0'
+                    : `+${clampedHour - t0Index}h`}
+              </span>
+            </div>
+          </div>
+        )}
+
+        <div className="wf-layer-bar">
+          <div className="wf-layer-pills">
+            {visibleLayers.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`layer-pill-${opt.id}`}
+                className={`wf-layer-pill ${activeLayer === opt.id ? 'is-active' : ''}`}
+                onClick={() => onLayerChange(opt.id)}
+              >
+                {en ? opt.labelEn : opt.labelZh}
+              </button>
+            ))}
+          </div>
+          {reg && (
+            <div className="wf-mode-switch">
+              <button
+                type="button"
+                className={valueMode === 'instant' ? 'is-active' : ''}
+                onClick={() => onValueModeChange('instant')}
+              >
+                {en ? 'Hourly' : '逐时'}
+              </button>
+              <button
+                type="button"
+                className={valueMode === 'peak' ? 'is-active' : ''}
+                onClick={() => onValueModeChange('peak')}
+              >
+                {en ? 'Peak' : '极值'}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

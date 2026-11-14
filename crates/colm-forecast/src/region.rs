@@ -4,8 +4,13 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use zip::ZipArchive;
 
 use crate::client::HourlyData;
+use crate::hazard::HazardAssessment;
 
 const EARTH_RADIUS_KM: f64 = 6371.0088;
 const DEFAULT_MAX_CELLS: usize = 36;
@@ -642,14 +647,164 @@ impl RegionalHourlyGrid {
     }
 }
 
+const MAX_ZIP_ENTRIES: usize = 128;
+const MAX_ZIP_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Safely extract spatial boundary assets (`.shp`/`.dbf`/`.shx`/`.prj`/`.cpg`/`.geojson`/`.json`)
+/// from an uploaded ZIP archive into `dst_dir`, guarding against path traversal and zip bombs.
+pub fn extract_zip_boundary_files(bytes: &[u8], dst_dir: &Path) -> Result<Vec<PathBuf>> {
+    let reader = Cursor::new(bytes);
+    let mut archive = ZipArchive::new(reader).context("Invalid ZIP boundary archive")?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        bail!(
+            "ZIP boundary archive contains too many entries ({})",
+            archive.len()
+        );
+    }
+    fs::create_dir_all(dst_dir)
+        .with_context(|| format!("Failed to create boundary directory {}", dst_dir.display()))?;
+
+    let mut extracted = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .with_context(|| format!("Failed to read ZIP entry #{i}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel_path) = entry.enclosed_name() else {
+            bail!("ZIP entry contains unsafe path traversal component");
+        };
+        let skip_junk = rel_path.components().any(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            s == "__MACOSX" || s.starts_with("._")
+        });
+        if skip_junk {
+            continue;
+        }
+        let ext = rel_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(
+            ext.as_str(),
+            "geojson" | "json" | "shp" | "dbf" | "shx" | "prj" | "cpg"
+        ) {
+            continue;
+        }
+        if entry.size() > MAX_ZIP_FILE_BYTES {
+            bail!("ZIP entry '{}' exceeds 32 MiB limit", rel_path.display());
+        }
+        let remaining = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_bytes);
+        if remaining == 0 {
+            bail!("Extracted ZIP boundary files exceed 64 MiB total limit");
+        }
+
+        let mut buf = Vec::with_capacity((entry.size().min(1024 * 1024)) as usize);
+        let mut limited = (&mut entry).take(remaining.saturating_add(1));
+        limited
+            .read_to_end(&mut buf)
+            .with_context(|| format!("Failed reading ZIP entry '{}'", rel_path.display()))?;
+        if (buf.len() as u64) > remaining || (buf.len() as u64) > MAX_ZIP_FILE_BYTES {
+            bail!("Extracted ZIP boundary files exceed size limit");
+        }
+        total_bytes = total_bytes.saturating_add(buf.len() as u64);
+
+        let out_path = dst_dir.join(&rel_path);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&out_path, &buf)
+            .with_context(|| format!("Failed writing extracted file {}", out_path.display()))?;
+        extracted.push(out_path);
+    }
+
+    if find_primary_boundary_file(&extracted).is_none() {
+        bail!("ZIP archive does not contain a .shp or .geojson/.json boundary file");
+    }
+    Ok(extracted)
+}
+
+/// Select the primary boundary geometry file from extracted paths, preferring `.shp` then `.geojson`/`.json`.
+pub fn find_primary_boundary_file(paths: &[PathBuf]) -> Option<&Path> {
+    for target_ext in ["shp", "geojson", "json"] {
+        if let Some(found) = paths.iter().find(|p| {
+            p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(target_ext))
+        }) {
+            return Some(found.as_path());
+        }
+    }
+    None
+}
+
 /// Compact hourly hydro-meteorological response trajectory for an individual active grid cell.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RegionalCellSeries {
     pub precip_mm_h: Vec<f64>,
     pub runoff_mm_h: Vec<f64>,
     pub soil_sat_pct: Vec<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routed_discharge_m3s: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub temp_c: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dewpoint_c: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rh_pct: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wind_ms: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub psurf_hpa: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sw_down_w_m2: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lw_down_w_m2: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_pct: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_mm: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colm_rsur_mm_h: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colm_rsub_mm_h: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colm_qinfl_mm_h: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colm_h2osoi_surf_m3m3: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colm_h2osoi_root_m3m3: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colm_scv_mm: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colm_snowdp_m: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colm_t_grnd_c: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colm_lfevpa_w_m2: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colm_fsena_w_m2: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colm_rnet_w_m2: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colm_etr_mm_h: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slope_fos: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub precip_p10_mm_h: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub precip_p50_mm_h: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub precip_p90_mm_h: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub precip_prob_ge3_pct: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub precip_prob_ge10_pct: Vec<f64>,
 }
 
 /// Per-cell physical and multi-hazard diagnostic summary for spatial choropleth & hotspot tables.
@@ -694,6 +849,10 @@ pub struct RegionalCellSummary {
     pub prob_24h_ge25_pct: Option<f64>,
     #[serde(default)]
     pub prob_24h_ge50_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landtype: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hazards: Vec<HazardAssessment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_series: Option<RegionalCellSeries>,
 }
@@ -829,5 +988,56 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(err.contains("no valid Polygon"), "{err}");
+    }
+
+    #[test]
+    fn extracts_zip_boundary_files_safely_and_rejects_traversal() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            zw.start_file("__MACOSX/._basin.geojson", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"junk").unwrap();
+            zw.start_file("sub/basin.geojson", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(br#"{"type":"Polygon","coordinates":[[[104.0,33.0],[105.0,33.0],[105.0,34.0],[104.0,34.0],[104.0,33.0]]]}"#)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        let tmp = tempfile_dir("zip_ok");
+        let extracted = extract_zip_boundary_files(&buf, &tmp).unwrap();
+        assert_eq!(extracted.len(), 1);
+        let primary = find_primary_boundary_file(&extracted).unwrap();
+        assert!(primary.ends_with("sub/basin.geojson"));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let mut bad_buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut bad_buf));
+            zw.start_file("../escape.geojson", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"{}").unwrap();
+            zw.finish().unwrap();
+        }
+        let tmp_bad = tempfile_dir("zip_bad");
+        let err = extract_zip_boundary_files(&bad_buf, &tmp_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsafe path traversal"), "{err}");
+        let _ = fs::remove_dir_all(&tmp_bad);
+    }
+
+    fn tempfile_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "colm_region_{label}_{}_{nanos}",
+            std::process::id()
+        ))
     }
 }

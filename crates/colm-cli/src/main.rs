@@ -74,6 +74,8 @@ mod fingerprint;
 mod flux_diagnostics;
 mod forcing_coverage;
 mod forcing_directory;
+mod forecast_serve;
+mod forecast_store;
 mod history;
 mod history_cleanup;
 mod history_cmd;
@@ -315,10 +317,16 @@ usage:
   colm-cli era5land-download <dst-dir> --lat LAT --lon LON --start YYYY-MM-DD --end YYYY-MM-DD
                            # 用纯 Rust CDS REST 客户端和 ~/.cdsapirc 下载对应 0.1° 格点
   colm-cli forecast-fetch <dst-file> --site NAME [--lat LAT --lon LON | --bbox S,W,N,E | --shp BASIN.shp | --geojson BASIN.geojson]
-                           [--past-days D] [--forecast-days D] [--source-id ID] [--source-label LABEL] [--json 1]
+                           [--past-days D] [--forecast-days D] [--source-id ID] [--source-label LABEL] [--progress-stderr 1] [--json 1]
                            # 拉取气象预报强迫并输出诊断前兆指标 JSON
-  colm-cli forecast-parse-boundary <file.shp|file.geojson> [--max-vertices N] [--json 1]
-                           # 解析流域边界文件（ESRI SHP+PRJ 或 GeoJSON），返回抽稀后边界多边形与外接框 JSON
+  colm-cli forecast-parse-boundary <file.shp|file.geojson|file.zip> [--max-vertices N] [--json 1]
+                           # 解析流域边界文件（ESRI SHP+PRJ、GeoJSON 或 .zip Shapefile 包），返回抽稀后边界多边形与外接框 JSON
+  colm-cli forecast-runs-list [--runs-dir DIR]
+  colm-cli forecast-run-get <id> [--runs-dir DIR]
+  colm-cli forecast-run-save <report.json|-> [--id ID] [--params-json JSON] [--runs-dir DIR]
+  colm-cli forecast-run-delete <id> [--runs-dir DIR]
+  colm-cli forecast-serve [--bind 127.0.0.1:8787] [--web-dir DIR] [--runs-dir DIR] [--token SECRET]
+                           # 启动预报Web/SSE服务端（静态页面 + /api/forecast/*）
 ";
 
 fn main() -> Result<()> {
@@ -1245,6 +1253,10 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                     }
                 }
             };
+            let progress_stderr = matches!(
+                opts.get("--progress-stderr").as_deref(),
+                Some("1" | "true" | "TRUE")
+            );
             cmd_forecast_fetch(
                 &opts.positional_at(0, "a NetCDF destination file path")?,
                 opts.get("--site").unwrap_or_else(|| "Site".to_string()),
@@ -1271,6 +1283,7 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 grid_step_deg,
                 polygon,
                 hydro_coupled,
+                progress_stderr,
                 opts.get("--json").is_some(),
             )?;
         }
@@ -1281,10 +1294,123 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 .unwrap_or(160)
                 .clamp(3, 512);
             cmd_forecast_parse_boundary(
-                &opts.positional_at(0, "a watershed boundary file (.shp or .geojson/.json)")?,
+                &opts.positional_at(
+                    0,
+                    "a watershed boundary file (.shp, .geojson, .json, or .zip)",
+                )?,
                 max_vertices,
                 opts.get("--json").is_some(),
             )?;
+        }
+        "forecast-runs-list" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let runs = forecast_store::list_runs(&runs_dir)?;
+            println!("{}", serde_json::to_string(&runs)?);
+        }
+        "forecast-run-get" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let id = opts.positional_at(0, "a forecast run id")?;
+            let id_str = id.to_string_lossy();
+            let rec = forecast_store::get_run(&runs_dir, &id_str)?;
+            println!("{}", serde_json::to_string(&rec)?);
+        }
+        "forecast-run-save" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let input_arg =
+                opts.positional_at(0, "a forecast record JSON path or '-' for stdin")?;
+            let raw = if input_arg.as_os_str() == "-" {
+                use std::io::Read;
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                std::fs::read_to_string(&input_arg).with_context(|| {
+                    format!("Cannot read forecast JSON '{}'", input_arg.display())
+                })?
+            };
+            let parsed_val: serde_json::Value = serde_json::from_str(&raw)?;
+            let (report, params_val, saved_id, saved_at) = if parsed_val.get("report").is_some() {
+                let rep: colm_forecast::ForecastReport =
+                    serde_json::from_value(parsed_val["report"].clone())?;
+                let params = parsed_val
+                    .get("params")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let id_opt = opts.get("--id").or_else(|| {
+                    parsed_val
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                });
+                let ts_opt = parsed_val
+                    .get("savedAtIso")
+                    .or_else(|| parsed_val.get("saved_at_iso"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                (rep, params, id_opt, ts_opt)
+            } else {
+                let rep: colm_forecast::ForecastReport = serde_json::from_value(parsed_val)?;
+                let params = opts
+                    .get("--params-json")
+                    .map(|p| serde_json::from_str(&p))
+                    .transpose()?
+                    .unwrap_or(serde_json::Value::Null);
+                (rep, params, opts.get("--id"), None)
+            };
+            let rec = forecast_store::save_run(
+                &runs_dir,
+                saved_id.as_deref(),
+                saved_at,
+                params_val,
+                report,
+            )?;
+            println!("{}", serde_json::to_string(&rec)?);
+        }
+        "forecast-run-delete" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let id = opts.positional_at(0, "a forecast run id")?;
+            let id_str = id.to_string_lossy();
+            let deleted = forecast_store::delete_run(&runs_dir, &id_str)?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({ "deleted": deleted }))?
+            );
+        }
+        "forecast-serve" => {
+            let bind_addr = opts
+                .get("--bind")
+                .unwrap_or_else(|| "127.0.0.1:8787".to_string());
+            let web_dir = opts.get("--web-dir").map(PathBuf::from);
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let model_root = opts.need("--model-root")?;
+            let token = opts
+                .get("--token")
+                .or_else(|| std::env::var("COLM_FORECAST_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty());
+            let cors_origin = opts.get("--cors-origin");
+            forecast_serve::run_serve(forecast_serve::ServeConfig {
+                bind_addr,
+                web_dir,
+                runs_dir,
+                model_root,
+                token,
+                cors_origin,
+            })?;
         }
         "era5land-download" => {
             cmd_era5land_download(
@@ -8855,6 +8981,12 @@ mod option_boundary_tests {
     }
 }
 
+fn emit_forecast_stage(enabled: bool, stage: u8, progress: u8, message: &str) {
+    if enabled {
+        eprintln!("@@FORECAST_STAGE:{stage}:{progress}:{message}");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_forecast_fetch(
     destination: &Path,
@@ -8876,6 +9008,7 @@ fn cmd_forecast_fetch(
     grid_step_deg: Option<f64>,
     polygon_opt: Option<Vec<[f64; 2]>>,
     hydro_coupled: bool,
+    progress_stderr: bool,
     json_mode: bool,
 ) -> Result<()> {
     let domain_kind = colm_forecast::SpatialDomainKind::parse(spatial_mode)?;
@@ -8889,6 +9022,19 @@ fn cmd_forecast_fetch(
         };
         let grid_spec =
             colm_forecast::RegionalGridSpec::build(domain_kind, bbox, grid_step_deg, polygon_opt)?;
+        emit_forecast_stage(
+            progress_stderr,
+            1,
+            8,
+            &format!(
+                "Fetching {} regional meteorological forcing ({}x{}, {} cells) from {}...",
+                domain_kind.as_str(),
+                grid_spec.ny(),
+                grid_spec.nx(),
+                grid_spec.active_count(),
+                source_id
+            ),
+        );
         if !json_mode {
             println!(
                 "[*] Fetching regional forecast ({}, {}x{}, {} active cells, step {:.2}°) from '{}'...",
@@ -8906,6 +9052,12 @@ fn cmd_forecast_fetch(
             past_days,
             forecast_days,
         )?;
+        emit_forecast_stage(
+            progress_stderr,
+            2,
+            34,
+            "Writing gridded CF-1.8 NetCDF meteorological forcing...",
+        );
         colm_forecast::write_regional_forcing_nc_with_meta(
             &grid,
             destination,
@@ -8919,6 +9071,16 @@ fn cmd_forecast_fetch(
                 .unwrap_or_else(|| Path::new("."))
                 .join("colm_regional_case");
             let resolved_case = case_dir.unwrap_or(&default_case);
+            emit_forecast_stage(
+                progress_stderr,
+                3,
+                54,
+                &format!(
+                    "Running distributed CoLM-rs simulation across {} grid cells (IGBP={})...",
+                    grid.spec.active_count(),
+                    landtype
+                ),
+            );
             if !json_mode {
                 println!(
                     "[*] Running parallel regional CoLM-rs across {} active grid cells (IGBP={})...",
@@ -8945,9 +9107,21 @@ fn cmd_forecast_fetch(
                 history_attr,
             )?)
         } else {
+            emit_forecast_stage(
+                progress_stderr,
+                3,
+                62,
+                "Computing fast regional physical proxy & saturation indices...",
+            );
             None
         };
 
+        emit_forecast_stage(
+            progress_stderr,
+            4,
+            84,
+            "Solving CoLM-Hydro D8 routing, slope FoS & multi-hazard matrix...",
+        );
         let report = colm_forecast::build_regional_forecast_report_with_options(
             &grid,
             &site_name,
@@ -8959,6 +9133,7 @@ fn cmd_forecast_fetch(
             regional_colm.as_ref(),
             hydro_coupled,
         )?;
+        emit_forecast_stage(progress_stderr, 4, 99, "Regional forecast report ready.");
         if json_mode {
             println!("{}", serde_json::to_string(&report)?);
         } else {
@@ -8970,6 +9145,12 @@ fn cmd_forecast_fetch(
     if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
         bail!("Point is outside valid latitude/longitude range");
     }
+    emit_forecast_stage(
+        progress_stderr,
+        1,
+        10,
+        &format!("Fetching point forecast forcing from {source_id}..."),
+    );
     if !json_mode {
         println!("[*] Fetching forecast source '{source_id}'...");
     }
@@ -8980,6 +9161,15 @@ fn cmd_forecast_fetch(
         past_days,
         forecast_days,
     )?;
+    emit_forecast_stage(
+        progress_stderr,
+        2,
+        36,
+        &format!(
+            "Converting {} hourly steps & writing NetCDF forcing...",
+            hourly.time.len()
+        ),
+    );
     if !json_mode {
         println!(
             "[+] Got {} hourly records, writing NetCDF to {}...",
@@ -9002,6 +9192,12 @@ fn cmd_forecast_fetch(
             .unwrap_or_else(|| Path::new("."))
             .join("colm_case");
         let resolved_case = case_dir.unwrap_or(&default_case);
+        emit_forecast_stage(
+            progress_stderr,
+            3,
+            56,
+            &format!("Executing CoLM-rs single-point column (IGBP={landtype})..."),
+        );
         if !json_mode {
             println!(
                 "[*] Running CoLM-rs single-point pipeline in {} (IGBP={})...",
@@ -9032,9 +9228,21 @@ fn cmd_forecast_fetch(
             },
         )?)
     } else {
+        emit_forecast_stage(
+            progress_stderr,
+            3,
+            64,
+            "Computing rapid physical proxy & water-balance curves...",
+        );
         None
     };
 
+    emit_forecast_stage(
+        progress_stderr,
+        4,
+        86,
+        "Evaluating multi-hazard risk levels & time windows...",
+    );
     let mut report = colm_forecast::build_forecast_report_with_model(
         &hourly,
         &site_name,
@@ -9050,6 +9258,7 @@ fn cmd_forecast_fetch(
     if hydro_coupled {
         colm_forecast::apply_point_hydro_coupling(&mut report);
     }
+    emit_forecast_stage(progress_stderr, 4, 99, "Point forecast report ready.");
     if json_mode {
         println!("{}", serde_json::to_string(&report)?);
     } else {
@@ -9058,7 +9267,7 @@ fn cmd_forecast_fetch(
     Ok(())
 }
 
-fn parse_forecast_boundary_file(
+pub(crate) fn parse_forecast_boundary_file(
     path: &Path,
     max_vertices: usize,
 ) -> Result<(Vec<[f64; 2]>, colm_forecast::BoundingBox, &'static str)> {
@@ -9067,6 +9276,24 @@ fn parse_forecast_boundary_file(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    if ext == "zip" {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Cannot read ZIP boundary archive {}", path.display()))?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir =
+            std::env::temp_dir().join(format!("colm_boundary_zip_{}_{nanos}", std::process::id()));
+        let res = (|| {
+            let extracted = colm_forecast::extract_zip_boundary_files(&bytes, &tmp_dir)?;
+            let primary = colm_forecast::find_primary_boundary_file(&extracted)
+                .context("ZIP archive contains no .shp or .geojson/.json boundary file")?;
+            parse_forecast_boundary_file(primary, max_vertices)
+        })();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return res;
+    }
     let (poly, fmt) = if ext == "shp" {
         let domain = colm_srfdata::shapefile::PolygonDomain::read(path)
             .with_context(|| format!("Failed to parse ESRI Shapefile {}", path.display()))?;
@@ -9080,7 +9307,7 @@ fn parse_forecast_boundary_file(
         )
     } else {
         bail!(
-            "Unsupported watershed boundary extension for {} (expected .shp, .geojson, or .json)",
+            "Unsupported watershed boundary extension for {} (expected .shp, .geojson, .json, or .zip)",
             path.display()
         );
     };

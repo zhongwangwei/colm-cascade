@@ -245,7 +245,7 @@ pub fn instructions(system_prompt: &str, web: bool) -> String {
         "Web access is turned off in the application; do not try to search the web or fetch pages."
     };
     format!(
-        "{system_prompt}\n\nYou are running inside CoLM-Desktop. The CoLM tools named above are provided by the MCP server `colm` (for example mcp__colm__list_cases or colm/list_cases). Prefer them over shell commands for anything about cases, runs, metrics, Studies and the application window. Any change to files or any command that is not read-only needs the user's approval in the application. {web}"
+        "{system_prompt}\n\nYou are running inside CoLM Disaster. The CoLM tools named above are provided by the MCP server `colm` (for example mcp__colm__list_cases or colm/list_cases). Prefer them over shell commands for anything about cases, runs, metrics, Studies and the application window. Any change to files or any command that is not read-only needs the user's approval in the application. {web}"
     )
 }
 

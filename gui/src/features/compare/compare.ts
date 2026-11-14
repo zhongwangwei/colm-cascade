@@ -1071,7 +1071,7 @@ export function buildOpenbenchConfig(design: ComparisonDesign) {
     .filter((sim) => sim.info.spatial && !sim.info.extent)
     .map((sim) => sim.label);
   const lines = [
-    '# CoLM Desktop 生成；可以先改再运行。',
+    '# CoLM Disaster 生成；可以先改再运行。',
     'project:',
     // OpenBench 的 project.name 决定输出子目录；它必须和后端比较目录（comparisonName）一致，
     // 否则页面/报告里的"项目"与磁盘上的 projects/<名字> 对不上（R11 遗留的命名差异）。

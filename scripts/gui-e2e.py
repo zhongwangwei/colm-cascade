@@ -2,7 +2,7 @@
 """驱动真实桌面窗口的端到端测试客户端（配合 `--features e2e-driver` 编出的应用）。
 
 用法：
-    COLM_E2E_PORT=18899 HOME=<隔离目录> "CoLM Desktop.app/Contents/MacOS/colm-desktop-gui" &
+    COLM_E2E_PORT=18899 HOME=<隔离目录> "CoLM Disaster.app/Contents/MacOS/colm-disaster-gui" &
     python3 scripts/gui-e2e.py [--timeout S] 'JS async 函数体'      # '-' 从 stdin 读
 
 函数体在真实 WKWebView 里执行，可 `await`，`return` 的值要能 JSON 序列化。

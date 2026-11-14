@@ -1,7 +1,7 @@
 # =======================================================
 # Windows / MSYS2 MINGW64 —— gfortran + netcdf-fortran
 #
-# 这份**由 colm-desktop 拥有**，不进 vendor/CoLM202X：给上游加一个只有本项目
+# 这份**由 CoLM Disaster 拥有**，不进 vendor/CoLM202X：给上游加一个只有本项目
 # 需要的平台预设，会让 submodule 无法保持在一个干净的上游 commit 上。
 # 构建脚本把它拷进临时 worktree，跑完即弃。
 #

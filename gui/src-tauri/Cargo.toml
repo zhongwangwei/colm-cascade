@@ -1,19 +1,19 @@
 [package]
-name = "colm-desktop-gui"
+name = "colm-disaster-gui"
 version = "0.3.0-beta.8"
 edition = "2021"
 # Locked time/plist dependencies require Rust 1.88.
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 authors = ["魏忠旺 <weizhw6@mail.sysu.edu.cn>"]
-description = "CoLM site, watershed, regional, and global simulation desktop application"
-homepage = "https://github.com/zhongwangwei/CoLM-Desktop"
-repository = "https://github.com/zhongwangwei/CoLM-Desktop"
+description = "CoLM Disaster site, watershed, regional, and global simulation and forecast application"
+homepage = "https://github.com/zhongwangwei/colm-disaster-simulation-system"
+repository = "https://github.com/zhongwangwei/colm-disaster-simulation-system"
 publish = false
 
 # Tauri 的二进制链接的是这个 lib；main.rs 只是一层薄壳。
 [lib]
-name = "colm_desktop_gui_lib"
+name = "colm_disaster_gui_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 # 端到端测试驱动（src/e2e_driver.rs）。默认关闭，发布包不带。

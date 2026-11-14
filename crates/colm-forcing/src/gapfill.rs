@@ -2145,7 +2145,7 @@ fn update_repaired_file(
             .with_context(|| format!("source variable {name} disappeared"))?;
         variable.put_attribute(
             "gapfill_note",
-            "missing or basic-QC-rejected values repaired by CoLM Desktop; see paired *_gapfill_qc",
+            "missing or basic-QC-rejected values repaired by CoLM Disaster; see paired *_gapfill_qc",
         )?;
     }
     for name in quality.keys() {

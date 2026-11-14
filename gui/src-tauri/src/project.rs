@@ -734,6 +734,10 @@ pub fn case_default_observation(case_dir: &Path, record: &CaseRecord) -> Option<
     if let Ok(home) = std::env::var("HOME") {
         candidate_dirs.push(
             PathBuf::from(&home)
+                .join("Library/Application Support/edu.sysu.colm.disaster/examples/Observation"),
+        );
+        candidate_dirs.push(
+            PathBuf::from(&home)
                 .join("Library/Application Support/CoLM Disaster/examples/Observation"),
         );
         candidate_dirs.push(
@@ -741,15 +745,10 @@ pub fn case_default_observation(case_dir: &Path, record: &CaseRecord) -> Option<
                 .join("Library/Application Support/rw.81052.CoLM Disaster/examples/Observation"),
         );
         candidate_dirs.push(
-            PathBuf::from(&home)
-                .join("Library/Application Support/rw.81052.CoLM Desktop/examples/Observation"),
+            PathBuf::from(&home).join(".local/share/edu.sysu.colm.disaster/examples/Observation"),
         );
         candidate_dirs.push(
-            PathBuf::from(&home)
-                .join("Library/Application Support/CoLM Desktop/examples/Observation"),
-        );
-        candidate_dirs.push(
-            PathBuf::from(&home).join(".local/share/rw.81052.CoLM Desktop/examples/Observation"),
+            PathBuf::from(&home).join(".local/share/rw.81052.CoLM Disaster/examples/Observation"),
         );
     }
 

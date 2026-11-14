@@ -45,7 +45,7 @@ pub async fn backend_ready(app: tauri::AppHandle) -> Result<String, String> {
     );
     let cli = crate::sidecar::resolve_cli();
     eprintln!(
-        "colm-desktop: the page reached the backend; {msg}; colm-cli resolved to {}",
+        "colm-disaster: the page reached the backend; {msg}; colm-cli resolved to {}",
         cli.display()
     );
     Ok(msg)
@@ -64,7 +64,7 @@ fn start_history_import(started: &std::sync::Once, import: impl FnOnce() + Send 
 /// 恰恰要诊断「前端代码到底跑没跑」。诊断工具依赖被诊断的那一层，说明不了问题。
 #[tauri::command]
 pub fn probe_log(msg: String) {
-    eprintln!("colm-desktop[probe]: {msg}");
+    eprintln!("colm-disaster[probe]: {msg}");
 }
 
 /// 一个配置字段，交给前端渲染。

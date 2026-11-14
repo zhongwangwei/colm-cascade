@@ -370,7 +370,7 @@ jobs:
         shell: pwsh
         working-directory: gui/src-tauri
         run: |
-          cargo build --locked --bin colm-desktop-gui
+          cargo build --locked --bin colm-disaster-gui
           if ($LASTEXITCODE -ne 0) { throw 'Windows app build failed' }
           $testJson = cargo test --locked --no-run --lib --message-format=json
           if ($LASTEXITCODE -ne 0) { throw 'Windows unit-test build failed' }
@@ -384,7 +384,7 @@ jobs:
           $mt = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/mt.exe" |
             Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           if (-not $mt) { throw 'Windows SDK manifest tool was not found' }
-          $executables = @(Get-Item target/debug/colm-desktop-gui.exe) + $testExes
+          $executables = @(Get-Item target/debug/colm-disaster-gui.exe) + $testExes
           if ($executables.Count -lt 2) { throw 'App and unit-test executables are required' }
           foreach ($executable in $executables) {
             $manifest = Join-Path $env:RUNNER_TEMP "$($executable.Name).manifest"
@@ -402,7 +402,7 @@ jobs:
         if: failure() && runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tests = Get-ChildItem -Path gui/src-tauri/target/debug -Recurse -Filter 'colm_desktop_gui_lib-*.exe' -File -ErrorAction SilentlyContinue
+          $tests = Get-ChildItem -Path gui/src-tauri/target/debug -Recurse -Filter 'colm_disaster_gui_lib-*.exe' -File -ErrorAction SilentlyContinue
           foreach ($test in $tests) {
             ./scripts/diagnose-windows-loader.ps1 -Executable $test.FullName
           }
@@ -423,7 +423,7 @@ jobs:
           command -v cargo-tauri >/dev/null 2>&1 || cargo install tauri-cli --version '^2' --locked
           cargo tauri build --config tauri.bundle.conf.json --config tauri.bundle-smoke.conf.json
           app='target/release/bundle/macos/CoLM Disaster.app'
-          test -x "$app/Contents/MacOS/colm-desktop-gui"
+          test -x "$app/Contents/MacOS/colm-disaster-gui"
           # 这一行是重点。sidecar 曾经被找去 Contents/Resources/，那里只有图标，
           # 而开发机上仓库的 target/ 产物永远兜得住，所以本地跑不出问题。
           test -x "$app/Contents/MacOS/colm-cli"

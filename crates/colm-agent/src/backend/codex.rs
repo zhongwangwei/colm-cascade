@@ -406,7 +406,7 @@ impl Server {
         };
         let id = server.request(
             "initialize",
-            json!({ "clientInfo": { "name": "colm_desktop", "title": "CoLM-Desktop", "version": env!("CARGO_PKG_VERSION") } }),
+            json!({ "clientInfo": { "name": "colm_disaster", "title": "CoLM Disaster", "version": env!("CARGO_PKG_VERSION") } }),
         )?;
         server.wait_for(id, Duration::from_secs(60), cancel)?;
         server.send(&json!({ "method": "initialized" }))?;

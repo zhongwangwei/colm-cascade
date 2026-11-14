@@ -26,10 +26,10 @@ pub trait ToolHost {
 }
 
 fn server_info() -> Value {
-    json!({ "name": "colm", "title": "CoLM-Desktop", "version": env!("CARGO_PKG_VERSION") })
+    json!({ "name": "colm", "title": "CoLM Disaster", "version": env!("CARGO_PKG_VERSION") })
 }
 
-const INSTRUCTIONS: &str = "Tools of CoLM-Desktop, the desktop application for the Common Land Model: read cases, runs, metrics and Studies, run cases, search the web and drive the application window. Actions that change or run something ask the user for approval in the application.";
+const INSTRUCTIONS: &str = "Tools of CoLM Disaster, the application for the Common Land Model and disaster forecasting: read cases, runs, metrics and Studies, run cases, search the web and drive the application window. Actions that change or run something ask the user for approval in the application.";
 
 fn capabilities() -> Value {
     json!({ "tools": { "listChanged": false } })

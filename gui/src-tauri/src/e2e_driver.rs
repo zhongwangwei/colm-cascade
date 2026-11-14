@@ -47,12 +47,12 @@ pub fn start(app: &tauri::AppHandle) {
     let listener = match TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap_or(0))) {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("colm-desktop e2e: cannot bind 127.0.0.1:{port}: {error}");
+            eprintln!("colm-disaster e2e: cannot bind 127.0.0.1:{port}: {error}");
             return;
         }
     };
     eprintln!(
-        "colm-desktop e2e: driver listening on {}",
+        "colm-disaster e2e: driver listening on {}",
         listener.local_addr().map(|a| a.to_string()).unwrap_or(port)
     );
     let pending: Pending = Arc::default();
@@ -76,7 +76,7 @@ pub fn start(app: &tauri::AppHandle) {
             // 每个连接一条线程：长时间的运行（等待 run 结束）不能挡住并发的查询。
             std::thread::spawn(move || {
                 if let Err(error) = serve(stream, &app, &pending, &next) {
-                    eprintln!("colm-desktop e2e: {error}");
+                    eprintln!("colm-disaster e2e: {error}");
                 }
             });
         }

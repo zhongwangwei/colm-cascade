@@ -119,7 +119,7 @@ pub struct BridgeClient {
 impl BridgeClient {
     pub fn connect(addr: &str, token: &str) -> Result<Self> {
         let stream = TcpStream::connect(addr)
-            .with_context(|| format!("cannot reach CoLM-Desktop's assistant at {addr}"))?;
+            .with_context(|| format!("cannot reach CoLM Disaster's assistant at {addr}"))?;
         let reader = BufReader::new(stream.try_clone()?);
         Ok(Self {
             connection: Mutex::new((reader, stream)),
@@ -138,7 +138,7 @@ impl BridgeClient {
         writer.flush()?;
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
-            bail!("CoLM-Desktop's assistant closed the connection");
+            bail!("CoLM Disaster's assistant closed the connection");
         }
         let answer: Value = serde_json::from_str(&line)?;
         if answer["ok"] == true {

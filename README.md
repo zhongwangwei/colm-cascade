@@ -1,33 +1,33 @@
 <p align="center">
-  <img src="gui/public/assets/colm-icon.png" width="96" alt="CoLM Desktop 图标">
+  <img src="gui/public/assets/colm-icon.png" width="96" alt="CoLM Disaster 图标">
 </p>
 
-<h1 align="center">CoLM Desktop</h1>
+<h1 align="center">CoLM Disaster</h1>
 
 <p align="center">
-  面向 CoLM202X 站点、区域与全球空间模拟的跨平台桌面工作台<br>
+  面向 CoLM202X 实时灾害预报与站点、区域及全球陆面模拟的跨平台桌面工作台<br>
   <strong>中文</strong> | <a href="README.en.md">English</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/zhongwangwei/CoLM-Desktop/actions/workflows/ci.yml"><img src="https://github.com/zhongwangwei/CoLM-Desktop/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/zhongwangwei/CoLM-Desktop/releases/tag/v0.3.0-beta.8"><img src="https://img.shields.io/badge/version-v0.3.0--beta.8-orange" alt="当前测试版：v0.3.0-beta.8"></a>
+  <a href="https://github.com/zhongwangwei/colm-disaster-simulation-system/actions/workflows/ci.yml"><img src="https://github.com/zhongwangwei/colm-disaster-simulation-system/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/zhongwangwei/colm-disaster-simulation-system/releases/tag/v0.3.0-beta.8"><img src="https://img.shields.io/badge/version-v0.3.0--beta.8-orange" alt="当前测试版：v0.3.0-beta.8"></a>
   <img src="https://img.shields.io/badge/status-Beta-orange" alt="状态：Beta">
   <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="许可证：MIT OR Apache-2.0">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="平台">
 </p>
 
-CoLM Desktop 将 CoLM202X 的站点与空间建例、参数约束、三阶段运行和结果评估整合到一个图形界面中。地表数据（`mksrfdata`）、初始场（`mkinidata`）与模型主循环（`colm`）三个阶段全部由 **Rust 引擎**完成，结果与 CoLM202X 原版**逐位一致**。安装包开箱即用，无需安装 Rust、Fortran、MPI 或 NetCDF 编译环境。
+CoLM Disaster 基于 CoLM202X，将**实时水文/滑坡灾害预报（Real-Time Disaster Forecast）**与**站点及空间陆面模拟、参数率定、三阶段运行和结果评估（Land Modeling）**整合到一个跨平台图形界面中。地表数据（`mksrfdata`）、初始场（`mkinidata`）与模型主循环（`colm`）三个阶段全部由 **Rust 引擎**完成，结果与 CoLM202X 原版**逐位一致**。安装包开箱即用，无需安装 Rust、Fortran、MPI 或 NetCDF 编译环境。
 
 > [!WARNING]
-> **当前版本为 `0.3.0-beta.8` 测试版。** 功能仍在快速迭代，可能存在已知或未知缺陷。请保留原始数据与算例备份，正式科研使用前务必独立核验结果。
+> **当前版本为 `0.3.0-beta.8` 测试版。** 功能仍在快速迭代，可能存在已知或未知缺陷。请保留原始数据与算例备份，正式科研或业务预警使用前务必独立核验结果。
 
 > [!IMPORTANT]
-> 支持**站点**与**空间**两类模拟。空间模拟覆盖流域、区域与 **0.1° 全球**范围，可用经纬度网格、非结构网格与流域网格；Rust 引擎的空间主循环支持 **Linux 集群多节点**（`srun`/`mpiexec`）与块级 SPMD，已在 8 节点 tianhe 上跑通 0.1° 全球 10 天片。多个站点可作为独立算例并发运行；参数率定、不确定性分析和 AI 研究也可用于流域、区域和全球算例。
+> 支持**站点**与**空间**两类模拟，并提供「实时灾害预报」与「历史回报 / 陆面模拟」双模式入口。实时灾害预报覆盖气象起报源接入（ECMWF IFS ENS、Open-Meteo 等）、`CoLM-Hydro` / `SHALSTAB` / `TRIGRS` 水文滑坡耦合风险分析、区域 GIS 预警地图与多模式集合预报；陆面空间模拟覆盖流域、区域与 **0.1° 全球**范围，可用经纬度网格、非结构网格与流域网格，支持 **Linux 集群多节点**（`srun`/`mpiexec`）与块级 SPMD。
 
 ## 下载
 
-前往 [v0.3.0-beta.8 测试版发布页](https://github.com/zhongwangwei/CoLM-Desktop/releases/tag/v0.3.0-beta.8) 下载对应平台的安装包：
+前往 [v0.3.0-beta.8 测试版发布页](https://github.com/zhongwangwei/colm-disaster-simulation-system/releases/tag/v0.3.0-beta.8) 下载对应平台的安装包：
 
 | 平台 | 架构 | 发行格式 |
 |---|---|---|
@@ -73,7 +73,7 @@ pip 分发暂时停用，不再生成或发布 wheel。桌面端与原生 CLI �
 - **模型版本**：版本库与工作台分开；可在软件里或任意外部编辑器里修改版本源码，自动记录改动；冻结前检查编译与测试；可比较任意两个版本。
 - **地类参数**：地类参数表按类别覆盖，在各尺度生效；气孔参数表按地类调；示踪物与河流泥沙参数可在参数对话框中修改。
 - **服务器运行**：站点批次按节点打包，支持 Slurm、LSF、PBS 和没有调度器的机器；登录节点先编引擎，不能上网的服务器可由桌面端送去依赖；结果在服务器上读取，只传回要画的部分；常用集群有内置预设。
-- **AI 助手**：可附加本机 PDF、DOCX 和文本文档；网页搜索改用 DeepSeek Search API；文档检索可选接入本机 Xerj（默认关闭，可用用户自己运行的节点，或由应用启动并托管安装包随附的固定版本节点；随附 sidecar 使安装包每平台约增加 122 MB；候选召回后仍由 CoLM 重读原文并核对版本/哈希/知识绑定；Xerj 随应用升级而升级，不做独立静默升级）；页面上的按钮都登记为助手可执行的操作，危险操作仍要人工确认；可追踪变量在官方 CoLM 与 CoLM-Desktop 两个仓库中的提交/PR 历史及引入关系（只读；作者时间、提交时间与引入时间分开；理由分作者记录/代码推断/未记录，缓存离线可用，不编造出处）；内置 API 按当前模型配置的上下文窗口预算请求，接近窗口时提示并折叠较早的工具结果，未知模型的窗口留空会要求先填写而不是猜；单轮生成上限提高到 40 次，到上限可一键继续。
+- **AI 助手**：可附加本机 PDF、DOCX 和文本文档；网页搜索改用 DeepSeek Search API；文档检索可选接入本机 Xerj（默认关闭，可用用户自己运行的节点，或由应用启动并托管安装包随附的固定版本节点；随附 sidecar 使安装包每平台约增加 122 MB；候选召回后仍由 CoLM 重读原文并核对版本/哈希/知识绑定；Xerj 随应用升级而升级，不做独立静默升级）；页面上的按钮都登记为助手可执行的操作，危险操作仍要人工确认；可追踪变量在官方 CoLM 与上游 CoLM-Desktop 历史仓库中的提交/PR 历史及引入关系（只读；作者时间、提交时间与引入时间分开；理由分作者记录/代码推断/未记录，缓存离线可用，不编造出处）；内置 API 按当前模型配置的上下文窗口预算请求，接近窗口时提示并折叠较早的工具结果，未知模型的窗口留空会要求先填写而不是猜；单轮生成上限提高到 40 次，到上限可一键继续。
 - **界面与安全**：关窗或退出前，如有未保存的修改或在跑的任务会先询问；崩溃后残留的本机运行在下次启动时清理；侧栏改为"历史""资源"；按逐页点验和外部审查修复了一批界面问题。
 - 两个引擎的结果仍然逐位一致。
 
@@ -180,8 +180,8 @@ data-root/
 ### 启动桌面端
 
 ```bash
-git clone https://github.com/zhongwangwei/CoLM-Desktop.git
-cd CoLM-Desktop
+git clone https://github.com/zhongwangwei/colm-disaster-simulation-system.git
+cd colm-disaster-simulation-system
 npm --prefix gui ci
 npm --prefix gui run build
 cargo run -p xtask -- stage-sidecar
@@ -191,7 +191,7 @@ cargo tauri dev
 
 `cargo tauri dev` 启动 Vite 开发服务和原生窗口；sidecar 暂存步骤编译配套 CLI、引擎与助手，并绑定源码/程序摘要。修改 Rust 源码后重新暂存，避免把旧程序当成新源码的执行结果。只打开浏览器预览没有原生模型和助手后端。
 
-要使用构建后的前端而不运行 Vite，在 `gui/` 执行 `cargo tauri build --no-bundle`，再运行构建输出中的原生程序（默认 `src-tauri/target/release/colm-desktop-gui`，Windows 加 `.exe`）。此命令按配置重建前端；构建目录可随 Cargo 配置变化。
+要使用构建后的前端而不运行 Vite，在 `gui/` 执行 `cargo tauri build --no-bundle`，再运行构建输出中的原生程序（默认 `src-tauri/target/release/colm-disaster-gui`，Windows 加 `.exe`）。此命令按配置重建前端；构建目录可随 Cargo 配置变化。
 
 启动日志报告 WebView 与后端连接、解析到的 `colm-cli` 路径和可用内核。启动后的模型、算例和助手入口与上面的工作台流程一致。
 
@@ -332,7 +332,7 @@ cargo tauri build --config src-tauri/tauri.bundle.conf.json
 - **开发与维护**：魏忠旺 @ CoLM陆面模式开发团队
 - **单位**：中山大学大气科学学院
 - **邮箱**：[weizhw6@mail.sysu.edu.cn](mailto:weizhw6@mail.sysu.edu.cn)
-- **项目主页**：<https://github.com/zhongwangwei/CoLM-Desktop>
+- **项目主页**：<https://github.com/zhongwangwei/colm-disaster-simulation-system>
 
 **版权所有：CoLM陆面模式开发团队，中山大学大气科学学院。**
 

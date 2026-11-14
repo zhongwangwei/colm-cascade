@@ -606,7 +606,7 @@ fn aliases_cannot_read_list_or_copy_app_credentials_or_private_keys() {
     let fixture = Fixture::new();
     let config = fixture
         .0
-        .join("Library/Application Support/edu.sysu.colm.desktop");
+        .join("Library/Application Support/edu.sysu.colm.disaster");
     fs::create_dir_all(&config).unwrap();
     for (index, name) in [
         "assistant-keys.json",

@@ -817,7 +817,7 @@ fn string_attribute(file: &netcdf::File, name: &str) -> Option<String> {
     }
 }
 
-/// Classify a site from an explicit CoLM Desktop marker first, then from urban-only
+/// Classify a site from an explicit CoLM Disaster marker first, then from urban-only
 /// variables. A missing land type is never, by itself, evidence of an urban site.
 pub fn site_kind(file: &Path) -> Result<SiteKind> {
     let f = netcdf::open(file).with_context(|| format!("cannot open {}", file.display()))?;

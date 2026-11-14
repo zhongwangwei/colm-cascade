@@ -171,7 +171,7 @@ pub fn permission_answer(allow: bool, input: &Value, message: Option<&str>) -> S
     if allow {
         json!({ "behavior": "allow", "updatedInput": input }).to_string()
     } else {
-        json!({ "behavior": "deny", "message": message.unwrap_or("The user declined this in CoLM-Desktop.") })
+        json!({ "behavior": "deny", "message": message.unwrap_or("The user declined this in CoLM Disaster.") })
             .to_string()
     }
 }

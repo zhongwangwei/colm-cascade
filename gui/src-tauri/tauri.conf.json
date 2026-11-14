@@ -36,7 +36,7 @@
     "active": false,
     "publisher": "CoLM LSM Development Team",
     "copyright": "Copyright © 2026 CoLM LSM Development Team, School of Atmospheric Sciences, SYSU\nContact: Zhongwang Wei (魏忠旺)\nweizhw6@mail.sysu.edu.cn",
-    "homepage": "https://github.com/zhongwangwei/CoLM-Desktop",
+    "homepage": "https://github.com/zhongwangwei/colm-disaster-simulation-system",
     "license": "MIT OR Apache-2.0",
     "shortDescription": "CoLM disaster simulation, real-time forecast, and land-surface hindcast application",
     "longDescription": "CoLM Disaster (CoLM 灾害模拟系统) is developed and maintained by the CoLM LSM Development Team, School of Atmospheric Sciences, SYSU. Contact: Zhongwang Wei (魏忠旺), weizhw6@mail.sysu.edu.cn.",

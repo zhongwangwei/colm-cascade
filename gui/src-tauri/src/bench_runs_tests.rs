@@ -169,7 +169,7 @@ fn utc_timestamps_match_known_instants() {
 fn a_run_snapshot_freezes_its_config_sites_and_inputs() {
     let base = temp("freeze");
     let project = project_dir(&base);
-    let config = "# CoLM Desktop 生成\nproject:\n  name: cmp\n  output_dir: ./output\n";
+    let config = "# CoLM Disaster 生成\nproject:\n  name: cmp\n  output_dir: ./output\n";
     let mut sites = vec![site("at_neu", "AT-Neu"), site("ch_lae", "CH-Lae")];
     sites[0].lon = Some(11.31);
     sites[0].lat = Some(47.12);

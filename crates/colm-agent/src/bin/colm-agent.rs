@@ -498,7 +498,7 @@ struct AgentBridge {
     listing: Mutex<Option<(Arc<Registry>, bool)>>,
 }
 
-const APPROVE_DESCRIPTION: &str = "Internal: CoLM-Desktop asks the user to approve a Claude Code action. Do not call this yourself.";
+const APPROVE_DESCRIPTION: &str = "Internal: CoLM Disaster asks the user to approve a Claude Code action. Do not call this yourself.";
 
 impl BridgeHandler for AgentBridge {
     fn list(&self) -> Result<Vec<Value>> {
@@ -530,7 +530,7 @@ impl BridgeHandler for AgentBridge {
             .lock()
             .unwrap()
             .clone()
-            .context("no answer is in progress in CoLM-Desktop")?;
+            .context("no answer is in progress in CoLM Disaster")?;
         if name == "approve" {
             return Ok((false, claude_permission(&arguments, &turn)));
         }

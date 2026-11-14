@@ -1,4 +1,4 @@
-//! `colm-mcp`：CoLM-Desktop 工具的 MCP stdio 服务（docs/design-ai-assistant.md 第 9 节）。
+//! `colm-mcp`：CoLM Disaster 工具的 MCP stdio 服务（docs/design-ai-assistant.md 第 9 节）。
 //!
 //! ```text
 //! colm-mcp                                  # 由应用里的外部后端启动：经 COLM_MCP_BRIDGE / COLM_MCP_TOKEN 交回 colm-agent
@@ -65,7 +65,7 @@ fn run() -> Result<()> {
         _ => {
             let cli = value("--cli")
                 .map(PathBuf::from)
-                .context("run colm-mcp from CoLM-Desktop, or pass --cli <colm-cli path>")?;
+                .context("run colm-mcp from CoLM Disaster, or pass --cli <colm-cli path>")?;
             let project_root = value("--project-root")
                 .map(PathBuf::from)
                 .or_else(|| std::env::current_dir().ok())

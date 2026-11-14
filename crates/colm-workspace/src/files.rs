@@ -200,7 +200,7 @@ fn exclude_editor_leftovers(src: &Path) -> Result<()> {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str("# CoLM Desktop：外部编辑器留下的文件不算对模型的修改\n");
+    text.push_str("# CoLM Disaster：外部编辑器留下的文件不算对模型的修改\n");
     for pattern in missing {
         text.push_str(pattern);
         text.push('\n');

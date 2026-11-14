@@ -1975,7 +1975,7 @@ fn list_kernels_blocking(app: tauri::AppHandle) -> Vec<KernelEntry> {
             // 永远命中，不把选中的那一层打出来，就分不清「装出来的程序自带
             // 内核」与「它其实在读源码树」。下拉框是空的时候，这也是唯一线索。
             eprintln!(
-                "colm-desktop: {} preset(s) from {}",
+                "colm-disaster: {} preset(s) from {}",
                 found.len(),
                 root.display()
             );

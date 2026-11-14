@@ -1,33 +1,33 @@
 <p align="center">
-  <img src="gui/public/assets/colm-icon.png" width="96" alt="CoLM Desktop icon">
+  <img src="gui/public/assets/colm-icon.png" width="96" alt="CoLM Disaster icon">
 </p>
 
-<h1 align="center">CoLM Desktop</h1>
+<h1 align="center">CoLM Disaster</h1>
 
 <p align="center">
-  A cross-platform desktop workbench for CoLM202X site, regional and global simulations<br>
+  A cross-platform desktop workbench for CoLM202X real-time disaster forecasting and site, regional, and global land-surface simulations<br>
   <a href="README.md">中文</a> | <strong>English</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/zhongwangwei/CoLM-Desktop/actions/workflows/ci.yml"><img src="https://github.com/zhongwangwei/CoLM-Desktop/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/zhongwangwei/CoLM-Desktop/releases/tag/v0.3.0-beta.8"><img src="https://img.shields.io/badge/version-v0.3.0--beta.8-orange" alt="Current beta version: v0.3.0-beta.8"></a>
+  <a href="https://github.com/zhongwangwei/colm-disaster-simulation-system/actions/workflows/ci.yml"><img src="https://github.com/zhongwangwei/colm-disaster-simulation-system/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/zhongwangwei/colm-disaster-simulation-system/releases/tag/v0.3.0-beta.8"><img src="https://img.shields.io/badge/version-v0.3.0--beta.8-orange" alt="Current beta version: v0.3.0-beta.8"></a>
   <img src="https://img.shields.io/badge/status-Beta-orange" alt="Status: Beta">
   <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="Platforms">
 </p>
 
-CoLM Desktop brings CoLM202X site and spatial case setup, parameter constraints, the three-stage run and result evaluation together in one graphical interface. All three stages — surface data (`mksrfdata`), initial conditions (`mkinidata`) and the model main loop (`colm`) — run on the **Rust engine**, and the results are **bit-for-bit identical** to the original CoLM202X. The installers work out of the box: you do not need a Rust, Fortran, MPI or NetCDF toolchain.
+Built on CoLM202X, CoLM Disaster integrates **Real-Time Hydrometeorological & Landslide Disaster Forecasting** with **site and spatial land-surface case setup, parameter constraints, three-stage execution, and evaluation (Land Modeling)** in one cross-platform graphical interface. All three stages — surface data (`mksrfdata`), initial conditions (`mkinidata`), and the model main loop (`colm`) — run on the **Rust engine**, and the results are **bit-for-bit identical** to the original CoLM202X. The installers work out of the box: you do not need a Rust, Fortran, MPI, or NetCDF toolchain.
 
 > [!WARNING]
-> **This is the `0.3.0-beta.8` prerelease.** Features are still changing quickly and there may be known or unknown defects. Keep backups of your original data and cases, and validate results independently before research use.
+> **This is the `0.3.0-beta.8` prerelease.** Features are still changing quickly and there may be known or unknown defects. Keep backups of your original data and cases, and validate results independently before research or operational warning use.
 
 > [!IMPORTANT]
-> Both **site** and **spatial** simulations are supported. Spatial runs cover watershed, regional and **0.1° global** extents on lat-lon, unstructured and catchment grids. The Rust engine's spatial loop supports **Linux multi-node** execution (`srun`/`mpiexec`) with block-level SPMD, validated by a 10-day 0.1° global run on 8 tianhe nodes. Several sites can run concurrently as independent cases. Calibration, uncertainty analysis and AI studies also work on basin, regional and global cases.
+> Both **site** and **spatial** simulations are supported alongside dual **Real-Time Disaster Forecast** and **Historical Hindcast / Land Modeling** workflows. Real-Time Disaster Forecast supports ensemble forecast ingest (ECMWF IFS ENS, Open-Meteo, etc.), `CoLM-Hydro` / `SHALSTAB` / `TRIGRS` coupled hydrological-landslide hazard assessment, regional GIS risk maps, and multi-model ensembles. Spatial land-surface simulations cover watershed, regional, and **0.1° global** extents with **Linux multi-node** (`srun`/`mpiexec`) block-level SPMD.
 
 ## Download
 
-Get the installer for your platform from the [v0.3.0-beta.8 prerelease page](https://github.com/zhongwangwei/CoLM-Desktop/releases/tag/v0.3.0-beta.8):
+Get the installer for your platform from the [v0.3.0-beta.8 prerelease page](https://github.com/zhongwangwei/colm-disaster-simulation-system/releases/tag/v0.3.0-beta.8):
 
 | Platform | Architecture | Format |
 |---|---|---|
@@ -73,7 +73,7 @@ pip distribution is temporarily paused: wheel generation and publishing are disa
 - **Model versions**: a version library beside a workbench; edit a version's source in the app or any external editor with changes recorded automatically; build and test checks before freezing; compare any two versions.
 - **Land-class parameters**: land-class table overrides apply per class at every scale; stomatal tables are tuned per land class; tracer and river-sediment parameters are editable in the parameter dialog.
 - **Server runs**: station batches are packed onto nodes on Slurm, LSF, PBS and machines without a scheduler; the engine is built on the login node, and servers without internet get dependencies sent from the desktop; results are read on the server and only what is plotted comes back; built-in presets for common clusters.
-- **AI assistant**: attach local PDF, DOCX and text documents; web search uses DeepSeek's Search API; documentation search can optionally use a local Xerj node, either one the user already runs or a pinned node started and managed by the app and shipped as an installer sidecar (adds about 122 MB per platform; off by default; candidates are still re-read and hash/version/knowledge-binding checked by CoLM; Xerj upgrades with the app instead of upgrading itself silently); every page button is registered as an assistant action, with dangerous ones still confirmed by hand;variable history can be traced across the official CoLM and CoLM-Desktop repositories, with commits, PR evidence and introduction mapping (read-only; author, commit and import times kept separate; reasons marked recorded, inferred or not recorded; offline cache; no fabricated provenance);  built-in API requests are budgeted against the configured context window for the current model, with a warning near the window and folding of older tool results, and a blank window for an unknown model must be filled in rather than guessed; 40 generations per turn with a one-click Continue.
+- **AI assistant**: attach local PDF, DOCX and text documents; web search uses DeepSeek's Search API; documentation search can optionally use a local Xerj node, either one the user already runs or a pinned node started and managed by the app and shipped as an installer sidecar (adds about 122 MB per platform; off by default; candidates are still re-read and hash/version/knowledge-binding checked by CoLM; Xerj upgrades with the app instead of upgrading itself silently); every page button is registered as an assistant action, with dangerous ones still confirmed by hand; variable history can be traced across the official CoLM and upstream CoLM-Desktop history repositories, with commits, PR evidence and introduction mapping (read-only; author, commit and import times kept separate; reasons marked recorded, inferred or not recorded; offline cache; no fabricated provenance); built-in API requests are budgeted against the configured context window for the current model, with a warning near the window and folding of older tool results, and a blank window for an unknown model must be filled in rather than guessed; 40 generations per turn with a one-click Continue.
 - **Interface and safety**: closing or quitting asks first when edits are unsaved or work is running; runs a crash left behind are stopped at the next start; the sidebar reads History and Resources; a batch of interface fixes from page-by-page click-throughs and external audits.
 - Both engines still give bit-identical results.
 
@@ -180,8 +180,8 @@ Enter the `Sitedata` and `Forcing` folders on New case and scan the sites. Selec
 ### Start the desktop app
 
 ```bash
-git clone https://github.com/zhongwangwei/CoLM-Desktop.git
-cd CoLM-Desktop
+git clone https://github.com/zhongwangwei/colm-disaster-simulation-system.git
+cd colm-disaster-simulation-system
 npm --prefix gui ci
 npm --prefix gui run build
 cargo run -p xtask -- stage-sidecar
@@ -191,7 +191,7 @@ cargo tauri dev
 
 `cargo tauri dev` starts the Vite server and native window. Staging builds the CLI, engines and assistant and binds their source/program hashes. Restage after Rust source changes so old binaries are not treated as results from new source. A browser preview has no native model or assistant backend.
 
-To use the built frontend without Vite, run `cargo tauri build --no-bundle` in `gui/`, then start the native program reported by the build (default `src-tauri/target/release/colm-desktop-gui`, with `.exe` on Windows). The configured command rebuilds the frontend; Cargo settings may change the output directory.
+To use the built frontend without Vite, run `cargo tauri build --no-bundle` in `gui/`, then start the native program reported by the build (default `src-tauri/target/release/colm-disaster-gui`, with `.exe` on Windows). The configured command rebuilds the frontend; Cargo settings may change the output directory.
 
 The startup log reports the WebView/backend connection, resolved `colm-cli` path and available kernels. Model, case and assistant entry points follow the workbench workflow above.
 
@@ -323,7 +323,7 @@ The bundle configuration rebuilds the React frontend and sidecars and includes d
 - **Development and maintenance**: Zhongwang Wei @ CoLM land surface model development team
 - **Affiliation**: School of Atmospheric Sciences, Sun Yat-sen University
 - **Email**: [weizhw6@mail.sysu.edu.cn](mailto:weizhw6@mail.sysu.edu.cn)
-- **Project page**: <https://github.com/zhongwangwei/CoLM-Desktop>
+- **Project page**: <https://github.com/zhongwangwei/colm-disaster-simulation-system>
 
 **Copyright: CoLM land surface model development team, School of Atmospheric Sciences, Sun Yat-sen University.**
 

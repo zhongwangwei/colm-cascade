@@ -89,7 +89,7 @@ def build_base_md() -> str:
         )
         parts.append(f'\n\n<div class="{a}">\n\n' + txt + "\n\n</div>\n")
     out = "\n".join(parts)
-    (BASE / "CoLM-Desktop-用户手册.md").write_text(out, encoding="utf-8")
+    (BASE / "CoLM-Disaster-用户手册.md").write_text(out, encoding="utf-8")
     return out
 
 
@@ -115,7 +115,7 @@ def pandoc_html(md_path: pathlib.Path, out: pathlib.Path):
             "--standalone",
             "--embed-resources",
             "--metadata",
-            "pagetitle=CoLM Desktop 用户手册",
+            "pagetitle=CoLM Disaster 用户手册",
             "--css",
             str(CSS),
             "-o",
@@ -182,7 +182,7 @@ def stamp_and_merge(body_pdf: pathlib.Path, cover_pdf: pathlib.Path, out: pathli
         c.setPageSize((width, height))
         c.setFont("STSong-Light", 8)
         c.setFillColorRGB(0.42, 0.47, 0.46)
-        c.drawString(42.6, 20, f"CoLM Desktop 用户手册  v{VERSION}")
+        c.drawString(42.6, 20, f"CoLM Disaster 用户手册  v{VERSION}")
         c.drawRightString(width - 42.6, 20, f"第 {i + 1} 页 / 共 {total} 页")
         c.showPage()
     c.save()
@@ -197,7 +197,7 @@ def stamp_and_merge(body_pdf: pathlib.Path, cover_pdf: pathlib.Path, out: pathli
     for p in list(cover.pages) + list(w.pages):
         final.add_page(p)
     final.add_metadata(
-        {"/Title": f"CoLM Desktop 用户手册 v{VERSION}", "/Author": "CoLM Desktop"}
+        {"/Title": f"CoLM Disaster 用户手册 v{VERSION}", "/Author": "CoLM Disaster"}
     )
     with open(out, "wb") as f:
         final.write(f)
@@ -238,7 +238,7 @@ def main():
     else:
         body_pdf = TMP / "body-numbered.pdf"
     # 主 HTML：干净目录、内部附录锚点、旧版封面
-    pandoc_html(BASE / "CoLM-Desktop-用户手册.md", BASE / ".body-base.html")
+    pandoc_html(BASE / "CoLM-Disaster-用户手册.md", BASE / ".body-base.html")
     html = (BASE / ".body-base.html").read_text(encoding="utf-8")
     cover_html = (BASE / "cover.html").read_text(encoding="utf-8")
     cover_body = re.search(r"<body[^>]*>([\s\S]*?)</body>", cover_html).group(1)
@@ -251,10 +251,10 @@ def main():
     html = html[:idx] + f"<style>{cover_css}</style>" + html[idx:]
     m = re.search(r"<body[^>]*>", html)
     html = html[: m.end()] + "\n" + cover_body + "\n" + html[m.end() :]
-    (BASE / "CoLM-Desktop-用户手册.html").write_text(html, encoding="utf-8")
+    (BASE / "CoLM-Disaster-用户手册.html").write_text(html, encoding="utf-8")
     cover_pdf = TMP / "cover.pdf"
     chrome_pdf(BASE / "cover.html", cover_pdf)
-    total = stamp_and_merge(body_pdf, cover_pdf, BASE / "CoLM-Desktop-用户手册.pdf")
+    total = stamp_and_merge(body_pdf, cover_pdf, BASE / "CoLM-Disaster-用户手册.pdf")
     print("final pages", total)
     for f in [".body-pdf.html", ".body-pdf-numbered.html", ".body-base.html"]:
         (BASE / f).unlink(missing_ok=True)

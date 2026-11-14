@@ -774,7 +774,7 @@ fn local_fetch(web: &WebAccess, requested: &str, offset: usize, max_chars: usize
             .get(&url)
             .header(
                 "User-Agent",
-                "CoLM-Desktop-assistant/1.0 (+https://github.com/zhongwangwei/CoLM-Desktop)",
+                "CoLM-Disaster-assistant/1.0 (+https://github.com/zhongwangwei/colm-disaster-simulation-system)",
             )
             .header(
                 "Accept",

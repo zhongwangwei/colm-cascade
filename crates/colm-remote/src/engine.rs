@@ -876,7 +876,7 @@ pub fn cache_dir() -> PathBuf {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".cache"))
     };
-    base.join("edu.sysu.colm.desktop").join("engines")
+    base.join("edu.sysu.colm.disaster").join("engines")
 }
 
 /// 缓存里与某份源码快照对应的预编包文件名。带快照标识，免得源码改了还在用旧程序。

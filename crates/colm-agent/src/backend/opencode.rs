@@ -187,7 +187,7 @@ fn setup_command(exe: &Path, profile: &Path) -> String {
 }
 fn configuration(launch: Option<&Launch>) -> Value {
     let rules = permission(launch.is_some_and(|l| l.web));
-    let mut config = json!({"update":"disable","share":"disabled","snapshots":false,"formatter":false,"lsp":false,"warming":false,"permissions":rules,"agents":{"colm":{"mode":"primary","system":launch.map(|l|format!("{}\nUse only colm MCP tools in this integration. Native shell, file, web and subagent tools are disabled.",l.instructions)).unwrap_or_else(||"CoLM Desktop model discovery".to_owned()),"permissions":rules}}});
+    let mut config = json!({"update":"disable","share":"disabled","snapshots":false,"formatter":false,"lsp":false,"warming":false,"permissions":rules,"agents":{"colm":{"mode":"primary","system":launch.map(|l|format!("{}\nUse only colm MCP tools in this integration. Native shell, file, web and subagent tools are disabled.",l.instructions)).unwrap_or_else(||"CoLM Disaster model discovery".to_owned()),"permissions":rules}}});
     if let Some(l) = launch {
         config["mcp"] = json!({"servers":{"colm":{"type":"local","command":[l.mcp_exe],"cwd":l.cwd,"environment":{crate::bridge::ENV_ADDR:l.bridge_addr,crate::bridge::ENV_TOKEN:l.bridge_token},"codemode":false,"protocol":"legacy"}}});
         let home = std::env::var_os("HOME")
@@ -561,7 +561,7 @@ impl OpenCodeSession {
             identifier(id)?;
             server.get(&format!("/api/session/{id}"))?["data"].clone()
         } else {
-            server.post("/api/session",&json!({"title":"CoLM-Desktop","agent":"colm","location":{"directory":self.launch.cwd},"permissions":permission(self.launch.web)}))?["data"].clone()
+            server.post("/api/session",&json!({"title":"CoLM Disaster","agent":"colm","location":{"directory":self.launch.cwd},"permissions":permission(self.launch.web)}))?["data"].clone()
         };
         let id = identifier(
             session["id"]

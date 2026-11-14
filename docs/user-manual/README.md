@@ -1,8 +1,8 @@
-# CoLM Desktop 用户手册
+# CoLM Disaster 用户手册
 
 **适用版本：** `0.3.0-beta.8`（测试版）  
 **平台：** macOS（Apple Silicon / Intel）、Windows x86_64、Linux x86_64  
-**手册截图：** 2026-11-07/08 在 macOS 上由真实窗口采集；示例项目为 `~/Desktop/Github/CoLM-Desktop/tmp/manual-project`（CN-Cng 示例算例，缩到 2008-01-01 → 2008-01-03 便于演示）。  
+**手册截图：** 2026-11-07/08 在 macOS 上由真实窗口采集；示例项目为 `tmp/manual-project`（CN-Cng 示例算例，缩到 2008-01-01 → 2008-01-03 便于演示）。  
 **附录：** [CLI 命令参考](appendices/appendix-cli.md) · [配置字段总表（964 项）](appendices/appendix-config-fields.md) · [参数库索引（1369 项）](appendices/appendix-tuning-parameters.md)
 
 > **警告：** 当前是 **Beta** 版本。请保留原始数据与算例备份；正式科研使用前独立核验结果。
@@ -42,9 +42,9 @@
 | 文件 | 用途 |
 |---|---|
 | [`README.md`](README.md) | 源文件（Markdown，适合 GitHub 浏览与继续编辑） |
-| [`CoLM-Desktop-用户手册.html`](CoLM-Desktop-用户手册.html) | 单文件 HTML（含封面，图片已内嵌，可直接浏览器打开/打印） |
-| [`CoLM-Desktop-用户手册.pdf`](CoLM-Desktop-用户手册.pdf) | PDF（含封面、全部附录与 48 张标注截图，适合分发/打印） |
-| [`CoLM-Desktop-用户手册.md`](CoLM-Desktop-用户手册.md) | 合并版 Markdown（正文 + 三个附录，便于全文搜索） |
+| [`CoLM-Disaster-用户手册.html`](CoLM-Disaster-用户手册.html) | 单文件 HTML（含封面，图片已内嵌，可直接浏览器打开/打印） |
+| [`CoLM-Disaster-用户手册.pdf`](CoLM-Disaster-用户手册.pdf) | PDF（含封面、全部附录与 48 张标注截图，适合分发/打印） |
+| [`CoLM-Disaster-用户手册.md`](CoLM-Disaster-用户手册.md) | 合并版 Markdown（正文 + 三个附录，便于全文搜索） |
 | [`images/`](images/) | 48 张真实窗口截图（含编号标注，JPEG） |
 | [`cover.html`](cover.html) / [`cover-preview.jpg`](cover-preview.jpg) | 封面设计稿（HTML 可视化 / 图片预览） |
 | [`appendices/`](appendices/) | CLI 命令、964 项配置字段、1369 项参数库三个附录 |
@@ -69,12 +69,12 @@
 
 #### 发行版安装包（推荐）
 
-从 [GitHub Releases](https://github.com/zhongwangwei/CoLM-Desktop/releases) 下载对应平台：
+从 [GitHub Releases](https://github.com/zhongwangwei/colm-disaster-simulation-system/releases) 下载对应平台：
 
 | 平台 | 文件 | 安装方式 |
 |---|---|---|
-| macOS Apple Silicon | `CoLM-Desktop_*_aarch64.dmg` | 打开 DMG，把 CoLM Desktop 拖进"应用程序" |
-| macOS Intel | `CoLM-Desktop_*_x64.dmg` | 同上 |
+| macOS Apple Silicon | `CoLM Disaster_*_aarch64.dmg` | 打开 DMG，把 CoLM Disaster 拖进"应用程序" |
+| macOS Intel | `CoLM Disaster_*_x64.dmg` | 同上 |
 | Windows x86_64 | `.msi` 或 `.exe` | 双击安装 |
 | Linux x86_64 | `.AppImage` / `.deb` / `.rpm` | AppImage 加执行权限直接运行；deb/rpm 用系统包管理器安装 |
 
@@ -476,7 +476,7 @@ tmp/manual-project/CN-Cng/runs/07fddf66…/
 | 显示名称 | 便于识别这条服务器连接的名称 |
 | SSH 别名/主机 | `~/.ssh/config` 里的 Host，或 `user@host`；land 集群当前使用登录节点别名 `land` |
 | 认证方式 | SSH config、密钥、密码或密钥与密码；按当前用户的服务器登录要求选择 |
-| 工作根目录 | 服务器上的 CoLM-Desktop 根目录（引擎、内核、作业、算例副本都在此） |
+| 工作根目录 | 服务器上的 CoLM Disaster 工作根目录（引擎、内核、作业、算例副本都在此） |
 | 调度器 | `auto` / `bare` / `slurm` / `lsf` / `pbs`；分区/队列、账号、时限 |
 | 节点与核数 | 设置节点数量和每节点核数，用于站点打包与并行预算 |
 | 环境准备（env script） | 在服务器每次远程命令前执行，例如 `module load ...` / `source /etc/profile.d/modules.sh; module load ...`。编 Fortran 内核/运行服务器作业都依赖它 |
@@ -601,7 +601,7 @@ Slurm 用户先点击“检查连接”，再到“高级设置”中的“分�
 - 可附加本机 PDF/DOCX/文本文档；
 - 联网搜索使用 DeepSeek Search API（需 Key）；
 - 文档检索可接本机 Xerj 节点（默认关闭；可用户自己运行，也可由应用托管固定版本）；
-- 模型/代码问题会路由官方 CoLM 与 CoLM-Desktop 仓库检索，回答带出处；不编造提交/PR。
+- 模型/代码问题会路由官方 CoLM 与上游 CoLM-Desktop 历史仓库检索，回答带出处；不编造提交/PR。
 
 ---
 
@@ -610,7 +610,7 @@ Slurm 用户先点击“检查连接”，再到“高级设置”中的“分�
 `colm-cli` 与桌面端使用同一套引擎/算例/模型注册表。安装包内路径（macOS）：
 
 ```text
-/Applications/CoLM Desktop.app/Contents/MacOS/colm-cli
+/Applications/CoLM Disaster.app/Contents/MacOS/colm-cli
 # 或源码构建产物
 target/release/colm-cli
 ```
@@ -626,7 +626,7 @@ colm-cli --help
 ### 18.1 通用约定
 
 - 大多数命令支持 `--json 1` 输出机器可读结果；
-- 模型相关命令可带 `--model-root <目录>`（默认 `~/Library/Application Support/CoLM-Desktop/models` 或对应平台目录）与 `--model-id/--model-revision`；
+- 模型相关命令可带 `--model-root <目录>`（默认 `~/Library/Application Support/edu.sysu.colm.disaster/models` 或对应平台目录）与 `--model-id/--model-revision`；
 - 远程命令共享 `--host`、`--root`、`--scheduler`、`--partition`、`--walltime`、`--env-script` 等选项；
 - 错误信息同时给中英文时，脚本可按固定文本匹配；退出码非 0 表示失败。
 
@@ -634,7 +634,7 @@ colm-cli --help
 
 ```bash
 # 扫描站点目录（--quick 跳过强迫场读取）
-colm-cli scan --dir "$HOME/Library/Application Support/edu.sysu.colm.desktop/examples/Sitedata" --quick 1
+colm-cli scan --dir "$HOME/Library/Application Support/edu.sysu.colm.disaster/examples/Sitedata" --quick 1
 
 # 从 CSV/TXT 建站点文件（带 rawdata 可抽取土壤等字段）
 colm-cli site-new --out ./CN-Demo_site.nc --lon 113.5 --lat 23.5 \
@@ -682,7 +682,7 @@ colm-cli history-subset ./my-project/CN-Cng --out ./subset --vars f_fevpa,f_fsen
 ### 18.4 模型版本
 
 ```bash
-colm-cli model-list --model-root "$HOME/Library/Application Support/CoLM-Desktop/models" --json 1
+colm-cli model-list --model-root "$HOME/Library/Application Support/edu.sysu.colm.disaster/models" --json 1
 colm-cli model-get --model-root ... --model-id official --model-revision 185
 colm-cli model-freeze --model-root ... --model-id <draft-id> --asset-root ./assets
 ```
@@ -702,12 +702,12 @@ colm-cli model-changes --model-root ... --version <id> --revision <n>
 
 ```bash
 # 构建远程 Fortran 内核（服务器需 gfortran + MPI + NetCDF-Fortran）
-colm-cli remote-kernel --host my-cluster --root /path/colm-desktop --preset default \
+colm-cli remote-kernel --host my-cluster --root /path/colm-disaster --preset default \
   --env-script 'source /etc/profile.d/modules.sh; module load gcc mpi netcdf' \
   --scheduler slurm --partition debug --walltime 00:30:00
 
 # 远程运行（Rust 引擎，默认；需本机内核目录提供宏清单）
-colm-cli remote-run ./my-project/CN-Cng --host my-cluster --root /path/colm-desktop \
+colm-cli remote-run ./my-project/CN-Cng --host my-cluster --root /path/colm-disaster \
   --kernel ./kernels/default --map /local/data=/server/data --upload-unmapped 1
 
 # 远程 Fortran 引擎
@@ -731,8 +731,8 @@ colm-cli remote-fetch ./site1 --host my-cluster --root ... --vars f_fevpa,f_fsen
 
 ```bash
 colm-cli remote-probe --host my-cluster
-colm-cli remote-kernels --host my-cluster --root /path/colm-desktop
-colm-cli remote-engines --host my-cluster --root /path/colm-desktop
+colm-cli remote-kernels --host my-cluster --root /path/colm-disaster
+colm-cli remote-engines --host my-cluster --root /path/colm-disaster
 colm-cli remote-load --host my-cluster
 colm-cli verify-completed-outputs ./my-project/CN-Cng
 ```
@@ -934,20 +934,18 @@ EXIT:0
 └── ...
 
 # 应用数据目录（macOS 示例）
-~/Library/Application Support/CoLM-Desktop/
+~/Library/Application Support/edu.sysu.colm.disaster/
 ├── models/                      # 模型注册表：versions/、sources/、drafts/、runs/
 ├── history.sqlite3              # 历史台账
 ├── openbench/                   # OpenBench 私有环境（可选）
-└── live-runs/                   # 运行中/残留标记
-
-~/Library/Application Support/edu.sysu.colm.desktop/
+├── live-runs/                   # 运行中/残留标记
 ├── remote.json                  # 远程服务器配置
 ├── assistant.json / assistant-keys.json  # 助手设置与 Key
 ├── examples/                    # 内置示例（Sitedata/Forcing/Observation/Runtime）
 └── recent.json                  # 最近项目与界面偏好
 ```
 
-> 不同平台目录不同：Windows 用 `%APPDATA%\CoLM-Desktop` 等，Linux 用 `~/.local/share/CoLM-Desktop`；桌面端会自动解析。命令行默认模型根目录与历史数据库跟随同一应用数据目录。
+> 不同平台目录不同：Windows 用 `%APPDATA%\edu.sysu.colm.disaster`，Linux 用 `~/.local/share/edu.sysu.colm.disaster`；桌面端会自动解析。命令行默认模型根目录与历史数据库跟随同一应用数据目录。
 
 ---
 

@@ -22,9 +22,9 @@ edition = "2021"
 rust-version = "1.88.0"
 license = "MIT OR Apache-2.0"
 authors = ["魏忠旺 <weizhw6@mail.sysu.edu.cn>"]
-description = "CoLM single-site simulation and evaluation desktop application"
-homepage = "https://github.com/zhongwangwei/CoLM-Desktop"
-repository = "https://github.com/zhongwangwei/CoLM-Desktop"
+description = "CoLM Disaster site, watershed, regional, and global simulation and forecast application"
+homepage = "https://github.com/zhongwangwei/colm-disaster-simulation-system"
+repository = "https://github.com/zhongwangwei/colm-disaster-simulation-system"
 # 这是研究模型的私有提取，永不上 crates.io。
 publish = false
 

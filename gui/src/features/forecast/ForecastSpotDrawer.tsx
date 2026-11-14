@@ -2,11 +2,15 @@ import { useMemo, useState } from 'react';
 import type uPlot from 'uplot';
 import { ForecastLineChart, type ForecastSeriesSpec, type ThresholdLine } from './ForecastCharts';
 import {
+  alignBaselineSeriesToTarget,
   buildCellSpotSeries,
   buildWindyStripColumns,
+  extractSpotSoilProfile,
   findOutletCell,
+  formatSignedDelta,
   igbpLandtypeLabel,
   severityLabel,
+  type ComparisonAlignMode,
   type ForecastReport,
   type ForecastSeries,
   type RegionalCellSummary,
@@ -14,8 +18,26 @@ import {
 } from './forecast-model';
 import { exportForecastText } from './forecast-api';
 
-export type SpotChartTab = 'hydro' | 'soil_fos' | 'energy_snow' | 'forcing';
+export type SpotChartTab = 'hydro' | 'soil_fos' | 'soil_profile' | 'energy_snow' | 'forcing';
 export type SpotTargetKind = 'cell' | 'outlet' | 'domain';
+
+function soilMoistureColor(satPct: number): string {
+  const s = Math.max(0, Math.min(100, satPct));
+  if (s >= 88) return '#1d4ed8';
+  if (s >= 72) return '#0284c7';
+  if (s >= 56) return '#38bdf8';
+  if (s >= 38) return '#eab308';
+  return '#d97706';
+}
+
+function soilTempColor(tempC: number): string {
+  if (tempC < 0) return '#38bdf8';
+  if (tempC < 6) return '#06b6d4';
+  if (tempC < 12) return '#2dd4bf';
+  if (tempC < 18) return '#facc15';
+  if (tempC < 24) return '#fb923c';
+  return '#ef4444';
+}
 
 function weatherGlyph(icon: WindyWeatherIcon): string {
   switch (icon) {
@@ -46,6 +68,9 @@ export type ForecastSpotDrawerProps = {
   onToggleExpanded: () => void;
   onSelectCell: (cell: RegionalCellSummary | null) => void;
   onHourChange: (hourIdx: number) => void;
+  compareReport?: ForecastReport | null;
+  compareLabel?: string | null;
+  compareAlignMode?: ComparisonAlignMode;
 };
 
 export default function ForecastSpotDrawer({
@@ -58,9 +83,17 @@ export default function ForecastSpotDrawer({
   onToggleExpanded,
   onSelectCell,
   onHourChange,
+  compareReport = null,
+  compareLabel = null,
+  compareAlignMode = 'epoch',
 }: ForecastSpotDrawerProps) {
   const [chartTab, setChartTab] = useState<SpotChartTab>('hydro');
   const [targetMode, setTargetMode] = useState<SpotTargetKind>(selectedCell ? 'cell' : 'domain');
+  const [soilHeatmapMode, setSoilHeatmapMode] = useState<'moisture' | 'temp'>('moisture');
+  const [hoveredProfileCell, setHoveredProfileCell] = useState<{
+    layerIdx: number;
+    hourIdx: number;
+  } | null>(null);
 
   const reg = report.regional ?? null;
   const outletCell = useMemo(() => (reg ? findOutletCell(reg) : null), [reg]);
@@ -130,6 +163,30 @@ export default function ForecastSpotDrawer({
   const hasColm = Boolean(report.summary.colm_executed || colmRnof.length > 0);
   const hasEnsemble = Boolean(precipP90.length > 0 && precipP10.length > 0);
 
+  const clampedActiveHour =
+    targetSeries.time_iso.length > 0
+      ? Math.max(0, Math.min(Math.round(activeHourIdx), targetSeries.time_iso.length - 1))
+      : 0;
+
+  const soilProfile = useMemo(
+    () => extractSpotSoilProfile(targetSeries, hasColm),
+    [targetSeries, hasColm],
+  );
+
+  const alignedBaseline = useMemo(
+    () =>
+      compareReport
+        ? alignBaselineSeriesToTarget(
+            report,
+            targetSeries,
+            compareReport,
+            targetCell,
+            compareAlignMode,
+          )
+        : null,
+    [compareReport, report, targetSeries, targetCell, compareAlignMode],
+  );
+
   const chartConfig = useMemo<{
     data: uPlot.AlignedData;
     seriesSpecs: ForecastSeriesSpec[];
@@ -176,6 +233,20 @@ export default function ForecastSpotDrawer({
         seriesData.push(colmSurf);
         rightAxisLabel = 'm³/m³';
       }
+      if (alignedBaseline && alignedBaseline.time_iso.length === t.length) {
+        const baseSat = alignedBaseline.colm_soil_sat_pct?.length
+          ? alignedBaseline.colm_soil_sat_pct
+          : alignedBaseline.saturation_proxy_pct;
+        if (baseSat.length === t.length) {
+          specs.push({
+            label: en ? 'Baseline Sat (%)' : '基准饱和度 (%)',
+            stroke: '#a855f7',
+            dash: [5, 4],
+            width: 1.7,
+          });
+          seriesData.push(baseSat);
+        }
+      }
       return {
         data: [t, ...seriesData] as uPlot.AlignedData,
         seriesSpecs: specs,
@@ -205,6 +276,8 @@ export default function ForecastSpotDrawer({
       const thresholds: ThresholdLine[] = [
         { value: 0, label: '0°C', stroke: '#38bdf8', scale: 'y2' },
       ];
+      const seriesList: (number | null)[][] = [scv, tgrnd];
+      let rightAxisLabel = '°C';
       if (colmRnet.length === t.length) {
         specs.push({
           label: en ? 'Net Rad Rnet (W/m²)' : '净辐射 Rnet (W/m²)',
@@ -213,58 +286,88 @@ export default function ForecastSpotDrawer({
           width: 1.4,
           scale: 'y2',
         });
-        return {
-          data: [t, scv, tgrnd, colmRnet] as uPlot.AlignedData,
-          seriesSpecs: specs,
-          thresholds,
-          leftAxisLabel: 'mm',
-          rightAxisLabel: '°C / W·m⁻²',
-        };
+        seriesList.push(colmRnet);
+        rightAxisLabel = '°C / W·m⁻²';
+      }
+      if (alignedBaseline && alignedBaseline.time_iso.length === t.length) {
+        const baseTgrnd = alignedBaseline.colm_t_grnd_c?.length
+          ? alignedBaseline.colm_t_grnd_c
+          : alignedBaseline.temp_c;
+        if (baseTgrnd.length === t.length) {
+          specs.push({
+            label: en ? 'Baseline T_grnd (°C)' : '基准地表温度 (°C)',
+            stroke: '#a855f7',
+            dash: [5, 4],
+            width: 1.7,
+            scale: 'y2',
+          });
+          seriesList.push(baseTgrnd);
+        }
       }
       return {
-        data: [t, scv, tgrnd] as uPlot.AlignedData,
+        data: [t, ...seriesList] as uPlot.AlignedData,
         seriesSpecs: specs,
         thresholds,
         leftAxisLabel: 'mm',
-        rightAxisLabel: '°C',
+        rightAxisLabel,
       };
     }
 
     if (chartTab === 'forcing') {
       if (hasEnsemble) {
+        const specs: ForecastSeriesSpec[] = [
+          { label: 'P90 (mm/h)', stroke: '#f43f5e', dash: [4, 3], width: 1.6 },
+          {
+            label: 'P50 Median (mm/h)',
+            stroke: '#0ea5e9',
+            fill: 'rgba(14,165,233,0.16)',
+            width: 2.2,
+          },
+          { label: 'P10 (mm/h)', stroke: '#94a3b8', dash: [3, 3], width: 1.4 },
+        ];
+        const seriesList: (number | null)[][] = [
+          precipP90,
+          precipP50.length ? precipP50 : targetSeries.precip_mm_h,
+          precipP10,
+        ];
+        if (alignedBaseline && alignedBaseline.precip_mm_h.length === t.length) {
+          specs.push({
+            label: en ? 'Baseline Precip (mm/h)' : '基准降水 (mm/h)',
+            stroke: '#a855f7',
+            dash: [5, 4],
+            width: 1.7,
+          });
+          seriesList.push(alignedBaseline.precip_mm_h);
+        }
         return {
-          data: [
-            t,
-            precipP90,
-            precipP50.length ? precipP50 : targetSeries.precip_mm_h,
-            precipP10,
-          ] as uPlot.AlignedData,
-          seriesSpecs: [
-            { label: 'P90 (mm/h)', stroke: '#f43f5e', dash: [4, 3], width: 1.6 },
-            {
-              label: 'P50 Median (mm/h)',
-              stroke: '#0ea5e9',
-              fill: 'rgba(14,165,233,0.16)',
-              width: 2.2,
-            },
-            { label: 'P10 (mm/h)', stroke: '#94a3b8', dash: [3, 3], width: 1.4 },
-          ],
+          data: [t, ...seriesList] as uPlot.AlignedData,
+          seriesSpecs: specs,
           thresholds: [],
           leftAxisLabel: 'mm/h',
         };
       }
+      const specs: ForecastSeriesSpec[] = [
+        { label: en ? 'Air Temp (°C)' : '气温 (°C)', stroke: '#f97316', width: 2 },
+        { label: en ? 'Wind 10m (m/s)' : '风速 (m/s)', stroke: '#22d3ee', width: 1.6 },
+        { label: en ? 'RH (%)' : '相对湿度 (%)', stroke: '#818cf8', width: 1.4, scale: 'y2' },
+      ];
+      const seriesList: (number | null)[][] = [
+        targetSeries.temp_c,
+        targetSeries.wind_ms,
+        targetSeries.rh_pct,
+      ];
+      if (alignedBaseline && alignedBaseline.temp_c.length === t.length) {
+        specs.push({
+          label: en ? 'Baseline Temp (°C)' : '基准气温 (°C)',
+          stroke: '#a855f7',
+          dash: [5, 4],
+          width: 1.7,
+        });
+        seriesList.push(alignedBaseline.temp_c);
+      }
       return {
-        data: [
-          t,
-          targetSeries.temp_c,
-          targetSeries.wind_ms,
-          targetSeries.rh_pct,
-        ] as uPlot.AlignedData,
-        seriesSpecs: [
-          { label: en ? 'Air Temp (°C)' : '气温 (°C)', stroke: '#f97316', width: 2 },
-          { label: en ? 'Wind 10m (m/s)' : '风速 (m/s)', stroke: '#22d3ee', width: 1.6 },
-          { label: en ? 'RH (%)' : '相对湿度 (%)', stroke: '#818cf8', width: 1.4, scale: 'y2' },
-        ],
+        data: [t, ...seriesList] as uPlot.AlignedData,
+        seriesSpecs: specs,
         thresholds: [{ value: 0, label: '0°C', stroke: '#38bdf8' }],
         leftAxisLabel: '°C / m·s⁻¹',
         rightAxisLabel: '%',
@@ -313,6 +416,36 @@ export default function ForecastSpotDrawer({
       seriesList.push(colmQinfl);
     }
 
+    if (alignedBaseline && alignedBaseline.time_iso.length === t.length) {
+      if (
+        routed.length === t.length &&
+        alignedBaseline.routed_discharge_m3s &&
+        alignedBaseline.routed_discharge_m3s.length === t.length
+      ) {
+        specs.push({
+          label: en ? 'Baseline Q (m³/s)' : '基准流量 Q (m³/s)',
+          stroke: '#a855f7',
+          dash: [5, 4],
+          width: 1.7,
+          scale: 'y2',
+        });
+        seriesList.push(alignedBaseline.routed_discharge_m3s);
+      } else {
+        const baseRunoff = alignedBaseline.colm_rnof_mm_h?.length
+          ? alignedBaseline.colm_rnof_mm_h
+          : alignedBaseline.runoff_proxy_mm_h;
+        if (baseRunoff.length === t.length) {
+          specs.push({
+            label: en ? 'Baseline Runoff (mm/h)' : '基准产流 (mm/h)',
+            stroke: '#a855f7',
+            dash: [5, 4],
+            width: 1.7,
+          });
+          seriesList.push(baseRunoff);
+        }
+      }
+    }
+
     return {
       data: [t, ...seriesList] as uPlot.AlignedData,
       seriesSpecs: specs,
@@ -323,6 +456,7 @@ export default function ForecastSpotDrawer({
   }, [
     chartTab,
     targetSeries,
+    alignedBaseline,
     hasColm,
     hasEnsemble,
     en,
@@ -455,6 +589,37 @@ export default function ForecastSpotDrawer({
               </span>
             </>
           )}
+          {alignedBaseline &&
+            compareReport &&
+            (() => {
+              const pDelta =
+                (targetSeries.precip_mm_h[clampedActiveHour] ?? 0) -
+                (alignedBaseline.precip_mm_h[clampedActiveHour] ?? 0);
+              const qBase = alignedBaseline.routed_discharge_m3s;
+              const useQ = Boolean(
+                hasHydro &&
+                routed.length === targetSeries.time_iso.length &&
+                qBase &&
+                qBase.length === targetSeries.time_iso.length,
+              );
+              const secondDelta = useQ
+                ? `ΔQ ${formatSignedDelta('discharge', (routed[clampedActiveHour] ?? 0) - (qBase?.[clampedActiveHour] ?? 0))} m³/s`
+                : `ΔR ${formatSignedDelta(
+                    'runoff',
+                    ((hasColm && colmRnof.length ? colmRnof : targetSeries.runoff_proxy_mm_h)[
+                      clampedActiveHour
+                    ] ?? 0) -
+                      ((alignedBaseline.colm_rnof_mm_h?.length
+                        ? alignedBaseline.colm_rnof_mm_h
+                        : alignedBaseline.runoff_proxy_mm_h)[clampedActiveHour] ?? 0),
+                  )} mm/h`;
+              return (
+                <span className="wf-compare-badge" data-testid="spot-compare-badge">
+                  ⚖ vs {compareLabel ?? compareReport.source_label} · ΔP{' '}
+                  {formatSignedDelta('precip', pDelta)} mm/h · {secondDelta}
+                </span>
+              );
+            })()}
         </div>
 
         <div className="wf-spot-actions">
@@ -583,7 +748,13 @@ export default function ForecastSpotDrawer({
                       key={col.hourIndex}
                       className={`wf-strip-td ${col.hourIndex === closestStripHour ? 'is-active' : ''}`}
                       onClick={() => onHourChange(col.hourIndex)}
+                      title={
+                        col.windDirDeg != null
+                          ? `${en ? col.windCardinalEn : col.windCardinalZh} (${Math.round(col.windDirDeg)}°) · ${col.windMs.toFixed(1)} m/s`
+                          : `${col.windMs.toFixed(1)} m/s`
+                      }
                     >
+                      {col.windArrow !== '•' ? `${col.windArrow} ` : ''}
                       {col.windMs.toFixed(0)}
                     </td>
                   ))}
@@ -639,6 +810,7 @@ export default function ForecastSpotDrawer({
                 [
                   ['hydro', en ? 'Hydrology & Runoff' : '水文产汇流'],
                   ['soil_fos', en ? 'Soil Moisture & FoS' : '土壤水与滑坡 FoS'],
+                  ['soil_profile', en ? 'Soil Profile (z–t)' : '土壤剖面热力图'],
                   ['energy_snow', en ? 'Snow & Energy' : '融雪与地表能量'],
                   [
                     'forcing',
@@ -664,22 +836,175 @@ export default function ForecastSpotDrawer({
               ))}
             </div>
             <div className="wf-spot-uplot-wrap">
-              <ForecastLineChart
-                data={chartConfig.data}
-                seriesSpecs={chartConfig.seriesSpecs}
-                theme={theme}
-                height={188}
-                t0EpochS={report.summary.t0_epoch_s}
-                t0Label={en ? 'T0 Analysis' : 'T0 起报边界'}
-                thresholds={chartConfig.thresholds}
-                leftAxisLabel={chartConfig.leftAxisLabel}
-                rightAxisLabel={chartConfig.rightAxisLabel}
-                onHoverIndex={(idx) => {
-                  if (idx != null && idx >= 0) {
-                    onHourChange(idx);
-                  }
-                }}
-              />
+              {chartTab === 'soil_profile' ? (
+                (() => {
+                  const rows = soilProfile.layerLabels.length;
+                  const cols = Math.max(1, targetSeries.time_iso.length);
+                  const padL = 56;
+                  const padR = 12;
+                  const padT = 10;
+                  const padB = 22;
+                  const plotW = 680 - padL - padR;
+                  const plotH = 162 - padT - padB;
+                  const rowH = plotH / Math.max(1, rows);
+                  const colW = plotW / cols;
+                  const t0Idx = report.summary.t0_index ?? 0;
+                  const probeL = Math.max(
+                    0,
+                    Math.min(hoveredProfileCell?.layerIdx ?? 0, Math.max(0, rows - 1)),
+                  );
+                  const probeH = Math.max(
+                    0,
+                    Math.min(hoveredProfileCell?.hourIdx ?? clampedActiveHour, cols - 1),
+                  );
+                  const sourceBadge =
+                    soilProfile.sourceKind === 'colm10'
+                      ? 'CoLM 10-Layer (0–3.8m)'
+                      : soilProfile.sourceKind === 'nwp3'
+                        ? 'NWP 3-Layer (0–1m)'
+                        : '5-Layer Profile';
+                  const probeM = soilProfile.moistureM3m3[probeL]?.[probeH] ?? 0;
+                  const probeSat = soilProfile.saturationPct[probeL]?.[probeH] ?? 0;
+                  const probeT = soilProfile.tempC[probeL]?.[probeH] ?? 0;
+                  const probeIso = (targetSeries.time_iso[probeH] ?? '')
+                    .replace('T', ' ')
+                    .slice(5, 16);
+                  const cursorStroke = theme === 'light' ? '#0f172a' : '#f8fafc';
+                  const tickIndices = Array.from(
+                    new Set([0, t0Idx, Math.floor(cols / 2), cols - 1]),
+                  ).filter((i) => i >= 0 && i < cols);
+
+                  return (
+                    <div className="wf-soil-heatmap-wrap" data-testid="soil-profile-heatmap">
+                      <div className="wf-soil-heatmap-head">
+                        <span className="wf-soil-source-badge">{sourceBadge}</span>
+                        <div className="wf-soil-mode-pills">
+                          <button
+                            type="button"
+                            data-testid="soil-heatmap-mode-moisture"
+                            className={`wf-pill-btn ${soilHeatmapMode === 'moisture' ? 'is-active' : ''}`}
+                            onClick={() => setSoilHeatmapMode('moisture')}
+                          >
+                            θ / Sat%
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="soil-heatmap-mode-temp"
+                            className={`wf-pill-btn ${soilHeatmapMode === 'temp' ? 'is-active' : ''}`}
+                            onClick={() => setSoilHeatmapMode('temp')}
+                          >
+                            T_soil °C
+                          </button>
+                        </div>
+                        <span className="wf-soil-probe-readout" data-testid="soil-heatmap-readout">
+                          {soilProfile.layerLabels[probeL]} · {probeIso} · {probeM.toFixed(3)} m³/m³
+                          ({probeSat.toFixed(0)}%) · {probeT.toFixed(1)}°C
+                        </span>
+                      </div>
+                      <svg
+                        viewBox="0 0 680 162"
+                        className="wf-soil-heatmap-svg"
+                        preserveAspectRatio="none"
+                      >
+                        {soilProfile.layerLabels.map((label, lIdx) => {
+                          const y = padT + lIdx * rowH;
+                          return (
+                            <g key={label}>
+                              <text
+                                x={padL - 5}
+                                y={y + rowH * 0.5 + 3}
+                                textAnchor="end"
+                                className="wf-soil-axis-text"
+                              >
+                                {label}
+                              </text>
+                              {Array.from({ length: cols }, (_, hIdx) => {
+                                const satVal = soilProfile.saturationPct[lIdx]?.[hIdx] ?? 45;
+                                const tempVal = soilProfile.tempC[lIdx]?.[hIdx] ?? 12;
+                                const fill =
+                                  soilHeatmapMode === 'moisture'
+                                    ? soilMoistureColor(satVal)
+                                    : soilTempColor(tempVal);
+                                const isProbe =
+                                  hoveredProfileCell?.layerIdx === lIdx &&
+                                  hoveredProfileCell?.hourIdx === hIdx;
+                                return (
+                                  <rect
+                                    key={hIdx}
+                                    x={padL + hIdx * colW}
+                                    y={y}
+                                    width={Math.max(1.2, colW + 0.3)}
+                                    height={Math.max(2, rowH - 0.8)}
+                                    fill={fill}
+                                    stroke={isProbe ? cursorStroke : 'none'}
+                                    strokeWidth={isProbe ? 1 : 0}
+                                    style={{ cursor: 'pointer' }}
+                                    onMouseEnter={() =>
+                                      setHoveredProfileCell({ layerIdx: lIdx, hourIdx: hIdx })
+                                    }
+                                    onClick={() => onHourChange(hIdx)}
+                                  />
+                                );
+                              })}
+                            </g>
+                          );
+                        })}
+                        {t0Idx >= 0 && t0Idx < cols && (
+                          <line
+                            x1={padL + (t0Idx + 0.5) * colW}
+                            y1={padT}
+                            x2={padL + (t0Idx + 0.5) * colW}
+                            y2={padT + plotH}
+                            stroke="#fbbf24"
+                            strokeWidth={1.4}
+                            strokeDasharray="3 2"
+                            pointerEvents="none"
+                          />
+                        )}
+                        <line
+                          x1={padL + (clampedActiveHour + 0.5) * colW}
+                          y1={padT}
+                          x2={padL + (clampedActiveHour + 0.5) * colW}
+                          y2={padT + plotH}
+                          stroke={cursorStroke}
+                          strokeWidth={1.6}
+                          pointerEvents="none"
+                        />
+                        {tickIndices.map((hIdx) => (
+                          <text
+                            key={hIdx}
+                            x={padL + (hIdx + 0.5) * colW}
+                            y={padT + plotH + 14}
+                            textAnchor="middle"
+                            className="wf-soil-axis-text"
+                          >
+                            {hIdx === t0Idx
+                              ? 'T0'
+                              : (targetSeries.time_iso[hIdx] ?? '').slice(11, 16)}
+                          </text>
+                        ))}
+                      </svg>
+                    </div>
+                  );
+                })()
+              ) : (
+                <ForecastLineChart
+                  data={chartConfig.data}
+                  seriesSpecs={chartConfig.seriesSpecs}
+                  theme={theme}
+                  height={188}
+                  t0EpochS={report.summary.t0_epoch_s}
+                  t0Label={en ? 'T0 Analysis' : 'T0 起报边界'}
+                  thresholds={chartConfig.thresholds}
+                  leftAxisLabel={chartConfig.leftAxisLabel}
+                  rightAxisLabel={chartConfig.rightAxisLabel}
+                  onHoverIndex={(idx) => {
+                    if (idx != null && idx >= 0) {
+                      onHourChange(idx);
+                    }
+                  }}
+                />
+              )}
             </div>
           </div>
         </div>

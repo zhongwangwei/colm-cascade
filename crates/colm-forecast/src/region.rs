@@ -563,6 +563,16 @@ impl RegionalHourlyGrid {
                 .push(mean_opt_slice(&weighted, |h| &h.precipitation, t));
             out.wind_speed_10m
                 .push(mean_opt_slice(&weighted, |h| &h.wind_speed_10m, t));
+            let dir_samples: Vec<(f64, f64, f64)> = weighted
+                .iter()
+                .filter_map(|&(h, w)| {
+                    let dir = h.wind_direction_10m.get(t).copied().flatten()?;
+                    let spd = h.wind_speed_10m.get(t).copied().flatten().unwrap_or(2.0);
+                    Some((spd, dir, w))
+                })
+                .collect();
+            out.wind_direction_10m
+                .push(crate::client::vector_mean_wind_dir_deg(&dir_samples));
             out.shortwave_radiation
                 .push(mean_opt_slice(&weighted, |h| &h.shortwave_radiation, t));
             out.cloud_cover
@@ -760,6 +770,8 @@ pub struct RegionalCellSeries {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wind_ms: Vec<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wind_dir_deg: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub psurf_hpa: Vec<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sw_down_w_m2: Vec<f64>,
@@ -805,6 +817,12 @@ pub struct RegionalCellSeries {
     pub precip_prob_ge3_pct: Vec<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub precip_prob_ge10_pct: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soil_layer_depths_cm: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soil_moisture_layers_m3m3: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soil_temp_layers_c: Vec<Vec<f64>>,
 }
 
 /// Per-cell physical and multi-hazard diagnostic summary for spatial choropleth & hotspot tables.

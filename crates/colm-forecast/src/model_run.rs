@@ -25,6 +25,10 @@ const DZ_SOIL_10: [f64; 10] = [
     0.0175, 0.0276, 0.0455, 0.0750, 0.1236, 0.2038, 0.3360, 0.5539, 0.9133, 1.5060,
 ];
 
+/// CoLM standard 10-layer bottom cumulative depths in centimeters (`0–380.2 cm`).
+pub const COLM_SOIL_DEPTHS_CM: [f64; 10] =
+    [1.8, 4.5, 9.1, 16.6, 29.0, 49.4, 83.0, 138.4, 229.7, 380.2];
+
 /// CoLM canonical canopy top heights by IGBP class 1..=17 (from `MOD_Const_LC.F90`).
 const HTOP0_IGBP: [f64; 17] = [
     17.0, 35.0, 17.0, 20.0, 20.0, 0.5, 0.5, 1.0, 0.5, 0.5, 0.5, 0.5, 1.0, 0.5, 0.5, 0.5, 0.5,
@@ -236,6 +240,10 @@ pub struct ColmHourlyOutputs {
     pub fsena_w_m2: Vec<f64>,
     pub rnet_w_m2: Vec<f64>,
     pub etr_mm_h: Vec<f64>,
+    /// Optional 10-layer CoLM volumetric soil water profile `[layer 0..10][hour]` (m3/m3).
+    pub soil_liq_layers_m3m3: Vec<Vec<f64>>,
+    /// Optional 10-layer CoLM soil temperature profile `[layer 0..10][hour]` (deg C).
+    pub soil_temp_layers_c: Vec<Vec<f64>>,
 }
 
 /// Build an ASCII-safe case identifier accepted by CoLM file paths and Fortran/Rust namelists.
@@ -994,6 +1002,8 @@ struct HistSeriesAccumulator {
     qinfl_mm_s: Vec<Option<f64>>,
     h2osoi_surf: Vec<Option<f64>>,
     h2osoi_root: Vec<Option<f64>>,
+    h2osoi_layers: Vec<[Option<f64>; 10]>,
+    t_soisno_layers: Vec<[Option<f64>; 10]>,
     scv_mm: Vec<Option<f64>>,
     snowdp_m: Vec<Option<f64>>,
     t_grnd_k: Vec<Option<f64>>,
@@ -1033,23 +1043,20 @@ fn read_var_timestep_means(file: &netcdf::File, name: &str, n_time: usize) -> Ve
         .collect()
 }
 
-fn read_h2osoi_profiles(
+fn read_10layer_var(
     file: &netcdf::File,
+    var_name: &str,
     n_time: usize,
-) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
-    let Some(var) = file.variable("f_h2osoi") else {
-        return (vec![None; n_time], vec![None; n_time]);
-    };
+) -> Option<Vec<[Option<f64>; 10]>> {
+    let var = file.variable(var_name)?;
     let dims: Vec<(String, usize)> = var
         .dimensions()
         .iter()
         .map(|d| (d.name(), d.len()))
         .collect();
-    let Ok(vals) = var.get_values::<f64, _>(..) else {
-        return (vec![None; n_time], vec![None; n_time]);
-    };
+    let vals = var.get_values::<f64, _>(..).ok()?;
     if n_time == 0 || vals.is_empty() {
-        return (vec![None; n_time], vec![None; n_time]);
+        return None;
     }
 
     let n_lev = dims
@@ -1062,7 +1069,6 @@ fn read_h2osoi_profiles(
         .unwrap_or(10)
         .max(1);
 
-    // Dimensions in colm-hist single-point output are ordered `(time, soil, ...)` or `(time, ..., soil)`.
     let per_time = vals.len() / n_time;
     let spatial = (per_time / n_lev).max(1);
     let soil_is_dim1 = dims
@@ -1073,12 +1079,16 @@ fn read_h2osoi_profiles(
         })
         .unwrap_or(true);
 
-    let mut surf = Vec::with_capacity(n_time);
-    let mut root = Vec::with_capacity(n_time);
+    // `f_t_soisno` carries `[snow_layers..., soil_layers[0..10]]` across dimension `soilsnow`
+    let soil_offset = n_lev.saturating_sub(10);
+    let active_layers = n_lev.min(10);
+
+    let mut out = Vec::with_capacity(n_time);
     for t in 0..n_time {
         let block = &vals[t * per_time..(t + 1) * per_time];
-        let mut profile = Vec::with_capacity(n_lev);
-        for k in 0..n_lev {
+        let mut layers = [None; 10];
+        for (l, slot) in layers.iter_mut().enumerate().take(active_layers) {
+            let k = soil_offset + l;
             let mut sum = 0.0;
             let mut count = 0usize;
             for p in 0..spatial {
@@ -1092,12 +1102,28 @@ fn read_h2osoi_profiles(
                     count += 1;
                 }
             }
-            profile.push(if count > 0 {
-                sum / count as f64
-            } else {
-                f64::NAN
-            });
+            *slot = (count > 0).then(|| sum / count as f64);
         }
+        out.push(layers);
+    }
+    Some(out)
+}
+
+type H2osoiProfiles = (Vec<Option<f64>>, Vec<Option<f64>>, Vec<[Option<f64>; 10]>);
+
+fn read_h2osoi_profiles(file: &netcdf::File, n_time: usize) -> H2osoiProfiles {
+    let Some(layers) = read_10layer_var(file, "f_h2osoi", n_time) else {
+        return (
+            vec![None; n_time],
+            vec![None; n_time],
+            vec![[None; 10]; n_time],
+        );
+    };
+
+    let mut surf = Vec::with_capacity(n_time);
+    let mut root = Vec::with_capacity(n_time);
+    for row in &layers {
+        let profile: Vec<f64> = row.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
         let valid_count = profile.iter().filter(|v| v.is_finite()).count();
         if valid_count == 0 {
             surf.push(None);
@@ -1107,7 +1133,11 @@ fn read_h2osoi_profiles(
             root.push(Some(depth_weighted_mean(&profile, 0.60)));
         }
     }
-    (surf, root)
+    (surf, root, layers)
+}
+
+fn read_t_soisno_profiles(file: &netcdf::File, n_time: usize) -> Vec<[Option<f64>; 10]> {
+    read_10layer_var(file, "f_t_soisno", n_time).unwrap_or_else(|| vec![[None; 10]; n_time])
 }
 
 fn read_history_series(hist_files: &[PathBuf]) -> Result<HistSeriesAccumulator> {
@@ -1119,6 +1149,8 @@ fn read_history_series(hist_files: &[PathBuf]) -> Result<HistSeriesAccumulator> 
         qinfl_mm_s: Vec::new(),
         h2osoi_surf: Vec::new(),
         h2osoi_root: Vec::new(),
+        h2osoi_layers: Vec::new(),
+        t_soisno_layers: Vec::new(),
         scv_mm: Vec::new(),
         snowdp_m: Vec::new(),
         t_grnd_k: Vec::new(),
@@ -1157,9 +1189,12 @@ fn read_history_series(hist_files: &[PathBuf]) -> Result<HistSeriesAccumulator> 
             .extend(read_var_timestep_means(&file, "f_rnof", n_time));
         acc.qinfl_mm_s
             .extend(read_var_timestep_means(&file, "f_qinfl", n_time));
-        let (surf, root) = read_h2osoi_profiles(&file, n_time);
+        let (surf, root, h2osoi_10) = read_h2osoi_profiles(&file, n_time);
         acc.h2osoi_surf.extend(surf);
         acc.h2osoi_root.extend(root);
+        acc.h2osoi_layers.extend(h2osoi_10);
+        acc.t_soisno_layers
+            .extend(read_t_soisno_profiles(&file, n_time));
         acc.scv_mm
             .extend(read_var_timestep_means(&file, "f_scv", n_time));
         acc.snowdp_m
@@ -1567,6 +1602,28 @@ fn finalize_colm_case(
         })
         .count();
 
+    let align_layer_matrix = |src: &[[Option<f64>; 10]], scale: f64, offset: f64, default: f64| {
+        let has_any = src.iter().any(|row| row.iter().any(|opt| opt.is_some()));
+        if !has_any {
+            return Vec::new();
+        }
+        (0..10)
+            .map(|l| {
+                let col: Vec<Option<f64>> = src.iter().map(|row| row[l]).collect();
+                align_nearest(
+                    &raw.times_epoch_s,
+                    &col,
+                    expected_epochs_s,
+                    scale,
+                    offset,
+                    default,
+                )
+            })
+            .collect()
+    };
+    let soil_liq_layers_m3m3 = align_layer_matrix(&raw.h2osoi_layers, 1.0, 0.0, 0.25);
+    let soil_temp_layers_c = align_layer_matrix(&raw.t_soisno_layers, 1.0, -273.15, 10.0);
+
     let runtime_ms = prep.started.elapsed().as_millis() as u64;
     Ok(ColmHourlyOutputs {
         metadata: ColmRunMetadata {
@@ -1593,6 +1650,8 @@ fn finalize_colm_case(
         fsena_w_m2,
         rnet_w_m2,
         etr_mm_h,
+        soil_liq_layers_m3m3,
+        soil_temp_layers_c,
     })
 }
 
@@ -1810,6 +1869,39 @@ pub fn run_regional_colm(
         out
     };
 
+    let mean_layer_mat = |get: fn(&ColmHourlyOutputs) -> &[Vec<f64>]| -> Vec<Vec<f64>> {
+        let n_layers = active_weighted
+            .iter()
+            .filter_map(|&(_, idx)| cell_outputs[idx].as_ref())
+            .map(|c| get(c).len())
+            .max()
+            .unwrap_or(0);
+        if n_layers == 0 {
+            return Vec::new();
+        }
+        (0..n_layers)
+            .map(|l| {
+                let mut out = vec![0.0; n_steps];
+                for (t, slot) in out.iter_mut().enumerate().take(n_steps) {
+                    let mut num = 0.0;
+                    let mut den = 0.0;
+                    for &(w, idx) in &active_weighted {
+                        if let Some(cell) = cell_outputs[idx].as_ref() {
+                            if let Some(&v) = get(cell).get(l).and_then(|row| row.get(t)) {
+                                if v.is_finite() {
+                                    num += w * v;
+                                    den += w;
+                                }
+                            }
+                        }
+                    }
+                    *slot = if den > 0.0 { num / den } else { 0.0 };
+                }
+                out
+            })
+            .collect()
+    };
+
     let sample_meta = cell_outputs
         .iter()
         .find_map(|o| o.as_ref())
@@ -1841,6 +1933,8 @@ pub fn run_regional_colm(
         fsena_w_m2: mean_vec(|c| &c.fsena_w_m2),
         rnet_w_m2: mean_vec(|c| &c.rnet_w_m2),
         etr_mm_h: mean_vec(|c| &c.etr_mm_h),
+        soil_liq_layers_m3m3: mean_layer_mat(|c| &c.soil_liq_layers_m3m3),
+        soil_temp_layers_c: mean_layer_mat(|c| &c.soil_temp_layers_c),
     };
 
     Ok(RegionalColmOutputs {

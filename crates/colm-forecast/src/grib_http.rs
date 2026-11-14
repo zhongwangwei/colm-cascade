@@ -508,6 +508,11 @@ pub(crate) fn build_hourly_series(
         let t = start_epoch + (idx as i64) * 3600;
         let inst = interp_inst(t);
         let wind = inst.u10_ms.hypot(inst.v10_ms);
+        let wind_dir = if wind > 1e-3 {
+            ((-inst.u10_ms).atan2(-inst.v10_ms).to_degrees()).rem_euclid(360.0)
+        } else {
+            0.0
+        };
         let (pr, sw, lw) = acc_hourly
             .get(&t)
             .copied()
@@ -520,6 +525,7 @@ pub(crate) fn build_hourly_series(
         hourly.surface_pressure.push(Some(inst.sp_hpa));
         hourly.precipitation.push(Some(pr));
         hourly.wind_speed_10m.push(Some(wind));
+        hourly.wind_direction_10m.push(Some(wind_dir));
         hourly.shortwave_radiation.push(Some(sw));
         hourly.cloud_cover.push(Some(inst.tcc_pct));
         hourly

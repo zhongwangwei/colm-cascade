@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::client::HourlyData;
-use crate::model_run::{ColmHourlyOutputs, RegionalColmOutputs};
+use crate::model_run::{ColmHourlyOutputs, RegionalColmOutputs, COLM_SOIL_DEPTHS_CM};
 use crate::nc_writer::iso_to_epoch_seconds;
 use crate::radiation::calculate_forcing_step;
 use crate::region::{RegionalCellSeries, RegionalCellSummary, RegionalHourlyGrid, RegionalSummary};
@@ -23,6 +23,9 @@ pub struct ForecastSeries {
     pub precip_mm_h: Vec<f64>,
     pub forecast_cum_precip_mm: Vec<f64>,
     pub wind_ms: Vec<f64>,
+    /// Meteorological 10m wind direction (`0..360°`, direction wind blows *from*).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wind_dir_deg: Vec<f64>,
     pub sw_down_w_m2: Vec<f64>,
     pub lw_down_w_m2: Vec<f64>,
     pub cloud_pct: Vec<f64>,
@@ -76,6 +79,15 @@ pub struct ForecastSeries {
     pub precip_prob_ge3_pct: Vec<f64>,
     #[serde(default)]
     pub precip_prob_ge10_pct: Vec<f64>,
+    /// Bottom depths (cm) corresponding to `soil_moisture_layers_m3m3` and `soil_temp_layers_c`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soil_layer_depths_cm: Vec<f64>,
+    /// Multi-layer volumetric soil moisture `[layer][hour]` (m3/m3): 10-layer CoLM or 3-layer NWP.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soil_moisture_layers_m3m3: Vec<Vec<f64>>,
+    /// Multi-layer soil temperature `[layer][hour]` (deg C): 10-layer CoLM or 3-layer NWP.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soil_temp_layers_c: Vec<Vec<f64>>,
 }
 
 /// Risk level assessment for a specific secondary-hazard category.
@@ -340,6 +352,102 @@ fn extract_opt_vec(values: &[Option<f64>], n: usize, f: fn(f64) -> f64) -> Vec<f
     values.iter().map(|v| f(v.unwrap_or(0.0))).collect()
 }
 
+fn fill_opt_series(values: &[Option<f64>], n: usize, fallback: &[f64], default_v: f64) -> Vec<f64> {
+    let first_valid = values.iter().flatten().copied().find(|v| v.is_finite());
+    let mut last = first_valid;
+    (0..n)
+        .map(|i| {
+            if let Some(Some(v)) = values.get(i) {
+                if v.is_finite() {
+                    last = Some(*v);
+                    return *v;
+                }
+            }
+            last.unwrap_or_else(|| fallback.get(i).copied().unwrap_or(default_v))
+        })
+        .collect()
+}
+
+fn extract_wind_dir_series(data: &HourlyData, n: usize) -> Vec<f64> {
+    let has_any = data
+        .wind_direction_10m
+        .iter()
+        .flatten()
+        .any(|v| v.is_finite());
+    if !has_any {
+        return Vec::new();
+    }
+    fill_opt_series(&data.wind_direction_10m, n, &[], 0.0)
+        .into_iter()
+        .map(|d| round1(d.rem_euclid(360.0)))
+        .collect()
+}
+
+fn extract_soil_profile_layers(
+    data: &HourlyData,
+    colm_outputs: Option<&ColmHourlyOutputs>,
+    temp_c: &[f64],
+    n: usize,
+) -> (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    if let Some(c) = colm_outputs {
+        if c.soil_liq_layers_m3m3.len() == 10 {
+            let moist: Vec<Vec<f64>> = c
+                .soil_liq_layers_m3m3
+                .iter()
+                .map(|row| round_vec(row, round3))
+                .collect();
+            let temps: Vec<Vec<f64>> = if c.soil_temp_layers_c.len() == 10 {
+                c.soil_temp_layers_c
+                    .iter()
+                    .map(|row| round_vec(row, round2))
+                    .collect()
+            } else {
+                (0..10)
+                    .map(|l| {
+                        let depth_bias = (l as f64) * 0.25;
+                        temp_c
+                            .iter()
+                            .map(|&t| round2(t * 0.75 + 12.0 - depth_bias))
+                            .collect()
+                    })
+                    .collect()
+            };
+            return (COLM_SOIL_DEPTHS_CM.to_vec(), moist, temps);
+        }
+    }
+
+    let has_nwp_moist = [
+        &data.soil_moisture_0_to_7cm,
+        &data.soil_moisture_7_to_28cm,
+        &data.soil_moisture_28_to_100cm,
+    ]
+    .iter()
+    .any(|arr| arr.iter().flatten().any(|v| v.is_finite()));
+    if !has_nwp_moist {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let m0 = fill_opt_series(&data.soil_moisture_0_to_7cm, n, &[], 0.25);
+    let m1 = fill_opt_series(&data.soil_moisture_7_to_28cm, n, &m0, 0.26);
+    let m2 = fill_opt_series(&data.soil_moisture_28_to_100cm, n, &m1, 0.28);
+
+    let t0 = fill_opt_series(&data.soil_temperature_0_to_7cm, n, temp_c, 12.0);
+    let t1 = fill_opt_series(&data.soil_temperature_7_to_28cm, n, &t0, 12.0);
+    let t2 = fill_opt_series(&data.soil_temperature_28_to_100cm, n, &t1, 12.0);
+
+    (
+        vec![7.0, 28.0, 100.0],
+        vec![m0, m1, m2]
+            .into_iter()
+            .map(|r| round_vec(&r, round3))
+            .collect(),
+        vec![t0, t1, t2]
+            .into_iter()
+            .map(|r| round_vec(&r, round2))
+            .collect(),
+    )
+}
+
 /// Build a full diagnostic `ForecastReport` enriched with genuine single-point `colm-rs` outputs.
 #[allow(clippy::too_many_arguments)]
 pub fn build_forecast_report_with_model(
@@ -467,6 +575,10 @@ pub fn build_forecast_report_with_model(
         runoff_proxy_mm_h.push(round2(runoff));
     }
 
+    let wind_dir_deg = extract_wind_dir_series(data, n);
+    let (soil_layer_depths_cm, soil_moisture_layers_m3m3, soil_temp_layers_c) =
+        extract_soil_profile_layers(data, colm_outputs, &temp_c, n);
+
     let round_opt = |f_sel: fn(&ColmHourlyOutputs) -> &[f64], r_fn: fn(f64) -> f64| -> Vec<f64> {
         colm_outputs
             .map(|c| round_vec(f_sel(c), r_fn))
@@ -484,6 +596,7 @@ pub fn build_forecast_report_with_model(
         precip_mm_h,
         forecast_cum_precip_mm,
         wind_ms,
+        wind_dir_deg,
         sw_down_w_m2,
         lw_down_w_m2,
         cloud_pct,
@@ -513,6 +626,9 @@ pub fn build_forecast_report_with_model(
         temp_p90_c: extract_opt_vec(&data.temp_p90, n, round2),
         precip_prob_ge3_pct: extract_opt_vec(&data.precip_prob_ge3_pct, n, round1),
         precip_prob_ge10_pct: extract_opt_vec(&data.precip_prob_ge10_pct, n, round1),
+        soil_layer_depths_cm,
+        soil_moisture_layers_m3m3,
+        soil_temp_layers_c,
     };
 
     let past_precip_total_mm: f64 = series.precip_mm_h[..t0_index].iter().sum();
@@ -1399,6 +1515,7 @@ pub fn build_regional_forecast_report_with_options(
                 dewpoint_c: cell_series_src.dewpoint_c,
                 rh_pct: cell_series_src.rh_pct,
                 wind_ms: cell_series_src.wind_ms,
+                wind_dir_deg: cell_series_src.wind_dir_deg,
                 psurf_hpa: cell_series_src.psurf_hpa,
                 sw_down_w_m2: cell_series_src.sw_down_w_m2,
                 lw_down_w_m2: cell_series_src.lw_down_w_m2,
@@ -1422,6 +1539,9 @@ pub fn build_regional_forecast_report_with_options(
                 precip_p90_mm_h: cell_series_src.precip_p90_mm_h,
                 precip_prob_ge3_pct: cell_series_src.precip_prob_ge3_pct,
                 precip_prob_ge10_pct: cell_series_src.precip_prob_ge10_pct,
+                soil_layer_depths_cm: cell_series_src.soil_layer_depths_cm,
+                soil_moisture_layers_m3m3: cell_series_src.soil_moisture_layers_m3m3,
+                soil_temp_layers_c: cell_series_src.soil_temp_layers_c,
             }),
         });
     }
@@ -1696,6 +1816,8 @@ mod tests {
             fsena_w_m2: vec![15.0; n],
             rnet_w_m2: vec![50.0; n],
             etr_mm_h: vec![0.02; n],
+            soil_liq_layers_m3m3: vec![],
+            soil_temp_layers_c: vec![],
         };
         let report = build_forecast_report_with_model(
             &data,
@@ -1907,5 +2029,98 @@ mod tests {
         assert_eq!(cs.api_mm.len(), 3);
         assert_eq!(cs.precip_p10_mm_h.len(), 3);
         assert_eq!(cs.precip_p90_mm_h.len(), 3);
+    }
+
+    #[test]
+    fn series_preserves_wind_dir_and_layered_soil_profile_with_backward_compat() {
+        let mut data = synthetic_hourly(24, 10, 4.0);
+        let n = data.time.len();
+        data.wind_direction_10m = (0..n).map(|i| Some(((i * 15) % 360) as f64)).collect();
+        data.soil_moisture_0_to_7cm = vec![Some(0.32); n];
+        data.soil_moisture_7_to_28cm = vec![Some(0.35); n];
+        data.soil_moisture_28_to_100cm = vec![Some(0.38); n];
+        data.soil_temperature_0_to_7cm = vec![Some(14.0); n];
+        data.soil_temperature_7_to_28cm = vec![Some(13.2); n];
+        data.soil_temperature_28_to_100cm = vec![Some(12.5); n];
+
+        let nwp_report = build_forecast_report(
+            &data,
+            "CN-Pyl",
+            "ecmwf_ifs025",
+            "ECMWF IFS 0.25°",
+            29.15,
+            116.20,
+            0,
+            1,
+            "out/nwp.nc",
+        )
+        .unwrap();
+        assert_eq!(nwp_report.series.wind_dir_deg.len(), n);
+        assert_eq!(
+            nwp_report.series.soil_layer_depths_cm,
+            vec![7.0, 28.0, 100.0]
+        );
+        assert_eq!(nwp_report.series.soil_moisture_layers_m3m3.len(), 3);
+        assert_eq!(nwp_report.series.soil_temp_layers_c.len(), 3);
+
+        // CoLM 10-layer overrides 3-layer NWP when executed
+        let colm = ColmHourlyOutputs {
+            metadata: crate::model_run::ColmRunMetadata {
+                case_dir: "/tmp/case".into(),
+                case_name: "CN-Pyl".into(),
+                runtime_ms: 210,
+                landtype: 12,
+                runoff_scheme: 3,
+                init_mode: "warm_spinup".into(),
+                history_files: vec!["hist.nc".into()],
+                matched_steps: n,
+            },
+            rsur_mm_h: vec![0.1; n],
+            rsub_mm_h: vec![0.05; n],
+            rnof_mm_h: vec![0.15; n],
+            qinfl_mm_h: vec![0.8; n],
+            h2osoi_surf_m3m3: vec![0.34; n],
+            h2osoi_root_m3m3: vec![0.39; n],
+            soil_sat_pct: vec![78.0; n],
+            scv_mm: vec![0.0; n],
+            snowdp_m: vec![0.0; n],
+            t_grnd_c: vec![15.0; n],
+            lfevpa_w_m2: vec![40.0; n],
+            fsena_w_m2: vec![20.0; n],
+            rnet_w_m2: vec![120.0; n],
+            etr_mm_h: vec![0.05; n],
+            soil_liq_layers_m3m3: (0..10).map(|l| vec![0.30 + l as f64 * 0.01; n]).collect(),
+            soil_temp_layers_c: (0..10).map(|l| vec![16.0 - l as f64 * 0.3; n]).collect(),
+        };
+        let colm_report = build_forecast_report_with_model(
+            &data,
+            "CN-Pyl",
+            "ecmwf_ifs025",
+            "ECMWF IFS 0.25°",
+            29.15,
+            116.20,
+            0,
+            1,
+            "out/colm.nc",
+            Some(&colm),
+        )
+        .unwrap();
+        assert_eq!(colm_report.series.soil_layer_depths_cm, COLM_SOIL_DEPTHS_CM);
+        assert_eq!(colm_report.series.soil_moisture_layers_m3m3.len(), 10);
+        assert_eq!(colm_report.series.soil_temp_layers_c.len(), 10);
+
+        // Legacy saved reports lacking new fields deserialize with empty vectors
+        let mut legacy_val = serde_json::to_value(&nwp_report).unwrap();
+        let series_obj = legacy_val
+            .get_mut("series")
+            .and_then(|v| v.as_object_mut())
+            .unwrap();
+        series_obj.remove("wind_dir_deg");
+        series_obj.remove("soil_layer_depths_cm");
+        series_obj.remove("soil_moisture_layers_m3m3");
+        series_obj.remove("soil_temp_layers_c");
+        let parsed_legacy: ForecastReport = serde_json::from_value(legacy_val).unwrap();
+        assert!(parsed_legacy.series.wind_dir_deg.is_empty());
+        assert!(parsed_legacy.series.soil_moisture_layers_m3m3.is_empty());
     }
 }

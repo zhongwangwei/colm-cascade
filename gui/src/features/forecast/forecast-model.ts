@@ -18,6 +18,7 @@ export type ForecastSeries = {
   precip_mm_h: number[];
   forecast_cum_precip_mm: number[];
   wind_ms: number[];
+  wind_dir_deg?: number[];
   sw_down_w_m2: number[];
   lw_down_w_m2: number[];
   cloud_pct: number[];
@@ -47,6 +48,9 @@ export type ForecastSeries = {
   temp_p90_c?: number[];
   precip_prob_ge3_pct?: number[];
   precip_prob_ge10_pct?: number[];
+  soil_layer_depths_cm?: number[];
+  soil_moisture_layers_m3m3?: number[][];
+  soil_temp_layers_c?: number[][];
 };
 
 export type HazardAssessment = {
@@ -129,6 +133,7 @@ export type RegionalCellSeries = {
   dewpoint_c?: number[];
   rh_pct?: number[];
   wind_ms?: number[];
+  wind_dir_deg?: number[];
   psurf_hpa?: number[];
   sw_down_w_m2?: number[];
   lw_down_w_m2?: number[];
@@ -152,6 +157,9 @@ export type RegionalCellSeries = {
   precip_p90_mm_h?: number[];
   precip_prob_ge3_pct?: number[];
   precip_prob_ge10_pct?: number[];
+  soil_layer_depths_cm?: number[];
+  soil_moisture_layers_m3m3?: number[][];
+  soil_temp_layers_c?: number[][];
 };
 
 export type RegionalCellSummary = {
@@ -2432,6 +2440,10 @@ export type WindyStripColumn = {
   runoffMmH: number;
   soilSatPct: number;
   windMs: number;
+  windDirDeg: number | null;
+  windArrow: string;
+  windCardinalZh: string;
+  windCardinalEn: string;
   dischargeM3s: number | null;
   slopeFos: number | null;
   riskLevel: RiskLevel;
@@ -2515,6 +2527,10 @@ export function buildCellSpotSeries(
     precip_mm_h: precip,
     forecast_cum_precip_mm: forecastCumPrecip,
     wind_ms: fillFrom(cs.wind_ms, base.wind_ms),
+    wind_dir_deg:
+      cs.wind_dir_deg && cs.wind_dir_deg.length > 0
+        ? fillFrom(cs.wind_dir_deg, base.wind_dir_deg)
+        : base.wind_dir_deg,
     sw_down_w_m2: fillFrom(cs.sw_down_w_m2, base.sw_down_w_m2),
     lw_down_w_m2: fillFrom(cs.lw_down_w_m2, base.lw_down_w_m2),
     cloud_pct: fillFrom(cs.cloud_pct, base.cloud_pct),
@@ -2566,6 +2582,22 @@ export function buildCellSpotSeries(
       cs.precip_prob_ge10_pct && cs.precip_prob_ge10_pct.length > 0
         ? fillFrom(cs.precip_prob_ge10_pct, base.precip_prob_ge10_pct)
         : base.precip_prob_ge10_pct,
+    soil_layer_depths_cm:
+      cs.soil_layer_depths_cm && cs.soil_layer_depths_cm.length > 0
+        ? cs.soil_layer_depths_cm
+        : base.soil_layer_depths_cm,
+    soil_moisture_layers_m3m3:
+      cs.soil_moisture_layers_m3m3 && cs.soil_moisture_layers_m3m3.length > 0
+        ? cs.soil_moisture_layers_m3m3.map((layer, lIdx) =>
+            fillFrom(layer, base.soil_moisture_layers_m3m3?.[lIdx]),
+          )
+        : base.soil_moisture_layers_m3m3,
+    soil_temp_layers_c:
+      cs.soil_temp_layers_c && cs.soil_temp_layers_c.length > 0
+        ? cs.soil_temp_layers_c.map((layer, lIdx) =>
+            fillFrom(layer, base.soil_temp_layers_c?.[lIdx]),
+          )
+        : base.soil_temp_layers_c,
   };
 }
 
@@ -2795,6 +2827,8 @@ export function buildWindyStripColumns(
     const r = runoffArr[i] ?? 0;
     const sat = satArr[i] ?? 0;
     const w = series.wind_ms[i] ?? 0;
+    const wDir = series.wind_dir_deg?.[i] ?? null;
+    const compass = windCompassInfo(wDir);
     const cloud = series.cloud_pct[i] ?? 0;
     const q = series.routed_discharge_m3s?.[i];
     const fos = series.min_slope_fos?.[i];
@@ -2824,6 +2858,10 @@ export function buildWindyStripColumns(
       runoffMmH: Math.round(r * 100) / 100,
       soilSatPct: Math.round(sat),
       windMs: Math.round(w * 10) / 10,
+      windDirDeg: wDir != null && Number.isFinite(wDir) ? Math.round(wDir) : null,
+      windArrow: compass.arrow,
+      windCardinalZh: compass.cardinalZh,
+      windCardinalEn: compass.cardinalEn,
       dischargeM3s: q != null && Number.isFinite(q) ? Math.round(q * 10) / 10 : null,
       slopeFos: fos != null && Number.isFinite(fos) ? Math.round(fos * 100) / 100 : null,
       riskLevel: level,
@@ -2863,4 +2901,487 @@ export function findOutletCell(regional: RegionalSummary): RegionalCellSummary |
   return [...regional.cells].sort(
     (a, b) => (b.drainage_area_km2 ?? 0) - (a.drainage_area_km2 ?? 0),
   )[0];
+}
+
+// ── Wind Particle Field, Vertical Soil Profile & Batch Comparison Helpers ─────
+
+const CARDINAL_EN = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'] as const;
+const CARDINAL_ZH = [
+  '北风',
+  '东北风',
+  '东风',
+  '东南风',
+  '南风',
+  '西南风',
+  '西风',
+  '西北风',
+] as const;
+const FLOW_ARROWS = ['↑', '↗', '→', '↘', '↓', '↙', '←', '↖'] as const;
+
+export function windComponentsFromSpeedDir(
+  speedMs: number,
+  dirFromDeg: number,
+): { u: number; v: number } {
+  const s = Math.max(0, Number.isFinite(speedMs) ? speedMs : 0);
+  const rad = ((Number.isFinite(dirFromDeg) ? dirFromDeg : 0) * Math.PI) / 180;
+  return {
+    u: -s * Math.sin(rad),
+    v: -s * Math.cos(rad),
+  };
+}
+
+export function windCompassInfo(dirFromDeg: number | null | undefined): {
+  arrow: string;
+  cardinalZh: string;
+  cardinalEn: string;
+} {
+  if (dirFromDeg == null || !Number.isFinite(dirFromDeg)) {
+    return { arrow: '•', cardinalZh: '无风向', cardinalEn: 'Calm' };
+  }
+  const norm = ((dirFromDeg % 360) + 360) % 360;
+  const fromIdx = Math.round(norm / 45) % 8;
+  const flowIdx = Math.round(((norm + 180) % 360) / 45) % 8;
+  return {
+    arrow: FLOW_ARROWS[flowIdx],
+    cardinalZh: CARDINAL_ZH[fromIdx],
+    cardinalEn: CARDINAL_EN[fromIdx],
+  };
+}
+
+function fallbackSynopticDir(
+  lat: number,
+  lon: number,
+  precipMmH: number,
+  psurfHpa: number,
+  hourIdx: number,
+): number {
+  const latFactor = lat >= 0 ? 1 : -1;
+  const pressureShift = (1012 - psurfHpa) * 2.2;
+  const stormVort = Math.min(40, precipMmH * 2.5) * latFactor;
+  const spatial = (lat - 30) * 4 + (lon - 110) * 2.5 + Math.sin(hourIdx * 0.14) * 14;
+  return (((225 + pressureShift - stormVort + spatial) % 360) + 360) % 360;
+}
+
+export function sampleSpatialWindAt(
+  report: ForecastReport,
+  hourIdx: number,
+  lat: number,
+  lon: number,
+): { u: number; v: number; speedMs: number; dirDeg: number; syntheticDir: boolean } {
+  const reg = report.regional;
+  const totalHours = report.series.time_iso.length;
+  const idx = Math.max(0, Math.min(Math.round(hourIdx), Math.max(0, totalHours - 1)));
+
+  if (!reg || reg.cells.length === 0) {
+    const s = report.series;
+    const speed = Math.max(0.2, s.wind_ms[idx] ?? 2.5);
+    const rawDir = s.wind_dir_deg?.[idx];
+    const syntheticDir = rawDir == null || !Number.isFinite(rawDir);
+    const baseDir = syntheticDir
+      ? fallbackSynopticDir(
+          report.latitude,
+          report.longitude,
+          s.precip_mm_h[idx] ?? 0,
+          s.psurf_hpa[idx] ?? 1012,
+          idx,
+        )
+      : rawDir;
+    const dLat = lat - report.latitude;
+    const dLon = lon - report.longitude;
+    const shearDeg = dLat * 6.5 - dLon * 4.0;
+    const localDir = (((baseDir + shearDeg) % 360) + 360) % 360;
+    const speedMod = Math.max(
+      0.3,
+      speed * (1 + 0.08 * Math.sin(dLat * 1.4 + dLon * 1.1 + idx * 0.2)),
+    );
+    const { u, v } = windComponentsFromSpeedDir(speedMod, localDir);
+    return { u, v, speedMs: speedMod, dirDeg: localDir, syntheticDir };
+  }
+
+  let uSum = 0;
+  let vSum = 0;
+  let wSum = 0;
+  let syntheticCount = 0;
+  const idwEps = Math.max(0.012, reg.step_deg * reg.step_deg * 0.35);
+
+  for (const cell of reg.cells) {
+    const cs = cell.cell_series;
+    const speed = Math.max(0.2, cs?.wind_ms?.[idx] ?? report.series.wind_ms[idx] ?? 2.5);
+    const rawDir = cs?.wind_dir_deg?.[idx] ?? report.series.wind_dir_deg?.[idx];
+    const hasDir = rawDir != null && Number.isFinite(rawDir);
+    if (!hasDir) syntheticCount += 1;
+    const dir = hasDir
+      ? rawDir
+      : fallbackSynopticDir(
+          cell.lat,
+          cell.lon,
+          cs?.precip_mm_h?.[idx] ?? report.series.precip_mm_h[idx] ?? 0,
+          cs?.psurf_hpa?.[idx] ?? report.series.psurf_hpa[idx] ?? 1012,
+          idx,
+        );
+    const { u, v } = windComponentsFromSpeedDir(speed, dir);
+    const dLat = lat - cell.lat;
+    const dLon = lon - cell.lon;
+    const w = 1 / (dLat * dLat + dLon * dLon + idwEps);
+    uSum += w * u;
+    vSum += w * v;
+    wSum += w;
+  }
+
+  const u = wSum > 0 ? uSum / wSum : 1.5;
+  const v = wSum > 0 ? vSum / wSum : 1.5;
+  const speedMs = Math.hypot(u, v);
+  const dirDeg = ((Math.atan2(-u, -v) * 180) / Math.PI + 360) % 360;
+  return {
+    u,
+    v,
+    speedMs,
+    dirDeg,
+    syntheticDir: syntheticCount === reg.cells.length,
+  };
+}
+
+export type SpotSoilProfile = {
+  depthsCm: number[];
+  layerLabels: string[];
+  moistureM3m3: number[][];
+  saturationPct: number[][];
+  tempC: number[][];
+  sourceKind: 'colm10' | 'nwp3' | 'reconstructed5';
+};
+
+const COLM10_THETA_SAT = [0.43, 0.44, 0.44, 0.45, 0.45, 0.44, 0.43, 0.42, 0.41, 0.4];
+
+export function extractSpotSoilProfile(
+  series: ForecastSeries,
+  colmExecuted?: boolean,
+): SpotSoilProfile {
+  const n = series.time_iso.length;
+  const depths = series.soil_layer_depths_cm ?? [];
+  const moistLayers = series.soil_moisture_layers_m3m3 ?? [];
+  const tempLayers = series.soil_temp_layers_c ?? [];
+
+  if (n > 0 && moistLayers.length >= 2 && moistLayers.every((row) => row.length === n)) {
+    const isColm10 = moistLayers.length === 10 || (Boolean(colmExecuted) && moistLayers.length > 3);
+    const effDepths =
+      depths.length === moistLayers.length
+        ? depths
+        : moistLayers.map((_, i) => (i + 1) * (isColm10 ? 35 : 30));
+
+    const layerLabels = effDepths.map((d, i) => {
+      if (moistLayers.length === 3 && i === 0) return '0–7cm';
+      if (moistLayers.length === 3 && i === 1) return '7–28cm';
+      if (moistLayers.length === 3 && i === 2) return '28–100cm';
+      return d >= 100 ? `${(d / 100).toFixed(2)}m` : `${d.toFixed(1)}cm`;
+    });
+
+    const saturationPct = moistLayers.map((row, lIdx) => {
+      const thetaS = isColm10 ? (COLM10_THETA_SAT[lIdx] ?? 0.43) : 0.45;
+      return row.map((v) => Math.round(Math.max(5, Math.min(100, (v / thetaS) * 100)) * 10) / 10);
+    });
+
+    const resolvedTemps =
+      tempLayers.length === moistLayers.length && tempLayers.every((r) => r.length === n)
+        ? tempLayers
+        : moistLayers.map((_, lIdx) => {
+            const damping = Math.exp(-lIdx * 0.28);
+            const tMean =
+              series.temp_c.reduce((acc, v) => acc + v, 0) / Math.max(1, series.temp_c.length);
+            return series.temp_c.map((t, i) => {
+              const surfT = series.colm_t_grnd_c?.[i] ?? t;
+              return Math.round((tMean + (surfT - tMean) * damping) * 10) / 10;
+            });
+          });
+
+    return {
+      depthsCm: effDepths,
+      layerLabels,
+      moistureM3m3: moistLayers,
+      saturationPct,
+      tempC: resolvedTemps,
+      sourceKind: isColm10 ? 'colm10' : 'nwp3',
+    };
+  }
+
+  // Fallback for legacy saved runs carrying only surface/root moisture + ground/2m temperature
+  const reconDepths = [5, 15, 40, 100, 200];
+  const reconLabels = ['0–5cm', '5–15cm', '15–40cm', '40–100cm', '1–2m'];
+  const surfMoist = series.colm_h2osoi_surf_m3m3 ?? [];
+  const rootMoist = series.colm_h2osoi_root_m3m3 ?? [];
+  const satProxy =
+    series.colm_soil_sat_pct && series.colm_soil_sat_pct.length === n
+      ? series.colm_soil_sat_pct
+      : series.saturation_proxy_pct;
+  const surfTemp =
+    series.colm_t_grnd_c && series.colm_t_grnd_c.length === n
+      ? series.colm_t_grnd_c
+      : series.temp_c;
+  const tMean = surfTemp.reduce((a, b) => a + b, 0) / Math.max(1, surfTemp.length);
+
+  const moistureM3m3: number[][] = [];
+  const saturationPct: number[][] = [];
+  const tempC: number[][] = [];
+
+  for (let l = 0; l < reconDepths.length; l++) {
+    const depthFrac = l / (reconDepths.length - 1);
+    const lag = l * 2;
+    const damp = Math.exp(-l * 0.42);
+    const mRow: number[] = [];
+    const sRow: number[] = [];
+    const tRow: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const lagIdx = Math.max(0, i - lag);
+      const satBase = satProxy[lagIdx] ?? 45;
+      const mSurf = surfMoist[i] ?? (satBase / 100) * 0.43;
+      const mRoot = rootMoist[lagIdx] ?? (satBase / 100) * 0.44 + 0.02 * depthFrac;
+      const m = Math.max(0.06, Math.min(0.46, mSurf * (1 - depthFrac) + mRoot * depthFrac));
+      const sat = Math.max(8, Math.min(100, (m / 0.44) * 100));
+      const tSrc = surfTemp[Math.max(0, i - Math.round(lag * 0.8))] ?? tMean;
+      const tVal = tMean + (tSrc - tMean) * damp - depthFrac * 0.6;
+      mRow.push(Math.round(m * 1000) / 1000);
+      sRow.push(Math.round(sat * 10) / 10);
+      tRow.push(Math.round(tVal * 10) / 10);
+    }
+    moistureM3m3.push(mRow);
+    saturationPct.push(sRow);
+    tempC.push(tRow);
+  }
+
+  return {
+    depthsCm: reconDepths,
+    layerLabels: reconLabels,
+    moistureM3m3,
+    saturationPct,
+    tempC,
+    sourceKind: 'reconstructed5',
+  };
+}
+
+export type ComparisonAlignMode = 'epoch' | 'lead_hour';
+
+export function mapComparisonHourIndex(
+  activeReport: ForecastReport,
+  activeHourIdx: number,
+  baselineReport: ForecastReport,
+  alignMode: ComparisonAlignMode = 'epoch',
+): number {
+  const activeEpochs = activeReport.series.epoch_s;
+  const baseEpochs = baselineReport.series.epoch_s;
+  if (!activeEpochs.length || !baseEpochs.length) return 0;
+
+  const clampedActive = Math.max(0, Math.min(Math.round(activeHourIdx), activeEpochs.length - 1));
+  if (alignMode === 'epoch') {
+    const targetEpoch = activeEpochs[clampedActive];
+    let bestIdx = 0;
+    let bestDiff = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < baseEpochs.length; i++) {
+      const diff = Math.abs(baseEpochs[i] - targetEpoch);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    if (bestDiff <= 5400) return bestIdx;
+  }
+
+  const activeT0 = activeReport.summary.t0_index ?? 0;
+  const baseT0 = baselineReport.summary.t0_index ?? 0;
+  const leadHour = clampedActive - activeT0;
+  return Math.max(0, Math.min(baseT0 + leadHour, baseEpochs.length - 1));
+}
+
+export function matchComparisonCell(
+  cell: RegionalCellSummary,
+  baselineReport: ForecastReport | null | undefined,
+): RegionalCellSummary | null {
+  const baseReg = baselineReport?.regional;
+  if (!baseReg || !baseReg.cells.length) return null;
+
+  const exact = baseReg.cells.find((c) => c.iy === cell.iy && c.ix === cell.ix);
+  if (exact && Math.hypot(exact.lat - cell.lat, exact.lon - cell.lon) <= 0.2) {
+    return exact;
+  }
+
+  let best: RegionalCellSummary | null = null;
+  let bestDist2 = Number.POSITIVE_INFINITY;
+  for (const c of baseReg.cells) {
+    const d2 = (c.lat - cell.lat) ** 2 + (c.lon - cell.lon) ** 2;
+    if (d2 < bestDist2) {
+      bestDist2 = d2;
+      best = c;
+    }
+  }
+  return best && Math.sqrt(bestDist2) <= Math.max(0.45, baseReg.step_deg * 1.4) ? best : null;
+}
+
+export function computeCellComparisonDelta(
+  cell: RegionalCellSummary,
+  activeReport: ForecastReport,
+  baselineReport: ForecastReport,
+  layer: SpatialLayerId,
+  activeHourIdx: number,
+  mode: SpatialValueMode,
+  alignMode: ComparisonAlignMode = 'epoch',
+): { current: number; baseline: number; delta: number } | null {
+  const baseCell = matchComparisonCell(cell, baselineReport);
+  if (!baseCell) return null;
+  const current = regionalCellValueAtHour(cell, layer, activeHourIdx, mode, activeReport);
+  const baseHourIdx = mapComparisonHourIndex(
+    activeReport,
+    activeHourIdx,
+    baselineReport,
+    alignMode,
+  );
+  const baseline = regionalCellValueAtHour(baseCell, layer, baseHourIdx, mode, baselineReport);
+  if (!Number.isFinite(current) || !Number.isFinite(baseline)) return null;
+  return {
+    current,
+    baseline,
+    delta: Math.round((current - baseline) * 1000) / 1000,
+  };
+}
+
+export function formatSignedDelta(layer: SpatialLayerId, delta: number): string {
+  if (!Number.isFinite(delta)) return '—';
+  const sign = delta > 0.0005 ? '+' : '';
+  switch (layer) {
+    case 'risk':
+    case 'soil_sat':
+    case 'snow':
+      return `${sign}${Math.round(delta)}`;
+    case 'discharge':
+      return `${sign}${Math.abs(delta) >= 100 ? delta.toFixed(0) : delta.toFixed(1)}`;
+    case 'precip':
+    case 'runoff':
+    case 'temp':
+    case 'wind':
+    case 'fos':
+      return `${sign}${delta.toFixed(1)}`;
+  }
+}
+
+export function deltaColorScale(
+  layer: SpatialLayerId,
+  delta: number,
+  mode: SpatialValueMode = 'instant',
+): string {
+  const d = Number.isFinite(delta) ? delta : 0;
+  let maxSpan = 10;
+  switch (layer) {
+    case 'risk':
+      maxSpan = 35;
+      break;
+    case 'precip':
+      maxSpan = mode === 'peak' ? 40 : 8;
+      break;
+    case 'runoff':
+      maxSpan = 4;
+      break;
+    case 'soil_sat':
+      maxSpan = 20;
+      break;
+    case 'discharge':
+      maxSpan = 80;
+      break;
+    case 'fos':
+      maxSpan = 0.6;
+      break;
+    case 'temp':
+      maxSpan = 6;
+      break;
+    case 'wind':
+      maxSpan = 5;
+      break;
+    case 'snow':
+      maxSpan = 25;
+      break;
+  }
+  // For FoS, negative delta = MORE unstable slope -> orient red toward dangerous negative FoS change
+  const oriented = layer === 'fos' ? -d : d;
+  const norm = Math.max(-1, Math.min(1, oriented / maxSpan));
+  if (Math.abs(norm) < 0.08) return '#334155';
+  if (norm <= -0.65) return '#1d4ed8';
+  if (norm <= -0.25) return '#0284c7';
+  if (norm < 0) return '#38bdf8';
+  if (norm < 0.25) return '#f59e0b';
+  if (norm < 0.65) return '#ea580c';
+  return '#dc2626';
+}
+
+export function getDeltaLegendStops(
+  layer: SpatialLayerId,
+  en: boolean,
+): { label: string; color: string }[] {
+  if (layer === 'fos') {
+    return [
+      { label: en ? 'Safer (+Δ)' : '更稳 (+Δ)', color: '#0284c7' },
+      { label: en ? '≈ 0' : '持平', color: '#334155' },
+      { label: en ? 'Riskier (-Δ)' : '更险 (-Δ)', color: '#dc2626' },
+    ];
+  }
+  return [
+    { label: en ? 'Lower (-Δ)' : '偏弱 (-Δ)', color: '#1d4ed8' },
+    { label: '-Δ', color: '#38bdf8' },
+    { label: '≈ 0', color: '#334155' },
+    { label: '+Δ', color: '#f59e0b' },
+    { label: en ? 'Higher (+Δ)' : '偏强 (+Δ)', color: '#dc2626' },
+  ];
+}
+
+export function alignBaselineSeriesToTarget(
+  activeReport: ForecastReport,
+  targetSeries: ForecastSeries,
+  baselineReport: ForecastReport,
+  targetCell: RegionalCellSummary | null,
+  alignMode: ComparisonAlignMode = 'epoch',
+): ForecastSeries {
+  const matchedCell = targetCell ? matchComparisonCell(targetCell, baselineReport) : null;
+  const baseSpot = matchedCell
+    ? buildCellSpotSeries(baselineReport, matchedCell)
+    : baselineReport.series;
+
+  const n = targetSeries.time_iso.length;
+  const idxMap = Array.from({ length: n }, (_, i) =>
+    mapComparisonHourIndex(activeReport, i, baselineReport, alignMode),
+  );
+  const remap = (arr: number[] | undefined): number[] => {
+    if (!arr || arr.length === 0) return [];
+    return idxMap.map((bi) => arr[Math.min(Math.max(0, bi), arr.length - 1)] ?? 0);
+  };
+
+  return {
+    ...baseSpot,
+    time_iso: targetSeries.time_iso,
+    epoch_s: targetSeries.epoch_s,
+    temp_c: remap(baseSpot.temp_c),
+    dewpoint_c: remap(baseSpot.dewpoint_c),
+    rh_pct: remap(baseSpot.rh_pct),
+    psurf_hpa: remap(baseSpot.psurf_hpa),
+    precip_mm_h: remap(baseSpot.precip_mm_h),
+    forecast_cum_precip_mm: remap(baseSpot.forecast_cum_precip_mm),
+    wind_ms: remap(baseSpot.wind_ms),
+    wind_dir_deg: remap(baseSpot.wind_dir_deg),
+    sw_down_w_m2: remap(baseSpot.sw_down_w_m2),
+    lw_down_w_m2: remap(baseSpot.lw_down_w_m2),
+    cloud_pct: remap(baseSpot.cloud_pct),
+    api_mm: remap(baseSpot.api_mm),
+    saturation_proxy_pct: remap(baseSpot.saturation_proxy_pct),
+    runoff_proxy_mm_h: remap(baseSpot.runoff_proxy_mm_h),
+    colm_rsur_mm_h: remap(baseSpot.colm_rsur_mm_h),
+    colm_rsub_mm_h: remap(baseSpot.colm_rsub_mm_h),
+    colm_rnof_mm_h: remap(baseSpot.colm_rnof_mm_h),
+    colm_qinfl_mm_h: remap(baseSpot.colm_qinfl_mm_h),
+    colm_h2osoi_surf_m3m3: remap(baseSpot.colm_h2osoi_surf_m3m3),
+    colm_h2osoi_root_m3m3: remap(baseSpot.colm_h2osoi_root_m3m3),
+    colm_soil_sat_pct: remap(baseSpot.colm_soil_sat_pct),
+    colm_scv_mm: remap(baseSpot.colm_scv_mm),
+    colm_snowdp_m: remap(baseSpot.colm_snowdp_m),
+    colm_t_grnd_c: remap(baseSpot.colm_t_grnd_c),
+    colm_lfevpa_w_m2: remap(baseSpot.colm_lfevpa_w_m2),
+    colm_fsena_w_m2: remap(baseSpot.colm_fsena_w_m2),
+    colm_rnet_w_m2: remap(baseSpot.colm_rnet_w_m2),
+    colm_etr_mm_h: remap(baseSpot.colm_etr_mm_h),
+    routed_discharge_m3s: remap(baseSpot.routed_discharge_m3s),
+    min_slope_fos: remap(baseSpot.min_slope_fos),
+  };
 }

@@ -24,7 +24,8 @@ pub use cds_era5::{
     load_cds_api_config_at, CdsApiConfig,
 };
 pub use client::{
-    fetch_open_meteo_ifs, fetch_open_meteo_ifs_grid, parse_open_meteo_response, HourlyData,
+    fetch_open_meteo_ifs, fetch_open_meteo_ifs_grid, parse_open_meteo_response,
+    vector_mean_wind_dir_deg, HourlyData,
 };
 pub use ecmwf_open_data::{
     fetch_ecmwf_aifs_025, fetch_ecmwf_aifs_025_grid, fetch_ecmwf_open_data_ifs,
@@ -46,7 +47,7 @@ pub use ifs_ens::{
 pub use model_run::{
     epochs_from_hourly, initial_soil_profile, resolve_sidecar_binary, run_regional_colm,
     run_single_point_colm, ColmHourlyOutputs, ColmRunMetadata, ColmRunRequest, InitialSoilProfile,
-    RegionalColmOutputs,
+    RegionalColmOutputs, COLM_SOIL_DEPTHS_CM,
 };
 pub use nc_writer::{
     write_point_forcing_nc, write_point_forcing_nc_with_meta, write_regional_forcing_nc_with_meta,

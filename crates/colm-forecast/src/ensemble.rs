@@ -324,6 +324,26 @@ pub(crate) fn blend_hourly_members_with_past(
         |d| &d.wind_speed_10m,
         non_neg,
     );
+    let wind_direction_10m: Vec<Option<f64>> = common_times
+        .iter()
+        .map(|ts| {
+            let mut samples = Vec::with_capacity(members.len());
+            for (mi, (_, w, data)) in members.iter().enumerate() {
+                if let Some(&idx) = time_maps[mi].get(ts.as_str()) {
+                    if let Some(dir) = data.wind_direction_10m.get(idx).copied().flatten() {
+                        let spd = data
+                            .wind_speed_10m
+                            .get(idx)
+                            .copied()
+                            .flatten()
+                            .unwrap_or(2.0);
+                        samples.push((spd, dir, *w));
+                    }
+                }
+            }
+            crate::client::vector_mean_wind_dir_deg(&samples)
+        })
+        .collect();
     let shortwave_radiation = blend_opt_series(
         members,
         &time_maps,
@@ -435,6 +455,7 @@ pub(crate) fn blend_hourly_members_with_past(
         surface_pressure,
         precipitation,
         wind_speed_10m,
+        wind_direction_10m,
         shortwave_radiation,
         cloud_cover,
         soil_temperature_0_to_7cm,

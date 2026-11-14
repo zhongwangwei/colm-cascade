@@ -8,12 +8,19 @@ import ForecastMapCanvas from './ForecastMapCanvas';
 import ForecastSpotDrawer from './ForecastSpotDrawer';
 import { buildForecastApiUrl, detectForecastRuntime } from './forecast-api';
 import {
+  alignBaselineSeriesToTarget,
   buildCellSpotSeries,
   buildWindyStripColumns,
+  computeCellComparisonDelta,
   DEFAULT_FORECAST_CONFIG,
+  deltaColorScale,
+  extractSpotSoilProfile,
   findNearestActiveCell,
   findOutletCell,
+  formatSignedDelta,
   regionalCellValueAtHour,
+  sampleSpatialWindAt,
+  windCompassInfo,
   type ForecastReport,
   type RegionalCellSummary,
 } from './forecast-model';
@@ -429,5 +436,216 @@ test('Node SSR renders ForecastMapCanvas, ForecastSpotDrawer, and ForecastFlow w
   );
   assert.match(flowHtml, /data-testid="forecast-workbench"/);
   assert.match(flowHtml, /data-testid="forecast-runtime-pill"/);
+  assert.match(flowHtml, /data-testid="forecast-compare-btn"/);
   assert.match(flowHtml, /Server Web/);
+
+  // Compare-mode SSR assertions (delta choropleth banner, callout delta, wind canvas, compare badge & soil profile tab)
+  const baselineReport: ForecastReport = {
+    ...report,
+    source_id: 'ecmwf_ifs',
+    source_label: 'ECMWF IFS',
+    regional: {
+      ...report.regional!,
+      cells: report.regional!.cells.map((c) => ({
+        ...c,
+        cell_series: c.cell_series
+          ? {
+              ...c.cell_series,
+              precip_mm_h: c.cell_series.precip_mm_h.map((v) => Math.max(0, v - 4.0)),
+              routed_discharge_m3s: c.cell_series.routed_discharge_m3s?.map((v) =>
+                Math.max(0, v - 10),
+              ),
+            }
+          : undefined,
+      })),
+    },
+  };
+
+  const compareMapHtml = renderToStaticMarkup(
+    createElement(ForecastMapCanvas, {
+      en: false,
+      config: DEFAULT_FORECAST_CONFIG,
+      report,
+      activeLayer: 'precip',
+      valueMode: 'instant',
+      activeHourIdx: 4,
+      playing: false,
+      selectedCellKey: '0,0',
+      adhocPoint: null,
+      basemap: 'vector',
+      compareReport: baselineReport,
+      compareLabel: 'ECMWF IFS',
+      compareAlignMode: 'epoch',
+      onBasemapChange: () => {},
+      onLayerChange: () => {},
+      onValueModeChange: () => {},
+      onHourChange: () => {},
+      onTogglePlay: () => {},
+      onSelectCell: () => {},
+      onPickAdhocPoint: () => {},
+    }),
+  );
+  assert.match(compareMapHtml, /data-testid="wind-particle-canvas"/);
+  assert.match(compareMapHtml, /data-testid="toggle-wind-particles"/);
+  assert.match(compareMapHtml, /data-testid="map-compare-banner"/);
+  assert.match(compareMapHtml, /data-testid="callout-delta"/);
+
+  const compareDrawerHtml = renderToStaticMarkup(
+    createElement(ForecastSpotDrawer, {
+      en: false,
+      theme: 'dark',
+      report: {
+        ...report,
+        series: {
+          ...report.series,
+          wind_dir_deg: report.series.time_iso.map(() => 225),
+        },
+      },
+      selectedCell: upstreamCell,
+      activeHourIdx: 4,
+      expanded: true,
+      compareReport: baselineReport,
+      compareLabel: 'ECMWF IFS',
+      compareAlignMode: 'epoch',
+      onToggleExpanded: () => {},
+      onSelectCell: () => {},
+      onHourChange: () => {},
+    }),
+  );
+  assert.match(compareDrawerHtml, /data-testid="spot-chart-tab-soil_profile"/);
+  assert.match(compareDrawerHtml, /data-testid="spot-compare-badge"/);
+  assert.match(compareDrawerHtml, /↗/);
+});
+
+test('windCompassInfo and sampleSpatialWindAt compute physical wind vectors with legacy fallback', () => {
+  const south = windCompassInfo(180);
+  assert.equal(south.arrow, '↑');
+  assert.equal(south.cardinalEn, 'S');
+  assert.equal(south.cardinalZh, '南风');
+
+  const north = windCompassInfo(0);
+  assert.equal(north.arrow, '↓');
+  assert.equal(north.cardinalEn, 'N');
+
+  const { report } = makeSyntheticRegionalReport();
+  const legacySample = sampleSpatialWindAt(report, 4, 29.25, 115.8);
+  assert.equal(legacySample.syntheticDir, true);
+  assert.ok(legacySample.speedMs > 0);
+  assert.ok(Number.isFinite(legacySample.u) && Number.isFinite(legacySample.v));
+
+  const explicitReport: ForecastReport = {
+    ...report,
+    regional: {
+      ...report.regional!,
+      cells: report.regional!.cells.map((c) => ({
+        ...c,
+        cell_series: c.cell_series
+          ? {
+              ...c.cell_series,
+              wind_dir_deg: report.series.time_iso.map(() => 270),
+              wind_ms: report.series.time_iso.map(() => 8.0),
+            }
+          : undefined,
+      })),
+    },
+  };
+  const explicitSample = sampleSpatialWindAt(explicitReport, 4, 29.25, 115.75);
+  assert.equal(explicitSample.syntheticDir, false);
+  assert.ok(explicitSample.u > 7.5 && Math.abs(explicitSample.v) < 0.5);
+});
+
+test('extractSpotSoilProfile handles colm10, nwp3, and legacy reconstructed5 profiles', () => {
+  const { report } = makeSyntheticRegionalReport();
+  const n = report.series.time_iso.length;
+
+  const recon = extractSpotSoilProfile(report.series, false);
+  assert.equal(recon.sourceKind, 'reconstructed5');
+  assert.equal(recon.depthsCm.length, 5);
+  assert.equal(recon.moistureM3m3[0].length, n);
+
+  const nwp3Series = {
+    ...report.series,
+    soil_layer_depths_cm: [7, 28, 100],
+    soil_moisture_layers_m3m3: [
+      Array.from({ length: n }, () => 0.31),
+      Array.from({ length: n }, () => 0.34),
+      Array.from({ length: n }, () => 0.37),
+    ],
+    soil_temp_layers_c: [
+      Array.from({ length: n }, () => 16.0),
+      Array.from({ length: n }, () => 14.5),
+      Array.from({ length: n }, () => 13.0),
+    ],
+  };
+  const nwp3 = extractSpotSoilProfile(nwp3Series, false);
+  assert.equal(nwp3.sourceKind, 'nwp3');
+  assert.deepEqual(nwp3.layerLabels, ['0–7cm', '7–28cm', '28–100cm']);
+
+  const colm10Depths = [1.75, 4.51, 9.06, 16.55, 28.91, 49.29, 82.89, 138.28, 229.61, 380.19];
+  const colm10Series = {
+    ...report.series,
+    soil_layer_depths_cm: colm10Depths,
+    soil_moisture_layers_m3m3: colm10Depths.map((_, l) =>
+      Array.from({ length: n }, () => 0.25 + l * 0.01),
+    ),
+    soil_temp_layers_c: colm10Depths.map((_, l) => Array.from({ length: n }, () => 18.0 - l * 0.5)),
+  };
+  const colm10 = extractSpotSoilProfile(colm10Series, true);
+  assert.equal(colm10.sourceKind, 'colm10');
+  assert.equal(colm10.layerLabels.length, 10);
+  assert.equal(colm10.layerLabels[9], '3.80m');
+});
+
+test('batch comparison computes cell deltas, FoS risk polarity colors, and epoch vs lead alignment', () => {
+  const { report, upstreamCell } = makeSyntheticRegionalReport();
+  const shiftedBaseline: ForecastReport = {
+    ...report,
+    summary: { ...report.summary, t0_index: 2 },
+    series: {
+      ...report.series,
+      epoch_s: report.series.epoch_s.map((e) => e - 3600),
+      precip_mm_h: report.series.precip_mm_h.map((_, idx) => idx * 2),
+    },
+    regional: {
+      ...report.regional!,
+      cells: report.regional!.cells.map((c) => ({
+        ...c,
+        cell_series: c.cell_series
+          ? {
+              ...c.cell_series,
+              precip_mm_h: c.cell_series.precip_mm_h.map((_, idx) => idx * 2),
+            }
+          : undefined,
+      })),
+    },
+  };
+
+  // At activeHourIdx = 4 (epoch +4h), shiftedBaseline matching epoch (+4h) sits at index 5 (val = 10)
+  const epochCmp = computeCellComparisonDelta(
+    upstreamCell,
+    report,
+    shiftedBaseline,
+    'precip',
+    4,
+    'instant',
+    'epoch',
+  );
+  assert.ok(epochCmp);
+  assert.equal(epochCmp.baseline, 10);
+  assert.equal(epochCmp.delta, 6.2);
+  assert.equal(formatSignedDelta('precip', epochCmp.delta), '+6.2');
+
+  // Lead T+h alignment: activeT0=3 -> lead=+1 -> baseT0=2 -> idx=3 (val = 6)
+  const leadAligned = alignBaselineSeriesToTarget(
+    report,
+    buildCellSpotSeries(report, upstreamCell),
+    shiftedBaseline,
+    upstreamCell,
+    'lead_hour',
+  );
+  assert.equal(leadAligned.precip_mm_h[4], 6);
+
+  // FoS negative delta means MORE dangerous stability drop -> danger red; positive delta -> safe blue
+  assert.equal(deltaColorScale('fos', -0.45, 'instant'), '#dc2626');
+  assert.equal(deltaColorScale('fos', 0.35, 'instant'), '#0284c7');
 });

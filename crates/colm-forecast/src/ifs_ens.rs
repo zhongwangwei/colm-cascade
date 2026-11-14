@@ -9,11 +9,11 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 
-use crate::client::HourlyData;
+use crate::client::{vector_mean_wind_dir_deg, HourlyData};
 use crate::region::{RegionalGridSpec, RegionalHourlyGrid};
 
 const ENSEMBLE_VARIABLES: &str = concat!(
-    "temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,",
+    "temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,wind_direction_10m,",
     "shortwave_radiation,cloud_cover,soil_temperature_0_to_7cm,",
     "soil_temperature_7_to_28cm,soil_temperature_28_to_100cm,",
     "soil_moisture_0_to_7cm,soil_moisture_7_to_28cm,soil_moisture_28_to_100cm,snow_depth"
@@ -50,6 +50,7 @@ struct ParsedEnsLocation {
     psurf_members: Vec<Vec<Option<f64>>>,
     precip_members: Vec<Vec<Option<f64>>>,
     wind_members: Vec<Vec<Option<f64>>>,
+    wind_dir_members: Vec<Vec<Option<f64>>>,
     sw_members: Vec<Vec<Option<f64>>>,
     cloud_members: Vec<Vec<Option<f64>>>,
     soil_t0_7: Vec<Vec<Option<f64>>>,
@@ -141,6 +142,7 @@ fn parse_location_object(obj: &Value) -> Result<ParsedEnsLocation> {
         psurf_members: extract_member_arrays(hourly, "surface_pressure", len),
         precip_members,
         wind_members: extract_member_arrays(hourly, "wind_speed_10m", len),
+        wind_dir_members: extract_member_arrays(hourly, "wind_direction_10m", len),
         sw_members: extract_member_arrays(hourly, "shortwave_radiation", len),
         cloud_members: extract_member_arrays(hourly, "cloud_cover", len),
         soil_t0_7: extract_member_arrays(hourly, "soil_temperature_0_to_7cm", len),
@@ -372,6 +374,22 @@ fn finalize_location(
             .push(member_mean_at(&loc.precip_members, t).map(|v| v.max(0.0)));
         out.wind_speed_10m
             .push(member_mean_at(&loc.wind_members, t).map(|v| v.max(0.0)));
+        let dir_samples: Vec<(f64, f64, f64)> = loc
+            .wind_dir_members
+            .iter()
+            .enumerate()
+            .filter_map(|(mi, m)| {
+                let dir = m.get(t).copied().flatten()?;
+                let spd = loc
+                    .wind_members
+                    .get(mi)
+                    .and_then(|wm| wm.get(t).copied().flatten())
+                    .unwrap_or(2.0);
+                Some((spd, dir, 1.0))
+            })
+            .collect();
+        out.wind_direction_10m
+            .push(vector_mean_wind_dir_deg(&dir_samples));
         out.shortwave_radiation
             .push(member_mean_at(&loc.sw_members, t).map(|v| v.max(0.0)));
         out.cloud_cover

@@ -8,14 +8,20 @@ import {
   type WheelEvent,
 } from 'react';
 import {
+  computeCellComparisonDelta,
+  deltaColorScale,
   formatLayerValue,
+  formatSignedDelta,
+  getDeltaLegendStops,
   getLayerLegendStops,
   layerColorScale,
   regionalCellValueAtHour,
   regionalFlowEdges,
+  sampleSpatialWindAt,
   severityLabel,
   SPATIAL_LAYER_OPTIONS,
   traceCellHydroTopology,
+  type ComparisonAlignMode,
   type ForecastConfigState,
   type ForecastReport,
   type RegionalCellSummary,
@@ -262,6 +268,10 @@ export type ForecastMapCanvasProps = {
   onPickAdhocPoint: (lat: number, lon: number) => void;
   onLaunchPointAt?: (lat: number, lon: number) => void;
   onUpdateConfig?: (patch: Partial<ForecastConfigState>) => void;
+  compareReport?: ForecastReport | null;
+  compareLabel?: string | null;
+  compareAlignMode?: ComparisonAlignMode;
+  onClearCompare?: () => void;
 };
 
 export default function ForecastMapCanvas({
@@ -284,9 +294,16 @@ export default function ForecastMapCanvas({
   onSelectCell,
   onPickAdhocPoint,
   onLaunchPointAt,
+  compareReport = null,
+  compareLabel = null,
+  compareAlignMode = 'epoch',
+  onClearCompare,
 }: ForecastMapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const windCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ width: 920, height: 560 });
+  const [showWindParticles, setShowWindParticles] = useState(true);
+  const [showDeltaChoropleth, setShowDeltaChoropleth] = useState(true);
 
   // Center & zoom computed from active report or draft config
   const domainTarget = useMemo(() => {
@@ -460,13 +477,17 @@ export default function ForecastMapCanvas({
   const t0Index = report?.summary.t0_index ?? 0;
   const hasHydro = Boolean(report?.summary.hydro_coupled || reg?.hydro_coupled);
 
+  const isDeltaActive = Boolean(compareReport && report && showDeltaChoropleth);
   const visibleLayers = useMemo(
     () => SPATIAL_LAYER_OPTIONS.filter((opt) => !opt.requiresHydro || hasHydro),
     [hasHydro],
   );
   const legendStops = useMemo(
-    () => getLayerLegendStops(activeLayer, en, valueMode),
-    [activeLayer, en, valueMode],
+    () =>
+      isDeltaActive
+        ? getDeltaLegendStops(activeLayer, en)
+        : getLayerLegendStops(activeLayer, en, valueMode),
+    [isDeltaActive, activeLayer, en, valueMode],
   );
   const activeLayerMeta =
     SPATIAL_LAYER_OPTIONS.find((l) => l.id === activeLayer) ?? SPATIAL_LAYER_OPTIONS[0];
@@ -626,6 +647,18 @@ export default function ForecastMapCanvas({
       const idx = cs?.precip_mm_h?.length
         ? Math.max(0, Math.min(clampedHour, cs.precip_mm_h.length - 1))
         : 0;
+      const cmp =
+        report && compareReport
+          ? computeCellComparisonDelta(
+              selectedCell,
+              report,
+              compareReport,
+              activeLayer,
+              clampedHour,
+              valueMode,
+              compareAlignMode,
+            )
+          : null;
       return {
         kind: 'cell' as const,
         x: sx,
@@ -634,6 +667,9 @@ export default function ForecastMapCanvas({
         elev: selectedCell.elevation_m,
         riskLevel: selectedCell.overall_level,
         mainVal: `${formatLayerValue(activeLayer, val)} ${activeLayerMeta.shortUnit}`.trim(),
+        deltaText: cmp
+          ? `${formatSignedDelta(activeLayer, cmp.delta)} ${activeLayerMeta.shortUnit}`.trim()
+          : null,
         precip:
           valueMode === 'peak'
             ? selectedCell.forecast_precip_total_mm
@@ -672,6 +708,7 @@ export default function ForecastMapCanvas({
         elev: null,
         riskLevel: report.hazards[0]?.level ?? 'normal',
         mainVal: `${(s.precip_mm_h[idx] ?? 0).toFixed(1)} mm/h`,
+        deltaText: null as string | null,
         precip: s.precip_mm_h[idx] ?? 0,
         runoff: runoffArr[idx] ?? 0,
         sat: satArr[idx] ?? 0,
@@ -684,6 +721,8 @@ export default function ForecastMapCanvas({
   }, [
     selectedCell,
     report,
+    compareReport,
+    compareAlignMode,
     reg,
     activeLayer,
     clampedHour,
@@ -692,6 +731,158 @@ export default function ForecastMapCanvas({
     size.height,
     viewport,
   ]);
+
+  // 28x20 screen-space 10m wind velocity lattice for animated particle streamlines
+  const WIND_GRID_W = 28;
+  const WIND_GRID_H = 20;
+  const windFieldGrid = useMemo(() => {
+    if (!report || !showWindParticles || size.width < 80 || size.height < 80) return null;
+    const total = WIND_GRID_W * WIND_GRID_H;
+    const vx = new Float32Array(total);
+    const vy = new Float32Array(total);
+    const speed = new Float32Array(total);
+    for (let gy = 0; gy < WIND_GRID_H; gy++) {
+      const py = (gy / (WIND_GRID_H - 1)) * size.height;
+      const wy = Math.max(0.01, Math.min(0.99, centerWy + (py - size.height / 2) / worldScale));
+      const lat = Math.max(-85, Math.min(85, worldYToLat(wy)));
+      for (let gx = 0; gx < WIND_GRID_W; gx++) {
+        const px = (gx / (WIND_GRID_W - 1)) * size.width;
+        const wx = centerWx + (px - size.width / 2) / worldScale;
+        let lon = worldXToLon(wx);
+        while (lon > 180) lon -= 360;
+        while (lon < -180) lon += 360;
+        const w = sampleSpatialWindAt(report, clampedHour, lat, lon);
+        const idx = gy * WIND_GRID_W + gx;
+        vx[idx] = w.u * 0.42;
+        vy[idx] = -w.v * 0.42;
+        speed[idx] = w.speedMs;
+      }
+    }
+    return { cols: WIND_GRID_W, rows: WIND_GRID_H, vx, vy, speed };
+  }, [
+    report,
+    showWindParticles,
+    clampedHour,
+    centerWx,
+    centerWy,
+    worldScale,
+    size.width,
+    size.height,
+  ]);
+
+  // Animated 10m streamline particle advection on transparent Canvas2D overlay
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const canvas = windCanvasRef.current;
+    if (!canvas) return;
+    const w = size.width;
+    const h = size.height;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.max(1, Math.round(w * dpr));
+    canvas.height = Math.max(1, Math.round(h * dpr));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    if (!showWindParticles || !report || !windFieldGrid) {
+      return;
+    }
+
+    const { cols, rows, vx: gvx, vy: gyArr, speed: gsp } = windFieldGrid;
+    const count = 320;
+    const particles = Array.from({ length: count }, () => ({
+      x: Math.random() * w,
+      y: Math.random() * h,
+      age: Math.floor(Math.random() * 60),
+      maxAge: 55 + Math.floor(Math.random() * 56),
+    }));
+
+    const lightSurface = theme === 'light' || basemap === 'terrain';
+    const colors = lightSurface
+      ? ['rgba(14, 116, 144, 0.72)', 'rgba(2, 132, 199, 0.85)', 'rgba(217, 119, 6, 0.92)']
+      : ['rgba(186, 230, 253, 0.72)', 'rgba(56, 189, 248, 0.84)', 'rgba(251, 191, 36, 0.92)'];
+
+    const sampleAt = (px: number, py: number): { vx: number; vy: number; sp: number } => {
+      const fx = Math.max(0, Math.min(cols - 1.001, (px / Math.max(1, w)) * (cols - 1)));
+      const fy = Math.max(0, Math.min(rows - 1.001, (py / Math.max(1, h)) * (rows - 1)));
+      const x0 = Math.floor(fx);
+      const y0 = Math.floor(fy);
+      const tx = fx - x0;
+      const ty = fy - y0;
+      const i00 = y0 * cols + x0;
+      const i10 = i00 + 1;
+      const i01 = i00 + cols;
+      const i11 = i01 + 1;
+      const w00 = (1 - tx) * (1 - ty);
+      const w10 = tx * (1 - ty);
+      const w01 = (1 - tx) * ty;
+      const w11 = tx * ty;
+      return {
+        vx: gvx[i00] * w00 + gvx[i10] * w10 + gvx[i01] * w01 + gvx[i11] * w11,
+        vy: gyArr[i00] * w00 + gyArr[i10] * w10 + gyArr[i01] * w01 + gyArr[i11] * w11,
+        sp: gsp[i00] * w00 + gsp[i10] * w10 + gsp[i01] * w01 + gsp[i11] * w11,
+      };
+    };
+
+    let rafId = 0;
+    const slowSegs: number[] = [];
+    const medSegs: number[] = [];
+    const fastSegs: number[] = [];
+
+    const tick = () => {
+      ctx.globalCompositeOperation = 'destination-in';
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.89)';
+      ctx.fillRect(0, 0, w, h);
+      ctx.globalCompositeOperation = 'source-over';
+
+      slowSegs.length = 0;
+      medSegs.length = 0;
+      fastSegs.length = 0;
+
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
+        const s = sampleAt(p.x, p.y);
+        const nx = p.x + s.vx;
+        const ny = p.y + s.vy;
+        if (p.age >= p.maxAge || s.sp < 0.05 || nx < -4 || nx > w + 4 || ny < -4 || ny > h + 4) {
+          p.x = Math.random() * w;
+          p.y = Math.random() * h;
+          p.age = 0;
+          p.maxAge = 55 + Math.floor(Math.random() * 56);
+          continue;
+        }
+        const bucket = s.sp >= 9 ? fastSegs : s.sp >= 4 ? medSegs : slowSegs;
+        bucket.push(p.x, p.y, nx, ny);
+        p.x = nx;
+        p.y = ny;
+        p.age += 1;
+      }
+
+      ctx.lineCap = 'round';
+      const passes: [number[], string, number][] = [
+        [slowSegs, colors[0], 1.25],
+        [medSegs, colors[1], 1.55],
+        [fastSegs, colors[2], 1.9],
+      ];
+      for (const [segs, stroke, lw] of passes) {
+        if (segs.length === 0) continue;
+        ctx.beginPath();
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = lw;
+        for (let k = 0; k < segs.length; k += 4) {
+          ctx.moveTo(segs[k], segs[k + 1]);
+          ctx.lineTo(segs[k + 2], segs[k + 3]);
+        }
+        ctx.stroke();
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [showWindParticles, report, windFieldGrid, size.width, size.height, theme, basemap]);
 
   const draftPolyPoints =
     config.spatialMode === 'watershed' && config.watershedPolygon.length >= 3
@@ -914,7 +1105,24 @@ export default function ForecastMapCanvas({
               valueMode,
               report ?? undefined,
             );
-            const fill = layerColorScale(activeLayer, val, valueMode);
+            const cmp =
+              isDeltaActive && report && compareReport
+                ? computeCellComparisonDelta(
+                    cell,
+                    report,
+                    compareReport,
+                    activeLayer,
+                    clampedHour,
+                    valueMode,
+                    compareAlignMode,
+                  )
+                : null;
+            const fill = cmp
+              ? deltaColorScale(activeLayer, cmp.delta, valueMode)
+              : layerColorScale(activeLayer, val, valueMode);
+            const cellText = cmp
+              ? formatSignedDelta(activeLayer, cmp.delta)
+              : formatLayerValue(activeLayer, val);
 
             return (
               <g
@@ -958,7 +1166,7 @@ export default function ForecastMapCanvas({
                     className="wf-cell-num"
                     pointerEvents="none"
                   >
-                    {formatLayerValue(activeLayer, val)}
+                    {cellText}
                   </text>
                 )}
               </g>
@@ -1062,7 +1270,52 @@ export default function ForecastMapCanvas({
           })()}
       </svg>
 
-      {/* Top-Right Basemap, Zoom & Cursor Controls */}
+      {/* Dynamic 10m Wind Particle Streamlines Canvas Overlay */}
+      <canvas
+        ref={windCanvasRef}
+        className="wf-wind-canvas"
+        data-testid="wind-particle-canvas"
+        width={size.width}
+        height={size.height}
+        style={{ display: showWindParticles ? 'block' : 'none' }}
+        aria-hidden="true"
+      />
+
+      {/* Active Batch Comparison Banner */}
+      {compareReport && report && (
+        <div className="wf-compare-banner" data-map-control="true" data-testid="map-compare-banner">
+          <span>
+            ⚖ {en ? 'Comparing vs' : '对比基准'}:{' '}
+            <strong>{compareLabel ?? compareReport.source_label}</strong>
+          </span>
+          <button
+            type="button"
+            className={`wf-pill-btn ${showDeltaChoropleth ? 'is-active' : ''}`}
+            data-testid="toggle-delta-choropleth"
+            onClick={() => setShowDeltaChoropleth((v) => !v)}
+          >
+            {showDeltaChoropleth
+              ? en
+                ? 'Δ Delta View'
+                : 'Δ 差值色斑'
+              : en
+                ? 'Absolute View'
+                : '当前绝对值'}
+          </button>
+          {onClearCompare && (
+            <button
+              type="button"
+              className="wf-callout-close"
+              aria-label={en ? 'Exit comparison' : '退出对比'}
+              onClick={onClearCompare}
+            >
+              ×
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Top-Right Basemap, Wind Toggle, Zoom & Cursor Controls */}
       <div className="wf-map-topright" data-map-control="true">
         <div className="wf-basemap-pills">
           {(
@@ -1081,6 +1334,15 @@ export default function ForecastMapCanvas({
               {label}
             </button>
           ))}
+          <button
+            type="button"
+            data-testid="toggle-wind-particles"
+            className={`wf-pill-btn ${showWindParticles ? 'is-active' : ''}`}
+            onClick={() => setShowWindParticles((v) => !v)}
+            title={en ? 'Toggle 10m wind streamlines' : '开关 10m 动态风场粒子流线'}
+          >
+            {en ? '💨 Wind Flow' : '💨 动态风场'}
+          </button>
         </div>
         <div className="wf-zoom-stack">
           <button
@@ -1121,7 +1383,8 @@ export default function ForecastMapCanvas({
       {/* Floating Legend Box */}
       <div className="wf-map-legend" data-map-control="true">
         <div className="wf-legend-title">
-          {en ? activeLayerMeta.labelEn : activeLayerMeta.labelZh}{' '}
+          {en ? activeLayerMeta.labelEn : activeLayerMeta.labelZh}
+          {isDeltaActive ? ' Δ' : ''}{' '}
           {activeLayerMeta.unit && <span>({activeLayerMeta.unit})</span>}
         </div>
         <div className="wf-legend-stops">
@@ -1161,6 +1424,11 @@ export default function ForecastMapCanvas({
           </div>
           <div className="wf-callout-main">
             <strong>{calloutTarget.mainVal}</strong>
+            {calloutTarget.deltaText && (
+              <span className="wf-callout-delta" data-testid="callout-delta">
+                Δ {calloutTarget.deltaText}
+              </span>
+            )}
             <span className="wf-callout-badge">{severityLabel(calloutTarget.riskLevel, en)}</span>
             {calloutTarget.elev != null && (
               <span className="wf-callout-meta">{calloutTarget.elev.toFixed(0)}m</span>

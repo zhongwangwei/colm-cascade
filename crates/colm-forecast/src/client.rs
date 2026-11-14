@@ -18,6 +18,8 @@ pub struct HourlyData {
     #[serde(default)]
     pub wind_speed_10m: Vec<Option<f64>>,
     #[serde(default)]
+    pub wind_direction_10m: Vec<Option<f64>>,
+    #[serde(default)]
     pub shortwave_radiation: Vec<Option<f64>>,
     #[serde(default)]
     pub cloud_cover: Vec<Option<f64>>,
@@ -87,6 +89,31 @@ struct ApiResponse {
     hourly: Option<HourlyData>,
 }
 
+/// Compute area/speed-weighted vector mean meteorological wind direction (`0..360°`,
+/// clockwise from North, direction wind blows *from*).
+///
+/// Input items are `(wind_speed_ms, wind_dir_from_deg, weight)`.
+pub fn vector_mean_wind_dir_deg(samples: &[(f64, f64, f64)]) -> Option<f64> {
+    let mut u_sum = 0.0_f64;
+    let mut v_sum = 0.0_f64;
+    let mut w_sum = 0.0_f64;
+    for &(speed_ms, dir_deg, weight) in samples {
+        if !speed_ms.is_finite() || !dir_deg.is_finite() || !weight.is_finite() || weight <= 0.0 {
+            continue;
+        }
+        let eff_w = weight * speed_ms.max(0.2);
+        let rad = dir_deg.to_radians();
+        u_sum += -eff_w * rad.sin();
+        v_sum += -eff_w * rad.cos();
+        w_sum += eff_w;
+    }
+    if w_sum <= 0.0 || (u_sum.abs() < 1e-12 && v_sum.abs() < 1e-12) {
+        return None;
+    }
+    let dir = (-u_sum).atan2(-v_sum).to_degrees().rem_euclid(360.0);
+    Some((dir * 10.0).round() / 10.0)
+}
+
 /// Fetch combined past transition + future forecast for ECMWF IFS 0.25 deg model.
 ///
 /// `past_days`: number of days prior to current date (e.g. 5 to fill the ERA5 latency gap).
@@ -102,7 +129,7 @@ pub fn fetch_open_meteo_ifs(
         latitude={lat}&longitude={lon}&timezone=GMT&\
         past_days={past_days}&forecast_days={forecast_days}&wind_speed_unit=ms&\
         models=ecmwf_ifs025&\
-        hourly=temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,shortwave_radiation,cloud_cover,\
+        hourly=temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,wind_direction_10m,shortwave_radiation,cloud_cover,\
         soil_temperature_0_to_7cm,soil_temperature_7_to_28cm,soil_temperature_28_to_100cm,\
         soil_moisture_0_to_7cm,soil_moisture_7_to_28cm,soil_moisture_28_to_100cm,snow_depth"
     );
@@ -200,7 +227,7 @@ pub fn fetch_open_meteo_ifs_grid(
             latitude={lats_csv}&longitude={lons_csv}&timezone=GMT&\
             past_days={past_days}&forecast_days={forecast_days}&wind_speed_unit=ms&\
             models=ecmwf_ifs025&\
-            hourly=temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,shortwave_radiation,cloud_cover,\
+            hourly=temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,wind_direction_10m,shortwave_radiation,cloud_cover,\
             soil_temperature_0_to_7cm,soil_temperature_7_to_28cm,soil_temperature_28_to_100cm,\
             soil_moisture_0_to_7cm,soil_moisture_7_to_28cm,soil_moisture_28_to_100cm,snow_depth"
         );
@@ -243,6 +270,18 @@ mod tests {
         assert_eq!(parsed.soil_moisture_0_to_7cm, vec![Some(0.27), Some(0.27)]);
         assert_eq!(parsed.snow_depth, vec![Some(0.01), Some(0.01)]);
         assert!(parsed.soil_moisture_28_to_100cm.is_empty());
+    }
+
+    #[test]
+    fn vector_mean_wind_dir_handles_north_wraparound() {
+        let avg = vector_mean_wind_dir_deg(&[(5.0, 350.0, 1.0), (5.0, 10.0, 1.0)]).unwrap();
+        assert!(
+            !(1.0..=359.0).contains(&avg),
+            "expected ~0 deg across 350/10 wrap-around, got {avg}"
+        );
+        let east = vector_mean_wind_dir_deg(&[(4.0, 90.0, 1.0), (4.0, 90.0, 2.0)]).unwrap();
+        assert!((east - 90.0).abs() < 0.1);
+        assert_eq!(vector_mean_wind_dir_deg(&[]), None);
     }
 
     #[test]

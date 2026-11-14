@@ -46,6 +46,7 @@ import {
   SITE_PRESETS,
   validateForecastTarget,
   validateRegionalBounds,
+  type ComparisonAlignMode,
   type ForecastConfigState,
   type ForecastReport,
   type HazardId,
@@ -136,11 +137,22 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [compareOpen, setCompareOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [compareRunId, setCompareRunId] = useState<string | null>(null);
+  const [compareAlignMode, setCompareAlignMode] = useState<ComparisonAlignMode>('epoch');
   const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const [tokenInput, setTokenInput] = useState(() => getForecastAuthToken());
   const [fullReportOpen, setFullReportOpen] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const compareRun = useMemo(
+    () => savedRuns.find((r) => r.runId === compareRunId && r.runId !== activeRunId) ?? null,
+    [savedRuns, compareRunId, activeRunId],
+  );
+  const compareLabel = compareRun
+    ? `${compareRun.modelName} (${compareRun.createdAtIso.slice(5, 16).replace('T', ' ')})`
+    : null;
 
   // Hydrate server/desktop status, model revisions, and persisted run history
   useEffect(() => {
@@ -334,6 +346,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
   };
 
   const handleDeleteRun = async (runId: string) => {
+    if (runId === compareRunId) setCompareRunId(null);
     const nextLocal = removeSavedForecastRun(runId);
     setSavedRuns(nextLocal);
     await deletePersistedForecastRun(runId);
@@ -580,6 +593,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
               data-testid="forecast-history-btn"
               onClick={() => {
                 setHistoryOpen((v) => !v);
+                setCompareOpen(false);
                 setExportOpen(false);
               }}
             >
@@ -652,6 +666,106 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
             />
           </div>
 
+          {/* Batch / Run Comparison Dropdown */}
+          <div className="wf-dropdown">
+            <button
+              type="button"
+              className={`wf-pill-btn ${compareOpen || compareRun ? 'is-active' : ''}`}
+              disabled={!report}
+              data-testid="forecast-compare-btn"
+              onClick={() => {
+                setCompareOpen((v) => !v);
+                setHistoryOpen(false);
+                setExportOpen(false);
+              }}
+            >
+              {compareRun
+                ? en
+                  ? `⚖ vs ${compareRun.modelName}`
+                  : `⚖ 对比 ${compareRun.modelName}`
+                : en
+                  ? '⚖ Compare'
+                  : '⚖ 批次对比'}
+            </button>
+            {compareOpen && report && (
+              <div className="wf-dropdown-menu" data-testid="forecast-compare-menu">
+                <div className="wf-dropdown-head">
+                  <strong>{en ? 'Compare Against Baseline' : '选择对比基准批次'}</strong>
+                  {compareRun && (
+                    <button
+                      type="button"
+                      className="wf-btn-ghost"
+                      data-testid="compare-clear-btn"
+                      onClick={() => {
+                        setCompareRunId(null);
+                        setCompareOpen(false);
+                      }}
+                    >
+                      {en ? 'Clear' : '清除对比'}
+                    </button>
+                  )}
+                </div>
+                <div className="wf-compare-align-bar">
+                  <span>{en ? 'Align:' : '时间对齐:'}</span>
+                  <button
+                    type="button"
+                    className={`wf-pill-btn ${compareAlignMode === 'epoch' ? 'is-active' : ''}`}
+                    onClick={() => setCompareAlignMode('epoch')}
+                  >
+                    {en ? 'UTC Epoch' : 'UTC 同刻对齐'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`wf-pill-btn ${compareAlignMode === 'lead_hour' ? 'is-active' : ''}`}
+                    onClick={() => setCompareAlignMode('lead_hour')}
+                  >
+                    {en ? 'Lead T+h' : 'T+h 预报时效对齐'}
+                  </button>
+                </div>
+                <div className="wf-dropdown-list">
+                  {savedRuns.filter((r) => r.runId !== activeRunId).length === 0 ? (
+                    <p className="muted" style={{ padding: '10px 8px', fontSize: '0.8rem' }}>
+                      {en
+                        ? 'Need another saved run to compare.'
+                        : '需至少两条已保存的预报记录才可进行批次对比。'}
+                    </p>
+                  ) : (
+                    savedRuns
+                      .filter((r) => r.runId !== activeRunId)
+                      .map((run) => {
+                        const isSel = run.runId === compareRunId;
+                        return (
+                          <button
+                            key={run.runId}
+                            type="button"
+                            className={`wf-history-load ${isSel ? 'is-selected' : ''}`}
+                            data-testid={`compare-select-${run.runId}`}
+                            onClick={() => {
+                              setCompareRunId(run.runId);
+                              setCompareOpen(false);
+                            }}
+                          >
+                            <div className="wf-history-title">
+                              <strong>{run.report.site_name}</strong>
+                              <span className="badge tone-accent">{run.modelName}</span>
+                            </div>
+                            <div className="wf-history-sub">
+                              <span>
+                                {run.report.regional
+                                  ? `${run.report.regional.active_cells} cells`
+                                  : 'Point'}
+                              </span>
+                              <span>{run.createdAtIso.slice(0, 16).replace('T', ' ')}</span>
+                            </div>
+                          </button>
+                        );
+                      })
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Export Dropdown */}
           <div className="wf-dropdown">
             <button
@@ -662,6 +776,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
               onClick={() => {
                 setExportOpen((v) => !v);
                 setHistoryOpen(false);
+                setCompareOpen(false);
               }}
             >
               {en ? '📥 Export' : '📥 导出'}
@@ -1055,6 +1170,10 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
             onLaunchPointAt={(lat, lon) => {
               void handleLaunchAtPoint(lat, lon);
             }}
+            compareReport={compareRun?.report ?? null}
+            compareLabel={compareLabel}
+            compareAlignMode={compareAlignMode}
+            onClearCompare={() => setCompareRunId(null)}
           />
 
           {report && (
@@ -1074,6 +1193,9 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                 setPlaying(false);
                 setActiveHourIdx(idx);
               }}
+              compareReport={compareRun?.report ?? null}
+              compareLabel={compareLabel}
+              compareAlignMode={compareAlignMode}
             />
           )}
         </main>

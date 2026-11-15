@@ -748,6 +748,11 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
       bboxEast: e.toFixed(2),
       watershedPolygon: preset.defaultPolygon.map(([la, lo]) => [la, lo]),
       landtype: preset.defaultLandtype,
+      ...(preset.defaultSpatialMode ? { spatialMode: preset.defaultSpatialMode } : {}),
+      ...(preset.defaultSourceId ? { sourceId: preset.defaultSourceId } : {}),
+      ...(preset.defaultGridStepDeg ? { gridStepDeg: preset.defaultGridStepDeg } : {}),
+      ...(preset.defaultForecastDays ? { forecastDays: preset.defaultForecastDays } : {}),
+      ...(preset.defaultModelKey ? { modelKey: preset.defaultModelKey } : {}),
     });
   };
 
@@ -869,7 +874,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
           </Button>
           <div className="forecast-brand-badge">
             <img src="assets/colm-icon.png" alt="" />
-            <span>{en ? 'CoLM-Hydro Forecast' : 'CoLM 实时灾变工作台'}</span>
+            <span>{en ? 'CoLM GridRiverLakeFlow' : 'CoLM 实时灾变工作台'}</span>
           </div>
           <span
             className={`forecast-mode-pill wf-runtime-pill ${running ? 'is-running' : ''}`}
@@ -900,6 +905,20 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
               </option>
             ))}
           </select>
+
+          <button
+            type="button"
+            className={`wf-pill-btn ${activePresetId === 'gd-025' ? 'is-active' : ''}`}
+            data-testid="quick-preset-gd025"
+            title={
+              en
+                ? 'Load Guangdong 0.25° Pearl River Multi-Hazard Benchmark (ocean-masked ~369 cells)'
+                : '一键切换广东省全域 0.25° 海陆掩膜示范域（约369个陆面格点）'
+            }
+            onClick={() => handleApplyPreset('gd-025')}
+          >
+            {en ? '🌊 Guangdong 0.25°' : '🌊 广东 0.25°'}
+          </button>
 
           {effectiveReport && (
             <span className={`badge ${riskToneClass(overallRisk)}`}>
@@ -1727,7 +1746,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                     title={en ? 'No Active Simulation Yet' : '尚未生成本次预报结果'}
                     description={
                       en
-                        ? 'Configure model, station/watershed and horizon, or click Launch Forecast to run CoLM-rs + D8 Hydro Routing.'
+                        ? 'Configure model, station/watershed and horizon, or click Launch Forecast to run CoLM-rs + native GridRiverLakeFlow.'
                         : '请在左侧「起报配置」选择模型与区域/站点，或点击右上角「立即起报」执行物理求解。'
                     }
                   >
@@ -1800,6 +1819,153 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                       )}
                     </div>
                   </div>
+
+                  {/* Full-Chain T0 Init Provenance + 6-Sub-Hazard Chain */}
+                  {effectiveReport.disaster_chain && (
+                    <div
+                      className="wf-risk-summary-card wf-chain-panel"
+                      data-testid="risk-disaster-chain-panel"
+                    >
+                      <div className="wf-chain-head">
+                        <strong>
+                          {en
+                            ? 'Full-Chain T₀ Initialization & Multi-Hazard Cascade'
+                            : '全链条 T₀ 初值溯源与六亚型致灾链'}
+                        </strong>
+                        <span className="forecast-badge tone-accent">
+                          {effectiveReport.disaster_chain.init_diagnostics.init_mode} ·{' '}
+                          {effectiveReport.disaster_chain.init_diagnostics.matched_warm_cells}/
+                          {effectiveReport.disaster_chain.init_diagnostics.total_active_cells}{' '}
+                          {en ? 'warm' : '暖启动'}
+                        </span>
+                      </div>
+                      <div className="wf-chain-pills">
+                        <span
+                          className={`wf-chain-pill ${effectiveReport.disaster_chain.init_diagnostics.assimilated_4layer_soil ? 'is-on' : ''}`}
+                        >
+                          {effectiveReport.disaster_chain.init_diagnostics.assimilated_4layer_soil
+                            ? en
+                              ? '✓ 4L NWP Soil'
+                              : '✓ 4层土壤同化'
+                            : en
+                              ? 'Clim Soil'
+                              : '默认土壤'}
+                        </span>
+                        <span
+                          className={`wf-chain-pill ${effectiveReport.disaster_chain.init_diagnostics.hydrated_hydraulic_equilibrium ? 'is-on' : ''}`}
+                        >
+                          {effectiveReport.disaster_chain.init_diagnostics
+                            .hydrated_hydraulic_equilibrium
+                            ? en
+                              ? '✓ Hydro Eq (wa/zwt/smp)'
+                              : '✓ 水力学平衡(wa/zwt)'
+                            : en
+                              ? 'Spin-up Eq'
+                              : '平衡态初始化'}
+                        </span>
+                        <span className="wf-chain-pill">
+                          {en ? 'Outlets' : '独立口门'}:{' '}
+                          {effectiveReport.disaster_chain.multi_outlet_count}
+                        </span>
+                        <span className="wf-chain-pill">
+                          {en ? 'Max Depth' : '最大洪泛'}:{' '}
+                          {effectiveReport.disaster_chain.max_inundation_depth_m.toFixed(2)}m
+                        </span>
+                        <span className="wf-chain-pill">
+                          PAW {Math.round(effectiveReport.disaster_chain.min_paw_fraction * 100)}%
+                        </span>
+                      </div>
+                      <div className="wf-subhazard-grid">
+                        {effectiveReport.disaster_chain.sub_hazards.map((sh) => {
+                          const targetLayer: SpatialLayerId =
+                            sh.id === 'flash_flood' || sh.id === 'urban_waterlogging'
+                              ? 'flash_flood'
+                              : sh.id === 'river_flood'
+                                ? effectiveReport.summary.hydro_coupled
+                                  ? 'inundation'
+                                  : 'runoff'
+                                : sh.id === 'landslide'
+                                  ? effectiveReport.summary.hydro_coupled
+                                    ? 'fos'
+                                    : 'soil_sat'
+                                  : sh.id === 'snowmelt'
+                                    ? 'snow'
+                                    : 'soil_sat';
+                          return (
+                            <button
+                              key={sh.id}
+                              type="button"
+                              className="wf-subhazard-item"
+                              onClick={() => setActiveLayer(targetLayer)}
+                              title={sh.summary}
+                            >
+                              <div className="wf-subhazard-row">
+                                <span>{sh.title}</span>
+                                <span
+                                  className={`badge ${riskToneClass((sh.level as RiskLevel) || 'normal')}`}
+                                >
+                                  {Math.round(sh.score)}
+                                </span>
+                              </div>
+                              <div className="wf-subhazard-metric">
+                                {sh.physical_metric_label}:{' '}
+                                <strong>{sh.physical_metric_value.toFixed(2)}</strong>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {effectiveReport.disaster_chain.coupled_cascades.length > 0 && (
+                        <div className="wf-cascade-list">
+                          {effectiveReport.disaster_chain.coupled_cascades.map((c, idx) => (
+                            <div key={idx} className="wf-cascade-item">
+                              ⛓ {c}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Multi-Estuary Outlets Ranked List */}
+                  {effectiveReport.regional?.outlets &&
+                    effectiveReport.regional.outlets.length > 0 && (
+                      <div className="wf-risk-summary-card" data-testid="risk-multi-outlets-panel">
+                        <div className="wf-risk-section-title" style={{ marginTop: 0 }}>
+                          {en
+                            ? `Coastal & River Outlets (${effectiveReport.regional.outlets.length})`
+                            : `独立入海口门 / 控制断面 (${effectiveReport.regional.outlets.length})`}
+                        </div>
+                        <div className="wf-outlet-list">
+                          {effectiveReport.regional.outlets.slice(0, 6).map((o) => {
+                            const matched = effectiveReport.regional?.cells.find(
+                              (c) => c.iy === o.iy && c.ix === o.ix,
+                            );
+                            return (
+                              <button
+                                key={`ro-${o.rank}-${o.iy}-${o.ix}`}
+                                type="button"
+                                className="wf-outlet-row"
+                                onClick={() => {
+                                  if (matched) {
+                                    setSelectedCell(matched);
+                                    setSpotExpanded(true);
+                                    setActiveLayer('inundation');
+                                  }
+                                }}
+                              >
+                                <span className="wf-outlet-rank">O{o.rank}</span>
+                                <span className="wf-outlet-name">{o.basin_name}</span>
+                                <span className="wf-outlet-metrics">
+                                  {o.peak_discharge_m3s.toFixed(0)} m³/s ·{' '}
+                                  {o.peak_flood_depth_m.toFixed(2)}m
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
 
                   {/* 4 Secondary Hazard Cards -> Clicking switches active Windy Map Layer */}
                   <div className="wf-risk-section-title">

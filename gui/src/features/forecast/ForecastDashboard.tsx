@@ -951,7 +951,7 @@ export default function ForecastDashboard({
               {regional.hydro_coupled && (
                 <div>
                   <div className="muted" style={{ fontSize: '0.75rem' }}>
-                    {en ? 'CoLM-Hydro Outlet Q / Min FoS' : '流域汇流洪峰 / 最低边坡 FoS'}
+                    {en ? 'GridRiverLakeFlow Outlet Q / Min FoS' : '网格河湖流洪峰 / 最低边坡 FoS'}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     <strong className="forecast-mono" style={{ fontSize: '0.94rem' }}>
@@ -975,8 +975,8 @@ export default function ForecastDashboard({
                     {regional.outlet_lat != null && regional.outlet_lon != null
                       ? `${en ? 'Outlet' : '出口断面'}: ${regional.outlet_lat.toFixed(2)}°N, ${regional.outlet_lon.toFixed(2)}°E`
                       : en
-                        ? 'D8 + Muskingum-Cunge coupled'
-                        : 'D8 汇流与无限边坡 FoS 耦合'}
+                        ? 'GridRiverLakeFlow + FoS'
+                        : '原生网格河湖流与边坡 FoS 耦合'}
                   </div>
                 </div>
               )}
@@ -1062,6 +1062,173 @@ export default function ForecastDashboard({
             </div>
           )}
 
+          {report.disaster_chain && (
+            <div
+              className="forecast-kpi-card"
+              data-testid="disaster-chain-panel"
+              style={{ padding: '12px 14px', display: 'grid', gap: 10 }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                }}
+              >
+                <strong style={{ fontSize: '0.92rem' }}>
+                  {en
+                    ? 'Full-Chain T₀ Initialization & 6-Sub-Hazard Disaster Chain'
+                    : '全链条 T₀ 初值同化溯源与六亚型级联灾变评估'}
+                </strong>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <span className="forecast-badge tone-accent">
+                    {report.disaster_chain.init_diagnostics.init_mode} ·{' '}
+                    {report.disaster_chain.init_diagnostics.source_kind}
+                  </span>
+                  <span className="forecast-badge tone-ok">
+                    {en ? 'Warm Matched' : '暖启动像元'}:{' '}
+                    {report.disaster_chain.init_diagnostics.matched_warm_cells}/
+                    {report.disaster_chain.init_diagnostics.total_active_cells}
+                  </span>
+                  {report.disaster_chain.init_diagnostics.assimilated_4layer_soil && (
+                    <span className="forecast-badge tone-accent">4-Layer NWP Soil</span>
+                  )}
+                  {report.disaster_chain.init_diagnostics.assimilated_snowpack && (
+                    <span className="forecast-badge tone-accent">Snowpack Assim</span>
+                  )}
+                  {report.disaster_chain.init_diagnostics.hydrated_hydraulic_equilibrium && (
+                    <span className="forecast-badge tone-accent">wa/zwt/smp Eq.</span>
+                  )}
+                </div>
+              </div>
+              <div
+                className="muted forecast-mono"
+                style={{ fontSize: '0.75rem', display: 'flex', gap: 14, flexWrap: 'wrap' }}
+              >
+                <span>
+                  {en ? 'Outlets' : '独立口门'}: {report.disaster_chain.multi_outlet_count}
+                </span>
+                <span>
+                  {en ? 'Domain Outflow' : '全域出口峰流'}:{' '}
+                  {report.disaster_chain.domain_peak_outflow_m3s.toFixed(1)} m³/s
+                </span>
+                <span>
+                  {en ? 'Max Flood Depth' : '最大洪泛水深'}:{' '}
+                  {report.disaster_chain.max_inundation_depth_m.toFixed(2)} m
+                </span>
+                <span>
+                  {en ? 'Min Wetting FoS' : '最小湿润锋 FoS'}:{' '}
+                  {report.disaster_chain.min_wetting_fos.toFixed(2)}
+                </span>
+                <span>
+                  {en ? 'Min PAW' : '最小可利用水 PAW'}:{' '}
+                  {(report.disaster_chain.min_paw_fraction * 100).toFixed(0)}%
+                </span>
+                {report.disaster_chain.init_diagnostics.heterogeneous_soil_classes.length > 0 && (
+                  <span>
+                    {en ? 'Soil Classes' : '异质土壤带'}:{' '}
+                    {report.disaster_chain.init_diagnostics.heterogeneous_soil_classes.join(' / ')}
+                  </span>
+                )}
+              </div>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
+                  gap: 8,
+                }}
+              >
+                {report.disaster_chain.sub_hazards.map((sh) => (
+                  <div
+                    key={sh.id}
+                    className={`forecast-kpi-card level-${sh.level}`}
+                    style={{ padding: '8px 10px' }}
+                  >
+                    <div className="forecast-card-head">
+                      <strong style={{ fontSize: '0.82rem' }}>{sh.title}</strong>
+                      <span
+                        className={`forecast-badge ${badgeToneForLevel(sh.level as RiskLevel)}`}
+                      >
+                        {severityLabel(sh.level as RiskLevel, en)} · {sh.score.toFixed(0)}
+                      </span>
+                    </div>
+                    <div className="forecast-mono" style={{ fontSize: '0.8rem', marginTop: 4 }}>
+                      {sh.physical_metric_label}:{' '}
+                      <strong>{sh.physical_metric_value.toFixed(2)}</strong>
+                    </div>
+                    <div className="muted" style={{ fontSize: '0.73rem', marginTop: 3 }}>
+                      {sh.summary}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {report.disaster_chain.coupled_cascades.length > 0 && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {report.disaster_chain.coupled_cascades.map((c, idx) => (
+                    <span key={idx} className="forecast-badge tone-warning">
+                      ⛓ {c}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {regional?.outlets && regional.outlets.length > 0 && (
+            <div
+              className="forecast-kpi-card"
+              data-testid="multi-outlets-panel"
+              style={{ padding: '12px 14px', overflowX: 'auto' }}
+            >
+              <strong style={{ fontSize: '0.88rem', display: 'block', marginBottom: 8 }}>
+                {en
+                  ? `Multi-Estuary & Catchment Outlets (${regional.outlets.length})`
+                  : `多水系独立入海口门 / 控制断面 (${regional.outlets.length})`}
+              </strong>
+              <table className="forecast-table" style={{ width: '100%', fontSize: '0.78rem' }}>
+                <thead>
+                  <tr>
+                    <th>{en ? 'Rank' : '序号'}</th>
+                    <th>{en ? 'Basin / Mouth' : '水系/口门'}</th>
+                    <th>{en ? 'Coords' : '坐标'}</th>
+                    <th>{en ? 'Area (km²)' : '集水面积'}</th>
+                    <th>{en ? 'Peak Q (m³/s)' : '峰流量'}</th>
+                    <th>{en ? 'Bankfull Q' : '漫滩 Q'}</th>
+                    <th>{en ? 'Stage Ratio' : '超警比'}</th>
+                    <th>{en ? 'Flood Depth' : '洪泛水深'}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {regional.outlets.map((o) => (
+                    <tr
+                      key={`dash-outlet-${o.rank}-${o.iy}-${o.ix}`}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => {
+                        setSelectedCellKey(`${o.iy},${o.ix}`);
+                        setTab('overview');
+                      }}
+                    >
+                      <td className="forecast-mono">O{o.rank}</td>
+                      <td>{o.basin_name}</td>
+                      <td className="forecast-mono">
+                        {o.lat.toFixed(2)}°N, {o.lon.toFixed(2)}°E
+                      </td>
+                      <td className="forecast-mono">{o.drainage_area_km2.toFixed(0)} km²</td>
+                      <td className="forecast-mono">
+                        <strong>{o.peak_discharge_m3s.toFixed(1)}</strong>
+                      </td>
+                      <td className="forecast-mono">{o.bankfull_discharge_m3s.toFixed(1)}</td>
+                      <td className="forecast-mono">{o.peak_stage_ratio.toFixed(2)}×</td>
+                      <td className="forecast-mono">{o.peak_flood_depth_m.toFixed(2)} m</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
           <div className="forecast-kpi-grid">
             {sortedHazards.map((h) => {
               const focused = config.hazardsFocus.includes(h.id);
@@ -1133,7 +1300,7 @@ export default function ForecastDashboard({
                           ][])
                         : []),
                       ...(hasHydro
-                        ? ([['routing', en ? 'D8 Routing & FoS' : '汇流洪峰与 FoS']] as [
+                        ? ([['routing', en ? 'RiverLake Routing & FoS' : '汇流洪峰与 FoS']] as [
                             OverviewChartMode,
                             string,
                           ][])
@@ -1276,7 +1443,7 @@ export default function ForecastDashboard({
                     <strong>{modelName}</strong>
                     {sum.hydro_coupled && (
                       <span className="forecast-badge tone-accent" style={{ marginLeft: 8 }}>
-                        {en ? 'CoLM-Hydro D8 + FoS' : 'CoLM-Hydro 汇流-滑坡耦合'}
+                        {en ? 'GridRiverLakeFlow + FoS' : '原生 GridRiverLakeFlow + FoS'}
                       </span>
                     )}
                   </div>
@@ -1466,7 +1633,7 @@ export default function ForecastDashboard({
                               display: 'inline-block',
                             }}
                           />
-                          <span>{en ? 'D8 River Network' : 'D8 汇流河网'}</span>
+                          <span>{en ? 'RiverLake Network' : '网格河湖流河网'}</span>
                         </span>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                           <span
@@ -1762,7 +1929,7 @@ export default function ForecastDashboard({
                             {regionalStats.activeCell.flow_to_iy != null &&
                             regionalStats.activeCell.flow_to_ix != null ? (
                               <span>
-                                {en ? 'D8 Flow Target:' : 'D8 下游汇入：'}{' '}
+                                {en ? 'Downstream Cell:' : '下游汇入：'}{' '}
                                 <button
                                   type="button"
                                   className="forecast-seg-btn"

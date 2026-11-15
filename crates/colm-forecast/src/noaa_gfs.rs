@@ -40,9 +40,11 @@ enum GfsFieldKey {
     Tsoil1,
     Tsoil2,
     Tsoil3,
+    Tsoil4,
     Soilw1,
     Soilw2,
     Soilw3,
+    Soilw4,
 }
 
 #[derive(Debug, Clone)]
@@ -86,9 +88,11 @@ struct DecodedGfsStep {
     sot1_c: Option<f64>,
     sot2_c: Option<f64>,
     sot3_c: Option<f64>,
+    sot4_c: Option<f64>,
     vsw1: Option<f64>,
     vsw2: Option<f64>,
     vsw3: Option<f64>,
+    vsw4: Option<f64>,
 }
 
 fn cycle_step_rel(cycle_epoch: i64, step_hours: u32) -> String {
@@ -213,9 +217,11 @@ fn match_gfs_field(
         ("TSOIL", "0-0.1 m below ground") if want_soil_and_elev => Some(GfsFieldKey::Tsoil1),
         ("TSOIL", "0.1-0.4 m below ground") if want_soil_and_elev => Some(GfsFieldKey::Tsoil2),
         ("TSOIL", "0.4-1 m below ground") if want_soil_and_elev => Some(GfsFieldKey::Tsoil3),
+        ("TSOIL", "1-2 m below ground") if want_soil_and_elev => Some(GfsFieldKey::Tsoil4),
         ("SOILW", "0-0.1 m below ground") if want_soil_and_elev => Some(GfsFieldKey::Soilw1),
         ("SOILW", "0.1-0.4 m below ground") if want_soil_and_elev => Some(GfsFieldKey::Soilw2),
         ("SOILW", "0.4-1 m below ground") if want_soil_and_elev => Some(GfsFieldKey::Soilw3),
+        ("SOILW", "1-2 m below ground") if want_soil_and_elev => Some(GfsFieldKey::Soilw4),
         _ => None,
     }
 }
@@ -254,9 +260,11 @@ fn assign_gfs_field(step: &mut DecodedGfsStep, field: GfsFieldKey, raw_val: f64)
         GfsFieldKey::Tsoil1 => step.sot1_c = Some(raw_val - 273.15),
         GfsFieldKey::Tsoil2 => step.sot2_c = Some(raw_val - 273.15),
         GfsFieldKey::Tsoil3 => step.sot3_c = Some(raw_val - 273.15),
+        GfsFieldKey::Tsoil4 => step.sot4_c = Some(raw_val - 273.15),
         GfsFieldKey::Soilw1 => step.vsw1 = Some(raw_val.clamp(0.0, 1.0)),
         GfsFieldKey::Soilw2 => step.vsw2 = Some(raw_val.clamp(0.0, 1.0)),
         GfsFieldKey::Soilw3 => step.vsw3 = Some(raw_val.clamp(0.0, 1.0)),
+        GfsFieldKey::Soilw4 => step.vsw4 = Some(raw_val.clamp(0.0, 1.0)),
     }
 }
 
@@ -610,9 +618,11 @@ fn fetch_noaa_gfs_025_points(
                 sot1_c: d.sot1_c,
                 sot2_c: d.sot2_c,
                 sot3_c: d.sot3_c,
+                sot4_c: d.sot4_c.or(d.sot3_c),
                 vsw1: d.vsw1,
                 vsw2: d.vsw2,
                 vsw3: d.vsw3,
+                vsw4: d.vsw4.or(d.vsw3),
             })
             .unwrap_or_default();
 

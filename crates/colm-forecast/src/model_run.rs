@@ -17,6 +17,7 @@ use colm_case::{
 };
 use colm_forcing::{civil::days_from_civil, render as render_forcing_nml, summarize, ForcingSpec};
 use colm_namelist::Value;
+use serde::{Deserialize, Serialize};
 
 use crate::nc_writer::with_netcdf_lock;
 
@@ -180,16 +181,527 @@ const SOIL_WF_OM: [f64; 10] = [
     0.00465479973850447,
 ];
 
-/// Initial soil moisture and temperature profile for step-0 restart assimilation.
+/// Physiographic soil texture & hydraulic class for regional heterogeneous surface parameterization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SoilPhysiographicClass {
+    /// Verified CN-Cng USDA Silty-Loam baseline (preserves bit-exact single-point behavior).
+    #[default]
+    TemperateSiltyLoam,
+    /// Subtropical weathered red ultisol clay-loam (South China / Guangdong hills).
+    SubtropicalRedClayLoam,
+    /// Low-lying fine alluvial delta clay-loam (Pearl River Delta / Chaoshan / plains).
+    AlluvialDeltaClayLoam,
+    /// Steep mountain gravelly sandy loam (high-slope hillslope / gorge terrain).
+    MountainGravellySandyLoam,
+    /// High-elevation alpine coarse loam.
+    AlpineCoarseLoam,
+}
+
+impl SoilPhysiographicClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TemperateSiltyLoam => "temperate_silty_loam",
+            Self::SubtropicalRedClayLoam => "subtropical_red_clay_loam",
+            Self::AlluvialDeltaClayLoam => "alluvial_delta_clay_loam",
+            Self::MountainGravellySandyLoam => "mountain_gravelly_sandy_loam",
+            Self::AlpineCoarseLoam => "alpine_coarse_loam",
+        }
+    }
+
+    /// Effective Mohr-Coulomb cohesion (kPa) and friction angle (deg) for slope stability.
+    pub fn cohesion_kpa_and_phi_deg(self) -> (f64, f64) {
+        match self {
+            Self::TemperateSiltyLoam => (8.0, 28.0),
+            Self::SubtropicalRedClayLoam => (11.5, 25.0),
+            Self::AlluvialDeltaClayLoam => (7.0, 22.0),
+            Self::MountainGravellySandyLoam => (5.5, 33.0),
+            Self::AlpineCoarseLoam => (6.5, 31.0),
+        }
+    }
+
+    pub fn bulk_density_kg_m3(self) -> f64 {
+        match self {
+            Self::TemperateSiltyLoam => 1420.0,
+            Self::SubtropicalRedClayLoam => 1480.0,
+            Self::AlluvialDeltaClayLoam => 1390.0,
+            Self::MountainGravellySandyLoam => 1580.0,
+            Self::AlpineCoarseLoam => 1520.0,
+        }
+    }
+
+    /// Representative root-zone (0-60 cm) porosity `theta_s` and wilting point `theta_wp` [m3/m3].
+    pub fn root_zone_theta_s_and_wp(self) -> (f64, f64) {
+        let tbl = self.soil_table();
+        let theta_s = depth_weighted_mean(&tbl.theta_s, 0.60).max(0.25);
+        let theta_r = depth_weighted_mean(&tbl.theta_r, 0.60);
+        let wp = (theta_r + 0.14 * (theta_s - theta_r)).clamp(0.06, theta_s * 0.55);
+        (theta_s, wp)
+    }
+
+    fn soil_texture_code(self) -> i32 {
+        match self {
+            Self::TemperateSiltyLoam => 8,
+            Self::SubtropicalRedClayLoam => 9,
+            Self::AlluvialDeltaClayLoam => 11,
+            Self::MountainGravellySandyLoam => 3,
+            Self::AlpineCoarseLoam => 4,
+        }
+    }
+
+    fn soil_albedos(self) -> (f64, f64, f64, f64) {
+        match self {
+            Self::TemperateSiltyLoam => (0.14, 0.25, 0.28, 0.39),
+            Self::SubtropicalRedClayLoam => (0.12, 0.22, 0.26, 0.36),
+            Self::AlluvialDeltaClayLoam => (0.11, 0.21, 0.24, 0.34),
+            Self::MountainGravellySandyLoam => (0.15, 0.27, 0.30, 0.41),
+            Self::AlpineCoarseLoam => (0.16, 0.28, 0.31, 0.42),
+        }
+    }
+
+    fn soil_table(self) -> SoilTableProfile {
+        match self {
+            Self::TemperateSiltyLoam => SoilTableProfile {
+                texture: 8,
+                alpha_vgm_cm: SOIL_ALPHA_VGM,
+                ba_alpha: SOIL_BA_ALPHA,
+                ba_beta: SOIL_BA_BETA,
+                bd_all: SOIL_BD_ALL,
+                csol: SOIL_CSOL,
+                k_s_cm_day: SOIL_K_S,
+                k_solids: SOIL_K_SOLIDS,
+                l_vgm: SOIL_L_VGM,
+                lambda: SOIL_LAMBDA,
+                n_vgm: SOIL_N_VGM,
+                om_density: SOIL_OM_DENSITY,
+                psi_s_cm: SOIL_PSI_S,
+                theta_r: SOIL_THETA_R.map(f64::from),
+                theta_s: SOIL_THETA_S.map(f64::from),
+                tkdry: SOIL_TKDRY,
+                tksatf: SOIL_TKSATF,
+                tksatu: SOIL_TKSATU,
+                vf_gravels: SOIL_VF_GRAVELS,
+                vf_om: SOIL_VF_OM,
+                vf_quartz: SOIL_VF_QUARTZ,
+                vf_sand: SOIL_VF_SAND,
+                wf_gravels: SOIL_WF_GRAVELS,
+                wf_sand: SOIL_WF_SAND,
+                vf_clay: SOIL_VF_CLAY,
+                wf_clay: SOIL_WF_CLAY,
+                wf_om: SOIL_WF_OM,
+            },
+            Self::SubtropicalRedClayLoam => build_scaled_soil_table(
+                9,
+                (0.145, 0.125),
+                (0.468, 0.432),
+                0.0072,
+                1.21,
+                -46.0,
+                7.6,
+                0.31,
+                0.24,
+                0.05,
+                0.15,
+                2.58,
+                1.33,
+            ),
+            Self::AlluvialDeltaClayLoam => build_scaled_soil_table(
+                11,
+                (0.132, 0.118),
+                (0.495, 0.452),
+                0.0064,
+                1.18,
+                -52.0,
+                4.8,
+                0.35,
+                0.18,
+                0.02,
+                0.14,
+                2.54,
+                1.28,
+            ),
+            Self::MountainGravellySandyLoam => build_scaled_soil_table(
+                3,
+                (0.075, 0.068),
+                (0.422, 0.392),
+                0.0210,
+                1.46,
+                -24.0,
+                38.0,
+                0.12,
+                0.50,
+                0.22,
+                0.21,
+                2.88,
+                1.56,
+            ),
+            Self::AlpineCoarseLoam => build_scaled_soil_table(
+                4,
+                (0.082, 0.074),
+                (0.435, 0.402),
+                0.0165,
+                1.41,
+                -29.0,
+                26.0,
+                0.14,
+                0.44,
+                0.16,
+                0.20,
+                2.82,
+                1.51,
+            ),
+        }
+    }
+}
+
+struct SoilTableProfile {
+    texture: i32,
+    alpha_vgm_cm: [f64; 10],
+    ba_alpha: [f64; 10],
+    ba_beta: [f64; 10],
+    bd_all: [f64; 10],
+    csol: [f64; 10],
+    k_s_cm_day: [f32; 10],
+    k_solids: [f32; 10],
+    l_vgm: [f32; 10],
+    lambda: [f32; 10],
+    n_vgm: [f32; 10],
+    om_density: [f32; 10],
+    psi_s_cm: [f32; 10],
+    theta_r: [f64; 10],
+    theta_s: [f64; 10],
+    tkdry: [f32; 10],
+    tksatf: [f32; 10],
+    tksatu: [f32; 10],
+    vf_gravels: [f32; 10],
+    vf_om: [f32; 10],
+    vf_quartz: [f32; 10],
+    vf_sand: [f32; 10],
+    wf_gravels: [f32; 10],
+    wf_sand: [f32; 10],
+    vf_clay: [f64; 10],
+    wf_clay: [f64; 10],
+    wf_om: [f64; 10],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scaled_soil_table(
+    texture: i32,
+    theta_r_top_bot: (f64, f64),
+    theta_s_top_bot: (f64, f64),
+    alpha_vgm_cm: f64,
+    n_vgm: f64,
+    psi_s_cm: f32,
+    k_s_cm_day: f32,
+    clay_frac: f64,
+    sand_frac: f64,
+    gravel_frac: f32,
+    tkdry: f32,
+    tksatf: f32,
+    tksatu: f32,
+) -> SoilTableProfile {
+    let mut theta_r = [0.0_f64; 10];
+    let mut theta_s = [0.0_f64; 10];
+    let mut alpha_arr = [alpha_vgm_cm; 10];
+    let mut bd_all = [1420.0_f64; 10];
+    let mut csol = [1220000.0_f64; 10];
+    let mut k_s = [k_s_cm_day; 10];
+    let mut n_arr = [n_vgm as f32; 10];
+    let mut psi_arr = [psi_s_cm; 10];
+    let mut tkd_arr = [tkdry; 10];
+    let mut tksf_arr = [tksatf; 10];
+    let mut tksu_arr = [tksatu; 10];
+    let mut vf_om = [0.0_f32; 10];
+    let mut wf_om = [0.0_f64; 10];
+    let mut om_density = [0.0_f32; 10];
+
+    for l in 0..10 {
+        let f = (l as f64) / 9.0;
+        let f_phys = if l == 0 { 0.0 } else { ((l - 1) as f64) / 7.0 }.clamp(0.0, 1.0);
+        theta_r[l] = theta_r_top_bot.0 + (theta_r_top_bot.1 - theta_r_top_bot.0) * f_phys;
+        theta_s[l] = theta_s_top_bot.0 + (theta_s_top_bot.1 - theta_s_top_bot.0) * f_phys;
+        alpha_arr[l] = alpha_vgm_cm * (1.0 - 0.12 * f_phys);
+        n_arr[l] = (n_vgm * (1.0 - 0.05 * f_phys)) as f32;
+        psi_arr[l] = psi_s_cm * (1.0 + 0.15 * f_phys) as f32;
+        k_s[l] = (f64::from(k_s_cm_day) * (1.0 - 0.35 * f_phys)).max(1.2) as f32;
+        bd_all[l] = (1330.0 + 210.0 * f).clamp(1240.0, 1680.0);
+        csol[l] = 1_160_000.0 + 180_000.0 * f;
+        tkd_arr[l] = (f64::from(tkdry) * (1.0 + 0.18 * f)).clamp(0.10, 0.35) as f32;
+        tksf_arr[l] = (f64::from(tksatf) * (1.0 + 0.06 * f)) as f32;
+        tksu_arr[l] = (f64::from(tksatu) * (1.0 + 0.08 * f)) as f32;
+        let om_v = (0.032 - 0.022 * f_phys).max(0.008);
+        vf_om[l] = om_v as f32;
+        wf_om[l] = om_v * 0.48;
+        om_density[l] = (20.0 - 12.0 * f_phys).max(6.0) as f32;
+    }
+
+    let vf_clay_v = (clay_frac * 0.85).clamp(0.05, 0.48);
+    let wf_clay_v = clay_frac.clamp(0.06, 0.55);
+    let vf_sand_v = (sand_frac * 0.90).clamp(0.06, 0.65) as f32;
+    let wf_sand_v = sand_frac.clamp(0.08, 0.72) as f32;
+    let wf_grav_v = (gravel_frac * 1.04).clamp(0.0, 0.40);
+
+    SoilTableProfile {
+        texture,
+        alpha_vgm_cm: alpha_arr,
+        ba_alpha: [0.22; 10],
+        ba_beta: [14.0; 10],
+        bd_all,
+        csol,
+        k_s_cm_day: k_s,
+        k_solids: [1.82; 10],
+        l_vgm: SOIL_L_VGM,
+        lambda: [(n_vgm - 1.0).clamp(0.08, 0.35) as f32; 10],
+        n_vgm: n_arr,
+        om_density,
+        psi_s_cm: psi_arr,
+        theta_r,
+        theta_s,
+        tkdry: tkd_arr,
+        tksatf: tksf_arr,
+        tksatu: tksu_arr,
+        vf_gravels: [gravel_frac; 10],
+        vf_om,
+        vf_quartz: [(sand_frac as f32 * 0.65).clamp(0.10, 0.55); 10],
+        vf_sand: [vf_sand_v; 10],
+        wf_gravels: [wf_grav_v; 10],
+        wf_sand: [wf_sand_v; 10],
+        vf_clay: [vf_clay_v; 10],
+        wf_clay: [wf_clay_v; 10],
+        wf_om,
+    }
+}
+
+/// Spatially varying cell land-surface, terrain, and soil specification for regional runs.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct RegionalCellSurfaceSpec {
+    pub landtype: i32,
+    pub sloperatio: f64,
+    pub elvstd_m: f64,
+    pub soil_class: SoilPhysiographicClass,
+    pub impervious_frac: f64,
+}
+
+/// Derive heterogeneous per-cell `IGBP` landtype, `sloperatio`, `elvstd`, and soil class
+/// from active grid topography, coordinates, and requested baseline land cover.
+pub fn derive_regional_cell_surface_specs(
+    grid: &crate::region::RegionalHourlyGrid,
+    base_landtype: i32,
+) -> Vec<Option<RegionalCellSurfaceSpec>> {
+    let ny = grid.ny();
+    let nx = grid.nx();
+    let step_deg = grid.spec.step_deg.max(0.05);
+    let dy_m = step_deg * 111_320.0;
+    let clamped_base = base_landtype.clamp(1, 17);
+
+    let elev_at = |iy: usize, ix: usize| -> Option<f64> {
+        let idx = iy * nx + ix;
+        if !grid.spec.active_mask[idx] {
+            return None;
+        }
+        grid.cell_data[idx]
+            .as_ref()
+            .and_then(|h| h.elevation_m)
+            .filter(|v| v.is_finite())
+            .map(|v| v.max(0.0))
+    };
+
+    let mut out = vec![None; ny * nx];
+    for iy in 0..ny {
+        let lat = grid.spec.lats[iy];
+        let dx_m = (step_deg * 111_320.0 * lat.to_radians().cos().abs()).max(1_500.0);
+        for ix in 0..nx {
+            let idx = iy * nx + ix;
+            if !grid.spec.active_mask[idx] {
+                continue;
+            }
+            let lon = grid.spec.lons[ix];
+            let elev = elev_at(iy, ix).unwrap_or(50.0);
+
+            let e_w = ix.checked_sub(1).and_then(|jx| elev_at(iy, jx));
+            let e_e = if ix + 1 < nx {
+                elev_at(iy, ix + 1)
+            } else {
+                None
+            };
+            let dz_dx = match (e_w, e_e) {
+                (Some(w), Some(e)) => (e - w) / (2.0 * dx_m),
+                (Some(w), None) => (elev - w) / dx_m,
+                (None, Some(e)) => (e - elev) / dx_m,
+                (None, None) => 0.0,
+            };
+
+            let e_s = iy.checked_sub(1).and_then(|jy| elev_at(jy, ix));
+            let e_n = if iy + 1 < ny {
+                elev_at(iy + 1, ix)
+            } else {
+                None
+            };
+            let dz_dy = match (e_s, e_n) {
+                (Some(s), Some(n)) => (n - s) / (2.0 * dy_m),
+                (Some(s), None) => (elev - s) / dy_m,
+                (None, Some(n)) => (n - elev) / dy_m,
+                (None, None) => 0.0,
+            };
+
+            let macro_slope = dz_dx.hypot(dz_dy);
+            let sloperatio = (macro_slope * 1.4).clamp(0.002, 0.25);
+
+            let mut patch_elevs = Vec::with_capacity(9);
+            for dy in -1_isize..=1 {
+                for dx in -1_isize..=1 {
+                    let ny_i = iy as isize + dy;
+                    let nx_i = ix as isize + dx;
+                    if ny_i >= 0 && ny_i < ny as isize && nx_i >= 0 && nx_i < nx as isize {
+                        if let Some(ev) = elev_at(ny_i as usize, nx_i as usize) {
+                            patch_elevs.push(ev);
+                        }
+                    }
+                }
+            }
+            let elvstd_m = if patch_elevs.len() >= 2 {
+                let mean = patch_elevs.iter().sum::<f64>() / (patch_elevs.len() as f64);
+                let var = patch_elevs
+                    .iter()
+                    .map(|v| (v - mean).powi(2))
+                    .sum::<f64>()
+                    / (patch_elevs.len() as f64);
+                var.sqrt().max(1.0 + 0.04 * elev.min(800.0)).clamp(0.8, 450.0)
+            } else {
+                (1.0 + 0.04 * elev.min(800.0)).clamp(0.8, 450.0)
+            };
+
+            // Urban agglomeration delta footprints (Pearl River Delta core, Chaoshan, Zhanjiang)
+            let in_prd_core = (22.45..=23.35).contains(&lat) && (112.90..=114.35).contains(&lon);
+            let in_chaoshan_core =
+                (23.20..=23.65).contains(&lat) && (116.40..=116.90).contains(&lon);
+            let in_zhanjiang_core =
+                (21.05..=21.40).contains(&lat) && (110.20..=110.55).contains(&lon);
+            let is_urban_core =
+                elev < 65.0 && (in_prd_core || in_chaoshan_core || in_zhanjiang_core);
+
+            let (landtype, impervious_frac) = if is_urban_core
+                || (clamped_base == 13 && elev < 120.0)
+            {
+                (
+                    13,
+                    if in_prd_core && elev < 45.0 {
+                        0.68
+                    } else {
+                        0.52
+                    },
+                )
+            } else if elev >= 220.0 || macro_slope >= 0.014 {
+                let forest_lt = if lat < 26.5 {
+                    if matches!(clamped_base, 1..=5) {
+                        clamped_base
+                    } else {
+                        2 // Evergreen Broadleaf Forest
+                    }
+                } else if matches!(clamped_base, 1..=8) {
+                    clamped_base
+                } else {
+                    5 // Mixed Forest
+                };
+                (forest_lt, 0.03)
+            } else if elev < 55.0 && macro_slope < 0.008 {
+                let delta_lt = if clamped_base == 13 || (matches!(clamped_base, 1..=5) && elev < 25.0) {
+                    12 // Croplands in fertile alluvial plain
+                } else {
+                    clamped_base
+                };
+                (delta_lt, 0.10)
+            } else {
+                let imp = match clamped_base {
+                    13 => 0.60,
+                    12 | 14 => 0.08,
+                    _ => 0.04,
+                };
+                (clamped_base, imp)
+            };
+
+            let soil_class = if elev >= 1800.0 || (lat >= 36.0 && elev >= 900.0) {
+                SoilPhysiographicClass::AlpineCoarseLoam
+            } else if macro_slope >= 0.025 || elev >= 420.0 || elvstd_m >= 120.0 {
+                SoilPhysiographicClass::MountainGravellySandyLoam
+            } else if elev < 45.0 && macro_slope < 0.009 {
+                SoilPhysiographicClass::AlluvialDeltaClayLoam
+            } else if lat < 27.5 {
+                SoilPhysiographicClass::SubtropicalRedClayLoam
+            } else {
+                SoilPhysiographicClass::TemperateSiltyLoam
+            };
+
+            out[idx] = Some(RegionalCellSurfaceSpec {
+                landtype,
+                sloperatio,
+                elvstd_m,
+                soil_class,
+                impervious_frac,
+            });
+        }
+    }
+    out
+}
+
+/// Persistent per-cell physical state snapshot at `T0` for rolling `warm_restart` cycles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CellWarmStateSnapshot {
+    pub cell_idx: usize,
+    pub lat: f64,
+    pub lon: f64,
+    pub soil_liq_m3m3: [f64; 10],
+    pub soil_temp_c: [f64; 10],
+    pub t_grnd_k: f64,
+    pub zwt_m: f64,
+    pub wa_mm: f64,
+    pub snowdp_m: f64,
+    pub scv_mm: f64,
+    #[serde(default)]
+    pub channel_storage_m3: f64,
+}
+
+/// Complete domain-wide forecast state bundle persisted at `T0` (`t0_state_snapshot.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForecastWarmStateBundle {
+    pub saved_at_utc: String,
+    pub valid_t0_iso: String,
+    pub valid_t0_epoch_s: i64,
+    pub spatial_mode: String,
+    pub source_id: String,
+    pub cells: Vec<CellWarmStateSnapshot>,
+}
+
+/// Transparent provenance diagnostics of how `T0` land-surface & river states were initialized.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ForecastInitDiagnostics {
+    pub init_mode: String,
+    pub source_kind: String,
+    pub matched_warm_cells: usize,
+    pub total_active_cells: usize,
+    pub assimilated_4layer_soil: bool,
+    pub assimilated_snowpack: bool,
+    pub hydrated_hydraulic_equilibrium: bool,
+    pub heterogeneous_soil_classes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_snapshot_path: Option<String>,
+}
+
+/// Initial soil, snow, and surface state for step-0 restart assimilation.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InitialSoilProfile {
     pub theta_0_7cm: Option<f64>,
     pub theta_7_28cm: Option<f64>,
     pub theta_28_100cm: Option<f64>,
+    pub theta_100_289cm: Option<f64>,
     pub temp_0_7cm_c: Option<f64>,
     pub temp_7_28cm_c: Option<f64>,
     pub temp_28_100cm_c: Option<f64>,
+    pub temp_100_289cm_c: Option<f64>,
     pub t2m_c: Option<f64>,
+    pub snow_depth_m: Option<f64>,
+    pub precip_0_mm_h: Option<f64>,
+    pub rh_0_pct: Option<f64>,
 }
 
 /// Input parameters for running a single-point pure-Rust CoLM forecast case.
@@ -202,6 +714,7 @@ pub struct ColmRunRequest<'a> {
     pub landtype: i32,
     pub forcing_nc: &'a Path,
     pub expected_epochs_s: &'a [i64],
+    pub target_t0_epoch_s: Option<i64>,
     pub init_mode: &'a str,
     pub physics_overrides: &'a BTreeMap<String, String>,
     pub initial_soil: Option<InitialSoilProfile>,
@@ -319,7 +832,7 @@ fn seasonal_lai_sai(landtype: i32, latitude: f64) -> ([f32; 12], [f32; 12]) {
     (lai, sai)
 }
 
-/// Write a self-contained single-point `site.nc` satisfying all CoLM `USE_SITE_*` checks.
+/// Write a self-contained single-point or cell `site.nc` satisfying all CoLM `USE_SITE_*` checks.
 fn write_synthetic_site_nc(
     path: &Path,
     latitude: f64,
@@ -327,8 +840,15 @@ fn write_synthetic_site_nc(
     elevation_m: f64,
     landtype: i32,
     lai_years: &[i32],
+    surface: Option<&RegionalCellSurfaceSpec>,
 ) -> Result<()> {
-    let clamped_lt = landtype.clamp(1, 17);
+    let soil_class = surface.map(|s| s.soil_class).unwrap_or_default();
+    let soil_tbl = soil_class.soil_table();
+    let sloperatio = surface.map(|s| s.sloperatio).unwrap_or(0.005);
+    let elvstd = surface.map(|s| s.elvstd_m).unwrap_or(0.5);
+    let (alb_sv, alb_dv, alb_sn, alb_dn) = soil_class.soil_albedos();
+    let effective_lt = surface.map(|s| s.landtype).unwrap_or(landtype);
+    let clamped_lt = effective_lt.clamp(1, 17);
     let canopy_height = HTOP0_IGBP[(clamped_lt - 1) as usize] as f32;
     let (lai_12, sai_12) = seasonal_lai_sai(clamped_lt, latitude);
 
@@ -382,77 +902,81 @@ fn write_synthetic_site_nc(
     file.add_variable::<f64>("lakedepth", &[])?
         .put_value(0.0_f64, ())?;
     file.add_variable::<f64>("elvstd", &[])?
-        .put_value(0.5_f64, ())?;
+        .put_value(elvstd, ())?;
     file.add_variable::<f64>("sloperatio", &[])?
-        .put_value(0.005_f64, ())?;
+        .put_value(sloperatio, ())?;
     file.add_variable::<i32>("soil_texture", &[])?
-        .put_value(8_i32, ())?;
+        .put_value(soil_class.soil_texture_code(), ())?;
     file.add_variable::<f64>("soil_s_v_alb", &[])?
-        .put_value(0.14_f64, ())?;
+        .put_value(alb_sv, ())?;
     file.add_variable::<f64>("soil_d_v_alb", &[])?
-        .put_value(0.25_f64, ())?;
+        .put_value(alb_dv, ())?;
     file.add_variable::<f64>("soil_s_n_alb", &[])?
-        .put_value(0.28_f64, ())?;
+        .put_value(alb_sn, ())?;
     file.add_variable::<f64>("soil_d_n_alb", &[])?
-        .put_value(0.39_f64, ())?;
+        .put_value(alb_dn, ())?;
+
+    let theta_r_f32: [f32; 10] = soil_tbl.theta_r.map(|v| v as f32);
+    let theta_s_f32: [f32; 10] = soil_tbl.theta_s.map(|v| v as f32);
 
     // 10-layer soil profile arrays
     file.add_variable::<f64>("soil_alpha_vgm", &["soil"])?
-        .put_values(&SOIL_ALPHA_VGM, ..)?;
+        .put_values(&soil_tbl.alpha_vgm_cm, ..)?;
     file.add_variable::<f64>("soil_BA_alpha", &["soil"])?
-        .put_values(&SOIL_BA_ALPHA, ..)?;
+        .put_values(&soil_tbl.ba_alpha, ..)?;
     file.add_variable::<f64>("soil_BA_beta", &["soil"])?
-        .put_values(&SOIL_BA_BETA, ..)?;
+        .put_values(&soil_tbl.ba_beta, ..)?;
     file.add_variable::<f64>("soil_BD_all", &["soil"])?
-        .put_values(&SOIL_BD_ALL, ..)?;
+        .put_values(&soil_tbl.bd_all, ..)?;
     file.add_variable::<f64>("soil_csol", &["soil"])?
-        .put_values(&SOIL_CSOL, ..)?;
+        .put_values(&soil_tbl.csol, ..)?;
     file.add_variable::<f32>("soil_k_s", &["soil"])?
-        .put_values(&SOIL_K_S, ..)?;
+        .put_values(&soil_tbl.k_s_cm_day, ..)?;
     file.add_variable::<f32>("soil_k_solids", &["soil"])?
-        .put_values(&SOIL_K_SOLIDS, ..)?;
+        .put_values(&soil_tbl.k_solids, ..)?;
     file.add_variable::<f32>("soil_L_vgm", &["soil"])?
-        .put_values(&SOIL_L_VGM, ..)?;
+        .put_values(&soil_tbl.l_vgm, ..)?;
     file.add_variable::<f32>("soil_lambda", &["soil"])?
-        .put_values(&SOIL_LAMBDA, ..)?;
+        .put_values(&soil_tbl.lambda, ..)?;
     file.add_variable::<f32>("soil_n_vgm", &["soil"])?
-        .put_values(&SOIL_N_VGM, ..)?;
+        .put_values(&soil_tbl.n_vgm, ..)?;
     file.add_variable::<f32>("soil_OM_density", &["soil"])?
-        .put_values(&SOIL_OM_DENSITY, ..)?;
+        .put_values(&soil_tbl.om_density, ..)?;
     file.add_variable::<f32>("soil_psi_s", &["soil"])?
-        .put_values(&SOIL_PSI_S, ..)?;
+        .put_values(&soil_tbl.psi_s_cm, ..)?;
     file.add_variable::<f32>("soil_theta_r", &["soil"])?
-        .put_values(&SOIL_THETA_R, ..)?;
+        .put_values(&theta_r_f32, ..)?;
     file.add_variable::<f32>("soil_theta_s", &["soil"])?
-        .put_values(&SOIL_THETA_S, ..)?;
+        .put_values(&theta_s_f32, ..)?;
     file.add_variable::<f32>("soil_tkdry", &["soil"])?
-        .put_values(&SOIL_TKDRY, ..)?;
+        .put_values(&soil_tbl.tkdry, ..)?;
     file.add_variable::<f32>("soil_tksatf", &["soil"])?
-        .put_values(&SOIL_TKSATF, ..)?;
+        .put_values(&soil_tbl.tksatf, ..)?;
     file.add_variable::<f32>("soil_tksatu", &["soil"])?
-        .put_values(&SOIL_TKSATU, ..)?;
+        .put_values(&soil_tbl.tksatu, ..)?;
     file.add_variable::<f32>("soil_vf_gravels", &["soil"])?
-        .put_values(&SOIL_VF_GRAVELS, ..)?;
+        .put_values(&soil_tbl.vf_gravels, ..)?;
     file.add_variable::<f32>("soil_vf_om", &["soil"])?
-        .put_values(&SOIL_VF_OM, ..)?;
+        .put_values(&soil_tbl.vf_om, ..)?;
     file.add_variable::<f32>("soil_vf_quartz_mineral", &["soil"])?
-        .put_values(&SOIL_VF_QUARTZ, ..)?;
+        .put_values(&soil_tbl.vf_quartz, ..)?;
     file.add_variable::<f32>("soil_vf_sand", &["soil"])?
-        .put_values(&SOIL_VF_SAND, ..)?;
+        .put_values(&soil_tbl.vf_sand, ..)?;
     file.add_variable::<f32>("soil_wf_gravels", &["soil"])?
-        .put_values(&SOIL_WF_GRAVELS, ..)?;
+        .put_values(&soil_tbl.wf_gravels, ..)?;
     file.add_variable::<f32>("soil_wf_sand", &["soil"])?
-        .put_values(&SOIL_WF_SAND, ..)?;
+        .put_values(&soil_tbl.wf_sand, ..)?;
     file.add_variable::<f64>("soil_vf_clay", &["soil"])?
-        .put_values(&SOIL_VF_CLAY, ..)?;
+        .put_values(&soil_tbl.vf_clay, ..)?;
     file.add_variable::<f64>("soil_wf_clay", &["soil"])?
-        .put_values(&SOIL_WF_CLAY, ..)?;
+        .put_values(&soil_tbl.wf_clay, ..)?;
     file.add_variable::<f64>("soil_wf_om", &["soil"])?
-        .put_values(&SOIL_WF_OM, ..)?;
+        .put_values(&soil_tbl.wf_om, ..)?;
+    let _ = soil_tbl.texture;
 
     file.add_attribute(
         "source",
-        "Generated by colm-forecast for single-point real-time hazard execution",
+        "Generated by colm-forecast for real-time CoLM-rs hazard execution",
     )?;
     Ok(())
 }
@@ -641,25 +1165,34 @@ fn find_restart_files(out_dir: &Path, safe_case_name: &str) -> Result<Vec<PathBu
     Ok(files)
 }
 
-/// Derive 10-layer target soil temperature (`K`), liquid water (`kg/m^2`), and ice (`kg/m^2`).
-///
-/// Cold-start `mkinidata-rs` without global `SoilIni` initializes columns at 100% porosity,
-/// which would trigger false flood/landslide saturation alerts on dry forecasts. Both `warm_spinup`
-/// (assimilating IFS soil analysis when present) and `cold_start` (neutral 0.24 m^3/m^3 baseline)
-/// clamp moisture strictly within `[theta_r + 0.015, theta_s * 0.96]`.
-fn compute_initial_soil_layers(
+/// Derive 10-layer target soil temperature (`K`), liquid water (`kg/m^2`), and ice (`kg/m^2`)
+/// across all 4 NWP soil depths (0-7, 7-28, 28-100, 100-289 cm), strictly bounded by the
+/// cell's soil hydraulic class `[theta_r + 0.015, theta_s * 0.96]`.
+fn compute_initial_soil_layers_for_class(
     profile: Option<InitialSoilProfile>,
     init_mode: &str,
+    soil_class: SoilPhysiographicClass,
 ) -> ([f64; 10], [f64; 10], [f64; 10]) {
     const NEUTRAL_THETA: f64 = 0.24;
     let p = profile.unwrap_or_default();
     let assimilate_ifs = !init_mode.eq_ignore_ascii_case("cold_start");
     let fallback_t_c = p.t2m_c.filter(|v| v.is_finite()).unwrap_or(10.0);
+    let tbl = soil_class.soil_table();
 
     let mut t_k = [283.15; 10];
     let mut wliq = [0.0; 10];
     let mut wice = [0.0; 10];
     let mut top_depth = 0.0_f64;
+
+    let th1 = p.theta_0_7cm.or(p.theta_7_28cm).or(p.theta_28_100cm).or(p.theta_100_289cm);
+    let th2 = p.theta_7_28cm.or(p.theta_0_7cm).or(p.theta_28_100cm).or(p.theta_100_289cm);
+    let th3 = p.theta_28_100cm.or(p.theta_7_28cm).or(p.theta_100_289cm).or(p.theta_0_7cm);
+    let th4 = p.theta_100_289cm.or(p.theta_28_100cm).or(p.theta_7_28cm).or(p.theta_0_7cm);
+
+    let tp1 = p.temp_0_7cm_c.or(p.temp_7_28cm_c).or(p.temp_28_100cm_c).unwrap_or(fallback_t_c);
+    let tp2 = p.temp_7_28cm_c.or(p.temp_0_7cm_c).or(p.temp_28_100cm_c).unwrap_or(fallback_t_c);
+    let tp3 = p.temp_28_100cm_c.or(p.temp_7_28cm_c).or(p.temp_100_289cm_c).unwrap_or(fallback_t_c);
+    let tp4 = p.temp_100_289cm_c.or(p.temp_28_100cm_c).or(p.temp_7_28cm_c).unwrap_or(fallback_t_c);
 
     for l in 0..10 {
         let dz = DZ_SOIL_10[l];
@@ -669,38 +1202,21 @@ fn compute_initial_soil_layers(
         let (theta_raw, t_raw_c) = if !assimilate_ifs {
             (NEUTRAL_THETA, fallback_t_c)
         } else if z_mid <= 0.07 {
-            (
-                p.theta_0_7cm
-                    .or(p.theta_7_28cm)
-                    .or(p.theta_28_100cm)
-                    .unwrap_or(NEUTRAL_THETA),
-                p.temp_0_7cm_c.or(p.temp_7_28cm_c).unwrap_or(fallback_t_c),
-            )
+            (th1.unwrap_or(NEUTRAL_THETA), tp1)
         } else if z_mid <= 0.28 {
-            (
-                p.theta_7_28cm
-                    .or(p.theta_0_7cm)
-                    .or(p.theta_28_100cm)
-                    .unwrap_or(NEUTRAL_THETA),
-                p.temp_7_28cm_c
-                    .or(p.temp_0_7cm_c)
-                    .or(p.temp_28_100cm_c)
-                    .unwrap_or(fallback_t_c),
-            )
+            (th2.unwrap_or(NEUTRAL_THETA), tp2)
+        } else if z_mid <= 1.00 {
+            (th3.unwrap_or(NEUTRAL_THETA), tp3)
+        } else if z_mid <= 2.89 {
+            (th4.unwrap_or(NEUTRAL_THETA), tp4)
         } else {
-            (
-                p.theta_28_100cm
-                    .or(p.theta_7_28cm)
-                    .or(p.theta_0_7cm)
-                    .unwrap_or(NEUTRAL_THETA),
-                p.temp_28_100cm_c
-                    .or(p.temp_7_28cm_c)
-                    .unwrap_or(fallback_t_c),
-            )
+            let deep_t = 0.80 * tp4 + 0.20 * fallback_t_c;
+            (th4.unwrap_or(NEUTRAL_THETA), deep_t)
         };
 
-        let min_theta = f64::from(SOIL_THETA_R[l]) + 0.015;
-        let max_theta = (f64::from(SOIL_THETA_S[l]) * 0.96).max(min_theta + 0.02);
+        let src_idx = l.saturating_sub(1).min(7);
+        let min_theta = tbl.theta_r[src_idx] + 0.015;
+        let max_theta = (tbl.theta_s[src_idx] * 0.96).max(min_theta + 0.02);
         let theta = theta_raw.clamp(min_theta, max_theta);
         let temp_k = (t_raw_c + 273.15).clamp(210.0, 330.0);
         let liq_frac = if temp_k >= 273.15 {
@@ -725,6 +1241,9 @@ struct RestartSoilState {
     wice_kg_m2: [f64; 10],
     t_grnd_k: Option<f64>,
     zwt_m: Option<f64>,
+    wa_mm: Option<f64>,
+    snowdp_m: Option<f64>,
+    scv_mm: Option<f64>,
 }
 
 fn soisno_layout(file: &netcdf::File, var_name: &str) -> Result<Option<(bool, usize, usize)>> {
@@ -864,6 +1383,35 @@ fn load_external_restart_soil(restart_path: &Path) -> Result<RestartSoilState> {
                     Some((finite.iter().sum::<f64>() / finite.len() as f64).clamp(0.0, 80.0))
                 }
             });
+        let wa_mm = file
+            .variable("wa")
+            .and_then(|v| v.get_values::<f64, _>(..).ok())
+            .and_then(|vals| {
+                let finite: Vec<f64> = vals.into_iter().filter_map(clean_scalar).collect();
+                if finite.is_empty() {
+                    None
+                } else {
+                    Some((finite.iter().sum::<f64>() / finite.len() as f64).clamp(-5000.0, 10000.0))
+                }
+            });
+        let snowdp_m = file
+            .variable("snowdp")
+            .and_then(|v| v.get_values::<f64, _>(..).ok())
+            .and_then(|vals| {
+                let finite: Vec<f64> = vals.into_iter().filter_map(clean_scalar).collect();
+                finite
+                    .first()
+                    .map(|_| (finite.iter().sum::<f64>() / finite.len() as f64).clamp(0.0, 10.0))
+            });
+        let scv_mm = file
+            .variable("scv")
+            .and_then(|v| v.get_values::<f64, _>(..).ok())
+            .and_then(|vals| {
+                let finite: Vec<f64> = vals.into_iter().filter_map(clean_scalar).collect();
+                finite
+                    .first()
+                    .map(|_| (finite.iter().sum::<f64>() / finite.len() as f64).clamp(0.0, 3000.0))
+            });
 
         return Ok(RestartSoilState {
             t_soisno_k,
@@ -871,6 +1419,9 @@ fn load_external_restart_soil(restart_path: &Path) -> Result<RestartSoilState> {
             wice_kg_m2,
             t_grnd_k,
             zwt_m,
+            wa_mm,
+            snowdp_m,
+            scv_mm,
         });
     }
 
@@ -880,16 +1431,239 @@ fn load_external_restart_soil(restart_path: &Path) -> Result<RestartSoilState> {
     )
 }
 
+fn layer_patch_layout(file: &netcdf::File, var_name: &str) -> Result<Option<(bool, usize, usize)>> {
+    let Some(v) = file.variable(var_name) else {
+        return Ok(None);
+    };
+    let dims: Vec<(String, usize)> = v.dimensions().iter().map(|d| (d.name(), d.len())).collect();
+    if dims.len() != 2 {
+        return Ok(None);
+    }
+    let d0_is_layer = {
+        let n = dims[0].0.to_ascii_lowercase();
+        n.contains("soil") || n.contains("sno")
+    };
+    let (n_layers, n_patch) = if d0_is_layer {
+        (dims[0].1, dims[1].1)
+    } else {
+        (dims[1].1, dims[0].1)
+    };
+    Ok(Some((d0_is_layer, n_layers, n_patch)))
+}
+
+fn derive_vgm_smp_and_hk(
+    t_soisno_k: &[f64; 10],
+    wliq_kg_m2: &[f64; 10],
+    soil_class: SoilPhysiographicClass,
+) -> ([f64; 10], [f64; 10]) {
+    let tbl = soil_class.soil_table();
+    let mut smp = [-100.0_f64; 10];
+    let mut hk = [1.0e-5_f64; 10];
+    const PSI0_MM: f64 = -10.0;
+    const MIN_PSI_MM: f64 = -1.0e8;
+
+    for l in 0..10 {
+        if t_soisno_k[l] < 273.16 {
+            smp[l] = (1.0e3 * 0.3336e6 / 9.80616 * (t_soisno_k[l] - 273.16) / t_soisno_k[l])
+                .clamp(MIN_PSI_MM, PSI0_MM);
+            hk[l] = 0.0;
+            continue;
+        }
+        let src_idx = l.saturating_sub(1).min(7);
+        let theta_r = tbl.theta_r[src_idx];
+        let theta_s = tbl.theta_s[src_idx].max(theta_r + 0.05);
+        let vliq = (wliq_kg_m2[l] / (DZ_SOIL_10[l] * 1000.0)).clamp(theta_r + 1.0e-5, theta_s);
+        let alpha_mm = (tbl.alpha_vgm_cm[src_idx] * 0.1).max(1.0e-5);
+        let n_vgm = f64::from(tbl.n_vgm[src_idx]).max(1.05);
+        let m_vgm = 1.0 - 1.0 / n_vgm;
+        let l_vgm = f64::from(tbl.l_vgm[src_idx]);
+        let sc_vgm = (1.0 + (-alpha_mm * PSI0_MM).powf(n_vgm)).powf(-m_vgm);
+        let fc_vgm = (1.0 - (1.0 - sc_vgm.powf(1.0 / m_vgm)).powf(m_vgm)).max(1.0e-6);
+        let k_sat_mm_s = (f64::from(tbl.k_s_cm_day[src_idx]) * 10.0 / 86400.0).max(1.0e-9);
+
+        if vliq >= theta_s - 1.0e-6 {
+            smp[l] = PSI0_MM;
+            hk[l] = k_sat_mm_s;
+        } else {
+            let esat = ((vliq - theta_r) / (theta_s - theta_r)).clamp(1.0e-5, 1.0);
+            let psi = (-((esat * sc_vgm).powf(-1.0 / m_vgm) - 1.0).powf(1.0 / n_vgm) / alpha_mm)
+                .clamp(MIN_PSI_MM, PSI0_MM);
+            let e_psi = (1.0 + (-alpha_mm * psi).powf(n_vgm)).powf(-m_vgm) / sc_vgm;
+            let k_unsat = k_sat_mm_s
+                * e_psi.clamp(1.0e-8, 1.0).powf(l_vgm)
+                * ((1.0 - (1.0 - (e_psi * sc_vgm).clamp(0.0, 1.0).powf(1.0 / m_vgm)).powf(m_vgm))
+                    / fc_vgm)
+                    .powi(2);
+            smp[l] = psi;
+            hk[l] = k_unsat.clamp(0.0, k_sat_mm_s);
+        }
+    }
+    (smp, hk)
+}
+
+/// Derive CoLM equilibrium aquifer storage `wa` [mm] consistent with `zwt_m` and the bottom layer's
+/// van Genuchten parameters. In CoLM VSF mode, `wa` is signed relative to column saturation
+/// (`0.0` when `zwt <= 3.8019 m`, negative deficit below `3.8019 m`), while non-VSF Campbell mode
+/// carries a `+5000.0 mm` datum offset.
+fn derive_equilibrium_aquifer_wa_mm(
+    zwt_m: f64,
+    soil_class: SoilPhysiographicClass,
+    vsf_mode: bool,
+) -> f64 {
+    const Z_COL_MM: f64 = 3801.9;
+    const PSI0_MM: f64 = -10.0;
+    let zwt_mm = (zwt_m * 1000.0).clamp(0.0, 25_000.0);
+    let eq_deficit_mm = if zwt_mm > Z_COL_MM {
+        let tbl = soil_class.soil_table();
+        let src = 7_usize;
+        let theta_r = tbl.theta_r[src];
+        let theta_s = tbl.theta_s[src].max(theta_r + 0.05);
+        let alpha_mm = (tbl.alpha_vgm_cm[src] * 0.1).max(1.0e-5);
+        let n_vgm = f64::from(tbl.n_vgm[src]).max(1.05);
+        let m_vgm = 1.0 - 1.0 / n_vgm;
+        let sc_vgm = (1.0 + (-alpha_mm * PSI0_MM).powf(n_vgm))
+            .powf(-m_vgm)
+            .max(1.0e-6);
+        let psi = PSI0_MM - 0.5 * (zwt_mm - Z_COL_MM);
+        let e_sat = ((1.0 + (-alpha_mm * psi).powf(n_vgm)).powf(-m_vgm) / sc_vgm).clamp(0.0, 1.0);
+        let vliq = theta_r + (theta_s - theta_r) * e_sat;
+        -((zwt_mm - Z_COL_MM) * (theta_s - vliq).max(0.0)).clamp(0.0, 5000.0)
+    } else {
+        0.0
+    };
+    if vsf_mode {
+        eq_deficit_mm
+    } else {
+        eq_deficit_mm + 5000.0
+    }
+}
+
+fn compute_snow_5layer_profile(snow_depth_m: f64, scv_mm: f64) -> (isize, [f64; 5], [f64; 5], f64) {
+    let mut dz = [0.0_f64; 5];
+    let mut z = [0.0_f64; 5];
+    if snow_depth_m < 0.01 || scv_mm < 0.1 {
+        return (0, dz, z, 0.0);
+    }
+    let idx = |layer: isize| -> usize { (4 + layer).clamp(0, 4) as usize };
+    let layer_count = if snow_depth_m <= 0.03 {
+        dz[idx(0)] = snow_depth_m;
+        -1
+    } else if snow_depth_m <= 0.04 {
+        dz[idx(-1)] = snow_depth_m * 0.5;
+        dz[idx(0)] = dz[idx(-1)];
+        -2
+    } else if snow_depth_m <= 0.07 {
+        dz[idx(-1)] = 0.02;
+        dz[idx(0)] = snow_depth_m - 0.02;
+        -2
+    } else if snow_depth_m <= 0.12 {
+        dz[idx(-2)] = 0.02;
+        dz[idx(-1)] = (snow_depth_m - 0.02) * 0.5;
+        dz[idx(0)] = dz[idx(-1)];
+        -3
+    } else if snow_depth_m <= 0.18 {
+        dz[idx(-2)] = 0.02;
+        dz[idx(-1)] = 0.05;
+        dz[idx(0)] = snow_depth_m - 0.07;
+        -3
+    } else if snow_depth_m <= 0.29 {
+        dz[idx(-3)] = 0.02;
+        dz[idx(-2)] = 0.05;
+        dz[idx(-1)] = (snow_depth_m - 0.07) * 0.5;
+        dz[idx(0)] = dz[idx(-1)];
+        -4
+    } else if snow_depth_m <= 0.41 {
+        dz[idx(-3)] = 0.02;
+        dz[idx(-2)] = 0.05;
+        dz[idx(-1)] = 0.11;
+        dz[idx(0)] = snow_depth_m - 0.18;
+        -4
+    } else if snow_depth_m <= 0.64 {
+        dz[idx(-4)] = 0.02;
+        dz[idx(-3)] = 0.05;
+        dz[idx(-2)] = 0.11;
+        dz[idx(-1)] = (snow_depth_m - 0.18) * 0.5;
+        dz[idx(0)] = dz[idx(-1)];
+        -5
+    } else {
+        dz[idx(-4)] = 0.02;
+        dz[idx(-3)] = 0.05;
+        dz[idx(-2)] = 0.11;
+        dz[idx(-1)] = 0.23;
+        dz[idx(0)] = snow_depth_m - 0.41;
+        -5
+    };
+
+    let mut zi = 0.0_f64;
+    for layer in (layer_count + 1..=0).rev() {
+        let s = idx(layer);
+        z[s] = zi - dz[s] * 0.5;
+        zi -= dz[s];
+    }
+    let bulk_rho = (scv_mm / snow_depth_m).clamp(80.0, 500.0);
+    let melt_factor = (bulk_rho / 100.0).max(0.5);
+    let fsno = (snow_depth_m / (2.5 * 0.01 * melt_factor)).tanh().clamp(0.0, 1.0);
+    (layer_count, dz, z, fsno)
+}
+
+fn is_forecast_runs_archive_dir(p: &Path) -> bool {
+    p.is_dir() && (p.join(".store").is_dir() || p.join("jobs").is_dir())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn patch_restart_soil_state(
     out_dir: &Path,
     safe_case_name: &str,
     profile: Option<InitialSoilProfile>,
     init_mode: &str,
     external_restart: Option<&Path>,
+    surface: Option<&RegionalCellSurfaceSpec>,
+    warm_cell: Option<&CellWarmStateSnapshot>,
+    lai_0: f64,
 ) -> Result<()> {
+    let soil_class = surface.map(|s| s.soil_class).unwrap_or_default();
+    let sloperatio = surface.map(|s| s.sloperatio).unwrap_or(0.005);
+    let tbl = soil_class.soil_table();
+
     let hydrated = if init_mode.eq_ignore_ascii_case("warm_restart") {
-        if let Some(rst_path) = external_restart.filter(|p| !p.as_os_str().is_empty()) {
-            Some(load_external_restart_soil(rst_path)?)
+        if let Some(cell) = warm_cell {
+            let mut t_soisno_k = [283.15_f64; 10];
+            let mut wliq_kg_m2 = [0.0_f64; 10];
+            let mut wice_kg_m2 = [0.0_f64; 10];
+            for l in 0..10_usize {
+                let src_idx = l.saturating_sub(1).min(7);
+                let min_th = tbl.theta_r[src_idx] + 0.01;
+                let max_th = (tbl.theta_s[src_idx] * 0.98).max(min_th + 0.02);
+                let theta = cell.soil_liq_m3m3[l].clamp(min_th, max_th);
+                let tk = (cell.soil_temp_c[l] + 273.15).clamp(210.0, 330.0);
+                let liq_frac = if tk >= 273.15 {
+                    1.0
+                } else if tk <= 269.15 {
+                    0.25
+                } else {
+                    0.25 + 0.75 * ((tk - 269.15) / 4.0)
+                };
+                t_soisno_k[l] = tk;
+                wliq_kg_m2[l] = liq_frac * theta * DZ_SOIL_10[l] * 1000.0;
+                wice_kg_m2[l] = (1.0 - liq_frac) * theta * DZ_SOIL_10[l] * 917.0;
+            }
+            Some(RestartSoilState {
+                t_soisno_k,
+                wliq_kg_m2,
+                wice_kg_m2,
+                t_grnd_k: Some(cell.t_grnd_k.clamp(210.0, 335.0)),
+                zwt_m: Some(cell.zwt_m.clamp(0.4, 25.0)),
+                wa_mm: Some(cell.wa_mm.clamp(-5000.0, 7500.0)),
+                snowdp_m: Some(cell.snowdp_m.max(0.0)),
+                scv_mm: Some(cell.scv_mm.max(0.0)),
+            })
+        } else if let Some(rst_path) = external_restart.filter(|p| !p.as_os_str().is_empty()) {
+            let ext_lower = rst_path.to_string_lossy().to_ascii_lowercase();
+            if ext_lower.ends_with(".json") || is_forecast_runs_archive_dir(rst_path) {
+                None
+            } else {
+                Some(load_external_restart_soil(rst_path)?)
+            }
         } else {
             None
         }
@@ -897,18 +1671,76 @@ fn patch_restart_soil_state(
         None
     };
 
-    let (target_t_k, target_wliq, target_wice, target_tg, target_zwt) = match hydrated {
-        Some(h) => (
-            h.t_soisno_k,
-            h.wliq_kg_m2,
-            h.wice_kg_m2,
-            h.t_grnd_k,
-            h.zwt_m,
-        ),
-        None => {
-            let (t_k, wliq, wice) = compute_initial_soil_layers(profile, init_mode);
-            (t_k, wliq, wice, Some(t_k[0]), None)
+    let p_prof = profile.unwrap_or_default();
+    let assimilate_nwp = !init_mode.eq_ignore_ascii_case("cold_start");
+
+    let (target_t_k, target_wliq, target_wice, target_tg, target_zwt, explicit_wa_opt, target_sdp, target_scv) =
+        match hydrated {
+            Some(h) => {
+                let zwt = h.zwt_m.unwrap_or(2.2);
+                (
+                    h.t_soisno_k,
+                    h.wliq_kg_m2,
+                    h.wice_kg_m2,
+                    h.t_grnd_k.unwrap_or(h.t_soisno_k[0]),
+                    zwt,
+                    h.wa_mm,
+                    h.snowdp_m.unwrap_or(0.0),
+                    h.scv_mm.unwrap_or(0.0),
+                )
+            }
+            None => {
+                let (t_k, wliq, wice) =
+                    compute_initial_soil_layers_for_class(profile, init_mode, soil_class);
+                let mut sat_sum = 0.0_f64;
+                for l in 0..6_usize {
+                    let src_idx = l.saturating_sub(1).min(7);
+                    let theta = wliq[l] / (DZ_SOIL_10[l] * 1000.0);
+                    sat_sum += (theta / tbl.theta_s[src_idx].max(0.1)).clamp(0.1, 1.0);
+                }
+                let root_sat = sat_sum / 6.0;
+                let slope_bonus = if sloperatio < 0.015 { -0.5 } else { 0.0 };
+                let zwt = if assimilate_nwp {
+                    (5.2 - 3.6 * root_sat + slope_bonus).clamp(0.65, 7.8)
+                } else {
+                    2.5
+                };
+                let sdp = if assimilate_nwp {
+                    p_prof.snow_depth_m.unwrap_or(0.0).clamp(0.0, 4.0)
+                } else {
+                    0.0
+                };
+                let scv = sdp * 210.0;
+                (t_k, wliq, wice, t_k[0], zwt, None, sdp, scv)
+            }
+        };
+
+    let (target_smp, target_hk) = derive_vgm_smp_and_hk(&target_t_k, &target_wliq, soil_class);
+    let (_snow_n_layers, dz_sno_5, z_sno_5, target_fsno) =
+        compute_snow_5layer_profile(target_sdp, target_scv);
+
+    let tleaf_k = p_prof
+        .t2m_c
+        .map(|t| (t + 273.15).clamp(215.0, 330.0))
+        .unwrap_or(target_tg);
+    let canopy_cap = (0.12 * lai_0.max(0.0)).clamp(0.0, 0.8);
+    let ldew_total = if assimilate_nwp {
+        let p0 = p_prof.precip_0_mm_h.unwrap_or(0.0).max(0.0);
+        let rh0 = p_prof.rh_0_pct.unwrap_or(65.0).clamp(0.0, 100.0);
+        if p0 > 0.1 {
+            (canopy_cap * (0.4 + 0.6 * (p0 / 3.0).min(1.0))).clamp(0.0, canopy_cap)
+        } else if rh0 >= 88.0 {
+            0.15 * canopy_cap
+        } else {
+            0.0
         }
+    } else {
+        0.0
+    };
+    let (ldew_rain, ldew_snow) = if tleaf_k < 273.15 {
+        (0.0, ldew_total)
+    } else {
+        (ldew_total, 0.0)
     };
 
     let files = find_restart_files(out_dir, safe_case_name)?;
@@ -926,12 +1758,12 @@ fn patch_restart_soil_state(
         else {
             continue;
         };
-        let snow_slots = n_soisno - 10;
+        let snow_slots = n_soisno.saturating_sub(10);
 
-        for (var_name, layer_vals) in [
-            ("t_soisno", &target_t_k),
-            ("wliq_soisno", &target_wliq),
-            ("wice_soisno", &target_wice),
+        for (var_name, layer_vals, snow_mode) in [
+            ("t_soisno", &target_t_k, 0_u8),
+            ("wliq_soisno", &target_wliq, 1_u8),
+            ("wice_soisno", &target_wice, 2_u8),
         ] {
             let mut vals = file
                 .variable(var_name)
@@ -941,6 +1773,26 @@ fn patch_restart_soil_state(
                 continue;
             }
             for p in 0..n_patch {
+                if snow_slots == 5 {
+                    for (s, &dz_s) in dz_sno_5.iter().enumerate() {
+                        let idx = if soilsnow_is_dim0 {
+                            s * n_patch + p
+                        } else {
+                            p * n_soisno + s
+                        };
+                        vals[idx] = match snow_mode {
+                            0 => tleaf_k.min(273.15),
+                            1 => 0.0,
+                            _ => {
+                                if dz_s > 0.0 && target_sdp > 0.0 {
+                                    target_scv * (dz_s / target_sdp)
+                                } else {
+                                    0.0
+                                }
+                            }
+                        };
+                    }
+                }
                 for (l, &layer_val) in layer_vals.iter().enumerate().take(10) {
                     let s = snow_slots + l;
                     let idx = if soilsnow_is_dim0 {
@@ -956,29 +1808,102 @@ fn patch_restart_soil_state(
                 .put_values(&vals, ..)?;
         }
 
-        if let Some(tg_target) = target_tg {
-            if let Some(tg_var) = file.variable("t_grnd") {
-                let len = tg_var.len();
-                if len == n_patch {
-                    let updated_tg = vec![tg_target; len];
-                    file.variable_mut("t_grnd")
-                        .context("missing mut t_grnd")?
-                        .put_values(&updated_tg, ..)?;
+        // Hydrate 10-layer soil matric potential (smp) and hydraulic conductivity (hk)
+        for (var_name, arr10) in [("smp", &target_smp), ("hk", &target_hk)] {
+            if let Some((dim0_layer, n_layers, n_p)) = layer_patch_layout(&file, var_name)? {
+                if n_layers == 10 && n_p == n_patch {
+                    if let Ok(mut vals) = file
+                        .variable(var_name)
+                        .expect("var checked")
+                        .get_values::<f64, _>(..)
+                    {
+                        if vals.len() == n_layers * n_p {
+                            for p in 0..n_p {
+                                for (l, &v) in arr10.iter().enumerate() {
+                                    let idx = if dim0_layer { l * n_p + p } else { p * n_layers + l };
+                                    vals[idx] = v;
+                                }
+                            }
+                            if let Some(mut var_mut) = file.variable_mut(var_name) {
+                                let _ = var_mut.put_values(&vals, ..);
+                            }
+                        }
+                    }
                 }
             }
         }
-        if let Some(zwt_var) = file.variable("zwt") {
-            if let Ok(mut zwt_vals) = zwt_var.get_values::<f64, _>(..) {
-                if let Some(explicit_zwt) = target_zwt {
-                    zwt_vals.fill(explicit_zwt);
-                    file.variable_mut("zwt")
-                        .context("missing mut zwt")?
-                        .put_values(&zwt_vals, ..)?;
-                } else if !zwt_vals.is_empty() && zwt_vals.iter().all(|&z| z < 0.5) {
-                    zwt_vals.fill(2.5);
-                    file.variable_mut("zwt")
-                        .context("missing mut zwt")?
-                        .put_values(&zwt_vals, ..)?;
+
+        // Hydrate 5-layer snow geometry (z_sno, dz_sno)
+        for (var_name, arr5) in [("z_sno", &z_sno_5), ("dz_sno", &dz_sno_5)] {
+            if let Some((dim0_layer, n_layers, n_p)) = layer_patch_layout(&file, var_name)? {
+                if n_layers == 5 && n_p == n_patch {
+                    if let Ok(mut vals) = file
+                        .variable(var_name)
+                        .expect("var checked")
+                        .get_values::<f64, _>(..)
+                    {
+                        if vals.len() == n_layers * n_p {
+                            for p in 0..n_p {
+                                for (s, &v) in arr5.iter().enumerate() {
+                                    let idx = if dim0_layer { s * n_p + p } else { p * n_layers + s };
+                                    vals[idx] = v;
+                                }
+                            }
+                            if let Some(mut var_mut) = file.variable_mut(var_name) {
+                                let _ = var_mut.put_values(&vals, ..);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hydrate aquifer storage (`wa`) respecting VSF signed deficit (`<= 0`) vs Campbell `+5000`
+        if let Some(wa_var) = file.variable("wa") {
+            if wa_var.len() == n_patch {
+                let existing_wa = wa_var.get_values::<f64, _>(..).unwrap_or_default();
+                let vsf_mode = existing_wa.first().copied().unwrap_or(0.0) <= 2000.0;
+                let target_wa = match explicit_wa_opt {
+                    Some(raw_wa) => {
+                        let deficit = (if raw_wa > 2000.0 {
+                            raw_wa - 5000.0
+                        } else {
+                            raw_wa
+                        })
+                        .clamp(-5000.0, 0.0);
+                        if vsf_mode {
+                            deficit
+                        } else {
+                            deficit + 5000.0
+                        }
+                    }
+                    None => derive_equilibrium_aquifer_wa_mm(target_zwt, soil_class, vsf_mode),
+                };
+                let updated = vec![target_wa; n_patch];
+                if let Some(mut var_mut) = file.variable_mut("wa") {
+                    let _ = var_mut.put_values(&updated, ..);
+                }
+            }
+        }
+
+        // Hydrate scalar patch-level ground, water table, snow, and canopy state
+        for (var_name, scalar_val) in [
+            ("t_grnd", target_tg),
+            ("zwt", target_zwt),
+            ("snowdp", target_sdp),
+            ("scv", target_scv),
+            ("fsno", target_fsno),
+            ("tleaf", tleaf_k),
+            ("ldew", ldew_total),
+            ("ldew_rain", ldew_rain),
+            ("ldew_snow", ldew_snow),
+        ] {
+            if let Some(var) = file.variable(var_name) {
+                if var.len() == n_patch {
+                    let updated = vec![scalar_val; n_patch];
+                    if let Some(mut var_mut) = file.variable_mut(var_name) {
+                        let _ = var_mut.put_values(&updated, ..);
+                    }
                 }
             }
         }
@@ -1267,22 +2192,38 @@ fn first_finite(values: &[Option<f64>]) -> Option<f64> {
         .find(|v| v.is_finite())
 }
 
-/// Extract step-0 soil moisture, soil temperature, and 2m air temperature for warm restart.
+/// Extract step-0 soil moisture, soil temperature, snow depth, precip, RH, and 2m temperature.
 pub fn initial_soil_profile(hourly: &HourlyData) -> InitialSoilProfile {
+    let t2m_c = first_finite(&hourly.temperature_2m);
+    let d2m_c = first_finite(&hourly.dew_point_2m);
+    let rh_0_pct = match (t2m_c, d2m_c) {
+        (Some(t), Some(td)) => {
+            let es = (17.625 * t / (243.04 + t)).exp();
+            let ea = (17.625 * td / (243.04 + td)).exp();
+            Some((100.0 * ea / es.max(1.0e-6)).clamp(5.0, 100.0))
+        }
+        _ => None,
+    };
     InitialSoilProfile {
         theta_0_7cm: first_finite(&hourly.soil_moisture_0_to_7cm),
         theta_7_28cm: first_finite(&hourly.soil_moisture_7_to_28cm),
         theta_28_100cm: first_finite(&hourly.soil_moisture_28_to_100cm),
+        theta_100_289cm: first_finite(&hourly.soil_moisture_100_to_289cm),
         temp_0_7cm_c: first_finite(&hourly.soil_temperature_0_to_7cm),
         temp_7_28cm_c: first_finite(&hourly.soil_temperature_7_to_28cm),
         temp_28_100cm_c: first_finite(&hourly.soil_temperature_28_to_100cm),
-        t2m_c: first_finite(&hourly.temperature_2m),
+        temp_100_289cm_c: first_finite(&hourly.soil_temperature_100_to_289cm),
+        t2m_c,
+        snow_depth_m: first_finite(&hourly.snow_depth),
+        precip_0_mm_h: hourly.precipitation.first().copied().flatten().filter(|v| v.is_finite()),
+        rh_0_pct,
     }
 }
 
 struct PreparedColmCase {
     cell_idx: usize,
     lat: f64,
+    lai_0: f64,
     layout: Layout,
     safe_case: String,
     clamped_lt: i32,
@@ -1290,6 +2231,8 @@ struct PreparedColmCase {
     initial_soil: Option<InitialSoilProfile>,
     init_mode: String,
     restart_path: Option<PathBuf>,
+    surface_spec: Option<RegionalCellSurfaceSpec>,
+    warm_cell: Option<CellWarmStateSnapshot>,
     mksrfdata_bin: PathBuf,
     mkinidata_bin: PathBuf,
     colm_bin: PathBuf,
@@ -1297,9 +2240,15 @@ struct PreparedColmCase {
     started: Instant,
 }
 
-fn prepare_colm_case(cell_idx: usize, req: &ColmRunRequest<'_>) -> Result<PreparedColmCase> {
+fn prepare_colm_case_with_surface(
+    cell_idx: usize,
+    req: &ColmRunRequest<'_>,
+    surface_spec: Option<RegionalCellSurfaceSpec>,
+    warm_cell: Option<CellWarmStateSnapshot>,
+) -> Result<PreparedColmCase> {
     let started = Instant::now();
-    let clamped_lt = req.landtype.clamp(1, 17);
+    let effective_lt = surface_spec.map(|s| s.landtype).unwrap_or(req.landtype);
+    let clamped_lt = effective_lt.clamp(1, 17);
     let safe_case = sanitize_case_name(req.site_name, clamped_lt);
     let elev = req.elevation_m.unwrap_or(50.0).max(0.0);
 
@@ -1322,6 +2271,8 @@ fn prepare_colm_case(cell_idx: usize, req: &ColmRunRequest<'_>) -> Result<Prepar
     let summary = with_netcdf_lock(|| summarize(req.forcing_nc))?;
     let end = summary.end();
     let lai_years: Vec<i32> = (summary.start.year..=end.year).collect();
+    let (lai_12, _) = seasonal_lai_sai(clamped_lt, req.latitude);
+    let lai_0 = f64::from(lai_12[(summary.start.month as usize).saturating_sub(1).min(11)]);
 
     // 2. Write self-contained site.nc
     with_netcdf_lock(|| {
@@ -1332,6 +2283,7 @@ fn prepare_colm_case(cell_idx: usize, req: &ColmRunRequest<'_>) -> Result<Prepar
             elev,
             clamped_lt,
             &lai_years,
+            surface_spec.as_ref(),
         )
     })?;
 
@@ -1444,6 +2396,7 @@ fn prepare_colm_case(cell_idx: usize, req: &ColmRunRequest<'_>) -> Result<Prepar
     Ok(PreparedColmCase {
         cell_idx,
         lat: req.latitude,
+        lai_0,
         layout,
         safe_case,
         clamped_lt,
@@ -1451,6 +2404,8 @@ fn prepare_colm_case(cell_idx: usize, req: &ColmRunRequest<'_>) -> Result<Prepar
         initial_soil: req.initial_soil,
         init_mode: req.init_mode.to_owned(),
         restart_path: req.restart_path.map(Path::to_path_buf),
+        surface_spec,
+        warm_cell,
         mksrfdata_bin,
         mkinidata_bin,
         colm_bin,
@@ -1481,8 +2436,12 @@ fn finalize_colm_case(
     let hist_files = find_history_files(&prep.layout.out(), &prep.safe_case)?;
     let raw = with_netcdf_lock(|| read_history_series(&hist_files))?;
 
-    let theta_s_60cm: Vec<f64> = SOIL_THETA_S.iter().map(|&v| f64::from(v)).collect();
-    let theta_s_root = depth_weighted_mean(&theta_s_60cm, 0.60).max(0.1);
+    let soil_tbl = prep
+        .surface_spec
+        .map(|s| s.soil_class)
+        .unwrap_or_default()
+        .soil_table();
+    let theta_s_root = depth_weighted_mean(&soil_tbl.theta_s, 0.60).max(0.1);
 
     let rsur_mm_h = align_nearest(
         &raw.times_epoch_s,
@@ -1657,7 +2616,18 @@ fn finalize_colm_case(
 
 /// Run `mksrfdata-rs -> mkinidata-rs -> colm-rs` for a single forecast point.
 pub fn run_single_point_colm(req: &ColmRunRequest<'_>) -> Result<ColmHourlyOutputs> {
-    let prep = prepare_colm_case(0, req)?;
+    let warm_cell = if req.init_mode.eq_ignore_ascii_case("warm_restart") {
+        req.restart_path.and_then(|p| {
+            let target_ep = req
+                .target_t0_epoch_s
+                .or_else(|| req.expected_epochs_s.first().copied());
+            load_warm_state_bundle(p, target_ep)
+                .and_then(|(bundle, _)| find_nearest_warm_cell(&bundle, req.latitude, req.longitude))
+        })
+    } else {
+        None
+    };
+    let prep = prepare_colm_case_with_surface(0, req, None, warm_cell)?;
     run_pre_spinup_stages(&prep)?;
     with_netcdf_lock(|| {
         patch_restart_soil_state(
@@ -1666,6 +2636,9 @@ pub fn run_single_point_colm(req: &ColmRunRequest<'_>) -> Result<ColmHourlyOutpu
             prep.initial_soil,
             &prep.init_mode,
             prep.restart_path.as_deref(),
+            prep.surface_spec.as_ref(),
+            prep.warm_cell.as_ref(),
+            prep.lai_0,
         )
     })?;
     run_stage(
@@ -1730,6 +2703,228 @@ pub struct RegionalColmOutputs {
     pub domain_mean: ColmHourlyOutputs,
     /// Row-major `ny * nx` matching `grid.spec`, `Some` iff active.
     pub cell_outputs: Vec<Option<ColmHourlyOutputs>>,
+    /// Row-major heterogeneous terrain/soil/landtype surface specs matching `grid.spec`.
+    pub cell_surfaces: Vec<Option<RegionalCellSurfaceSpec>>,
+    /// Provenance of step-0 soil/snow/hydraulic initialization across the domain.
+    pub init_diagnostics: ForecastInitDiagnostics,
+}
+
+fn find_nearest_warm_cell(
+    bundle: &ForecastWarmStateBundle,
+    lat: f64,
+    lon: f64,
+) -> Option<CellWarmStateSnapshot> {
+    let mut best: Option<(f64, &CellWarmStateSnapshot)> = None;
+    for cell in &bundle.cells {
+        let d = (cell.lat - lat).hypot(cell.lon - lon);
+        if d <= 0.35 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, cell));
+        }
+    }
+    best.map(|(_, c)| c.clone())
+}
+
+/// Load a rolling `t0_state_snapshot.json` bundle from an explicit file, a run directory,
+/// or a parent `runs_dir` archive (selecting the closest prior `T0` within 72 hours).
+pub fn load_warm_state_bundle(
+    path_or_runs_root: &Path,
+    target_t0_epoch_s: Option<i64>,
+) -> Option<(ForecastWarmStateBundle, PathBuf)> {
+    let try_read = |p: &Path| -> Option<(ForecastWarmStateBundle, PathBuf)> {
+        if !p.is_file() {
+            return None;
+        }
+        let text = std::fs::read_to_string(p).ok()?;
+        let parsed: ForecastWarmStateBundle = serde_json::from_str(&text).ok()?;
+        if parsed.cells.is_empty() {
+            return None;
+        }
+        Some((parsed, p.to_path_buf()))
+    };
+
+    if path_or_runs_root.is_file() {
+        if path_or_runs_root
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            return try_read(path_or_runs_root);
+        }
+        return None;
+    }
+
+    if path_or_runs_root.is_dir() {
+        if let Some(found) = try_read(&path_or_runs_root.join("t0_state_snapshot.json")) {
+            return Some(found);
+        }
+        let entries = std::fs::read_dir(path_or_runs_root).ok()?;
+        let mut best: Option<(i64, usize, ForecastWarmStateBundle, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("t0_state_snapshot.json");
+            let Some((bundle, path)) = try_read(&candidate) else {
+                continue;
+            };
+            if let Some(target) = target_t0_epoch_s {
+                let delta = target - bundle.valid_t0_epoch_s;
+                if !(-3600..=72 * 3600).contains(&delta) {
+                    continue;
+                }
+            }
+            let score_epoch = bundle.valid_t0_epoch_s;
+            let n_cells = bundle.cells.len();
+            let take = match &best {
+                None => true,
+                Some((best_ep, best_n, _, _)) => {
+                    score_epoch > *best_ep || (score_epoch == *best_ep && n_cells > *best_n)
+                }
+            };
+            if take {
+                best = Some((score_epoch, n_cells, bundle, path));
+            }
+        }
+        return best.map(|(_, _, b, p)| (b, p));
+    }
+    None
+}
+
+fn utc_now_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = colm_forcing::civil::civil_from_days(days);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+/// Persist the domain-wide or single-point `T0` land-surface and river storage state
+/// into `<run_dir>/t0_state_snapshot.json` for rolling `warm_restart` assimilation.
+#[allow(clippy::too_many_arguments)]
+pub fn save_t0_warm_state_bundle(
+    run_dir: &Path,
+    valid_t0_iso: &str,
+    valid_t0_epoch_s: i64,
+    spatial_mode: &str,
+    source_id: &str,
+    grid: Option<&crate::region::RegionalHourlyGrid>,
+    regional: Option<&RegionalColmOutputs>,
+    point_colm: Option<&ColmHourlyOutputs>,
+    point_lat_lon: (f64, f64),
+    t0_index: usize,
+    channel_storage_at_t0: Option<&[f64]>,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(run_dir)?;
+    let extract_cell = |cell_idx: usize,
+                        lat: f64,
+                        lon: f64,
+                        colm: &ColmHourlyOutputs,
+                        soil_class: SoilPhysiographicClass,
+                        ch_stor: f64|
+     -> CellWarmStateSnapshot {
+        let len = colm.soil_sat_pct.len().max(1);
+        let idx = t0_index.min(len.saturating_sub(1));
+        let tbl = soil_class.soil_table();
+        let mut soil_liq_m3m3 = [0.24_f64; 10];
+        let mut soil_temp_c = [15.0_f64; 10];
+        for l in 0..10_usize {
+            let src_idx = l.saturating_sub(1).min(7);
+            if let Some(v) = colm
+                .soil_liq_layers_m3m3
+                .get(l)
+                .and_then(|row| row.get(idx))
+                .copied()
+                .filter(|v| v.is_finite())
+            {
+                soil_liq_m3m3[l] = v.clamp(tbl.theta_r[src_idx] + 0.01, tbl.theta_s[src_idx] * 0.98);
+            }
+            if let Some(v) = colm
+                .soil_temp_layers_c
+                .get(l)
+                .and_then(|row| row.get(idx))
+                .copied()
+                .filter(|v| v.is_finite())
+            {
+                soil_temp_c[l] = v.clamp(-55.0, 55.0);
+            }
+        }
+        let sat_root = colm
+            .soil_sat_pct
+            .get(idx)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(50.0)
+            / 100.0;
+        let zwt_m = (5.0 - 3.6 * sat_root.clamp(0.1, 1.0)).clamp(0.65, 7.5);
+        let wa_mm = derive_equilibrium_aquifer_wa_mm(zwt_m, soil_class, true);
+        CellWarmStateSnapshot {
+            cell_idx,
+            lat,
+            lon,
+            soil_liq_m3m3,
+            soil_temp_c,
+            t_grnd_k: (colm
+                .t_grnd_c
+                .get(idx)
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(soil_temp_c[0])
+                + 273.15)
+                .clamp(210.0, 335.0),
+            zwt_m,
+            wa_mm,
+            snowdp_m: colm.snowdp_m.get(idx).copied().unwrap_or(0.0).max(0.0),
+            scv_mm: colm.scv_mm.get(idx).copied().unwrap_or(0.0).max(0.0),
+            channel_storage_m3: ch_stor.max(0.0),
+        }
+    };
+
+    let mut cells = Vec::new();
+    if let (Some(g), Some(reg)) = (grid, regional) {
+        let nx = g.nx();
+        for (cell_idx, out_opt) in reg.cell_outputs.iter().enumerate() {
+            if let Some(colm) = out_opt.as_ref() {
+                let iy = cell_idx / nx;
+                let ix = cell_idx % nx;
+                let lat = g.spec.lats[iy];
+                let lon = g.spec.lons[ix];
+                let soil_class = reg
+                    .cell_surfaces
+                    .get(cell_idx)
+                    .and_then(|s| *s)
+                    .map(|s| s.soil_class)
+                    .unwrap_or_default();
+                let ch_stor = channel_storage_at_t0
+                    .and_then(|arr| arr.get(cell_idx).copied())
+                    .unwrap_or(0.0);
+                cells.push(extract_cell(cell_idx, lat, lon, colm, soil_class, ch_stor));
+            }
+        }
+    } else if let Some(colm) = point_colm {
+        cells.push(extract_cell(
+            0,
+            point_lat_lon.0,
+            point_lat_lon.1,
+            colm,
+            SoilPhysiographicClass::TemperateSiltyLoam,
+            0.0,
+        ));
+    }
+
+    let bundle = ForecastWarmStateBundle {
+        saved_at_utc: utc_now_iso(),
+        valid_t0_iso: valid_t0_iso.to_owned(),
+        valid_t0_epoch_s,
+        spatial_mode: spatial_mode.to_owned(),
+        source_id: source_id.to_owned(),
+        cells,
+    };
+    let out_path = run_dir.join("t0_state_snapshot.json");
+    std::fs::write(&out_path, serde_json::to_string_pretty(&bundle)?)?;
+    Ok(out_path)
 }
 
 /// Run `mksrfdata-rs -> mkinidata-rs -> colm-rs` across all active cells in `grid`:
@@ -1742,6 +2937,7 @@ pub fn run_regional_colm(
     grid: &crate::region::RegionalHourlyGrid,
     landtype: i32,
     expected_epochs_s: &[i64],
+    target_t0_epoch_s: Option<i64>,
     init_mode: &str,
     physics_overrides: &BTreeMap<String, String>,
     restart_path: Option<&Path>,
@@ -1763,6 +2959,35 @@ pub fn run_regional_colm(
         bail!("Regional grid contains zero active cells for CoLM-rs execution");
     }
 
+    let cell_surfaces = derive_regional_cell_surface_specs(grid, landtype);
+    let target_t0_epoch = target_t0_epoch_s.or_else(|| {
+        let hint = grid
+            .cell_data
+            .iter()
+            .flatten()
+            .next()
+            .and_then(|h| h.t0_index_hint)
+            .unwrap_or(0)
+            .min(expected_epochs_s.len().saturating_sub(1));
+        expected_epochs_s.get(hint).copied()
+    });
+    let warm_bundle = if init_mode.eq_ignore_ascii_case("warm_restart") {
+        restart_path
+            .and_then(|p| load_warm_state_bundle(p, target_t0_epoch))
+            .or_else(|| {
+                base_case_dir
+                    .parent()
+                    .and_then(|p| load_warm_state_bundle(p, target_t0_epoch))
+            })
+    } else {
+        None
+    };
+
+    let mut matched_warm_cells = 0usize;
+    let mut assimilated_4layer_soil = false;
+    let mut assimilated_snowpack = false;
+    let mut soil_class_set = std::collections::BTreeSet::new();
+
     // Phase 1 (calling thread): write cell NetCDF forcing & self-contained case inputs
     let mut prepared = Vec::with_capacity(cells.len());
     for &(iy, ix, lat, lon) in &cells {
@@ -1781,8 +3006,24 @@ pub fn run_regional_colm(
             history_attr,
         )?;
         let cell_soil = initial_soil_profile(hourly);
+        if cell_soil.theta_100_289cm.is_some() || cell_soil.theta_0_7cm.is_some() {
+            assimilated_4layer_soil = !init_mode.eq_ignore_ascii_case("cold_start");
+        }
+        if cell_soil.snow_depth_m.unwrap_or(0.0) >= 0.01 {
+            assimilated_snowpack = true;
+        }
+        let surface_spec = cell_surfaces[cell_idx];
+        if let Some(s) = surface_spec {
+            soil_class_set.insert(s.soil_class.label().to_string());
+        }
+        let warm_cell = warm_bundle
+            .as_ref()
+            .and_then(|(b, _)| find_nearest_warm_cell(b, lat, lon));
+        if warm_cell.is_some() {
+            matched_warm_cells += 1;
+        }
         let cell_name = format!("{site_name}_{iy}_{ix}");
-        let prep = prepare_colm_case(
+        let prep = prepare_colm_case_with_surface(
             cell_idx,
             &ColmRunRequest {
                 case_dir: &cell_dir,
@@ -1793,12 +3034,15 @@ pub fn run_regional_colm(
                 landtype,
                 forcing_nc: &cell_forcing_nc,
                 expected_epochs_s,
+                target_t0_epoch_s: target_t0_epoch,
                 init_mode,
                 physics_overrides,
                 initial_soil: Some(cell_soil),
                 restart_path,
                 sidecar_dir,
             },
+            surface_spec,
+            warm_cell,
         )
         .with_context(|| format!("CoLM-rs failed on regional cell index {cell_idx}"))?;
         prepared.push(prep);
@@ -1806,14 +3050,14 @@ pub fn run_regional_colm(
 
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 6)
+        .unwrap_or(6)
+        .clamp(4, 12)
         .min(prepared.len());
 
     // Phase 2 (parallel subprocess workers): mksrfdata-rs -> mkinidata-rs
     run_parallel_cell_stages(&prepared, worker_count, run_pre_spinup_stages)?;
 
-    // Phase 3 (calling thread): patch initial soil state inside restart NetCDF
+    // Phase 3 (calling thread): patch initial soil, hydraulic, snow & canopy state inside restart NetCDF
     for prep in &prepared {
         with_netcdf_lock(|| {
             patch_restart_soil_state(
@@ -1822,10 +3066,40 @@ pub fn run_regional_colm(
                 prep.initial_soil,
                 &prep.init_mode,
                 prep.restart_path.as_deref(),
+                prep.surface_spec.as_ref(),
+                prep.warm_cell.as_ref(),
+                prep.lai_0,
             )
         })
         .with_context(|| format!("CoLM-rs failed on regional cell index {}", prep.cell_idx))?;
     }
+
+    let has_explicit_nc_restart = restart_path.is_some_and(|p| {
+        !p.as_os_str().is_empty()
+            && !is_forecast_runs_archive_dir(p)
+            && !p.to_string_lossy().to_ascii_lowercase().ends_with(".json")
+    });
+    let source_kind = if matched_warm_cells > 0 {
+        "warm_bundle_json".to_string()
+    } else if init_mode.eq_ignore_ascii_case("warm_restart") && has_explicit_nc_restart {
+        "external_colm_restart_nc".to_string()
+    } else if !init_mode.eq_ignore_ascii_case("cold_start") {
+        "nwp_4layer_equilibrium".to_string()
+    } else {
+        "cold_start_neutral".to_string()
+    };
+
+    let init_diagnostics = ForecastInitDiagnostics {
+        init_mode: init_mode.to_owned(),
+        source_kind,
+        matched_warm_cells,
+        total_active_cells: cells.len(),
+        assimilated_4layer_soil,
+        assimilated_snowpack,
+        hydrated_hydraulic_equilibrium: true,
+        heterogeneous_soil_classes: soil_class_set.into_iter().collect(),
+        warm_snapshot_path: warm_bundle.map(|(_, p)| p.display().to_string()),
+    };
 
     // Phase 4 (parallel subprocess workers): colm-rs main land-surface solver
     run_parallel_cell_stages(&prepared, worker_count, |prep| {
@@ -1940,6 +3214,8 @@ pub fn run_regional_colm(
     Ok(RegionalColmOutputs {
         domain_mean,
         cell_outputs,
+        cell_surfaces,
+        init_diagnostics,
     })
 }
 
@@ -2020,6 +3296,7 @@ mod tests {
             landtype: 10,
             forcing_nc: &forc_nc,
             expected_epochs_s: &expected_epochs,
+            target_t0_epoch_s: None,
             init_mode: "warm_spinup",
             physics_overrides: &overrides,
             initial_soil: Some(initial_soil),
@@ -2107,6 +3384,7 @@ mod tests {
             landtype: 10,
             forcing_nc: &forc_nc,
             expected_epochs_s: &expected_epochs,
+            target_t0_epoch_s: None,
             init_mode: "warm_spinup",
             physics_overrides: &overrides,
             initial_soil: Some(initial_soil),
@@ -2210,6 +3488,7 @@ mod tests {
             landtype: 12,
             forcing_nc: &forc_nc,
             expected_epochs_s: &expected_epochs,
+            target_t0_epoch_s: None,
             init_mode: "warm_restart",
             physics_overrides: &overrides,
             initial_soil: Some(initial_soil_profile(&hourly)),
@@ -2223,6 +3502,95 @@ mod tests {
             peak_sat > 78.0,
             "external wet restart hydration must carry elevated soil saturation into colm-rs, got peak_sat={peak_sat}"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn warm_state_bundle_roundtrips_and_hydrates_4_soil_layers_and_hydraulics() {
+        let prof = InitialSoilProfile {
+            theta_0_7cm: Some(0.32),
+            theta_7_28cm: Some(0.30),
+            theta_28_100cm: Some(0.28),
+            theta_100_289cm: Some(0.35),
+            temp_0_7cm_c: Some(21.0),
+            temp_7_28cm_c: Some(20.5),
+            temp_28_100cm_c: Some(19.0),
+            temp_100_289cm_c: Some(17.5),
+            t2m_c: Some(22.0),
+            snow_depth_m: Some(0.08),
+            precip_0_mm_h: Some(1.5),
+            rh_0_pct: Some(85.0),
+        };
+        let (t_k, wliq, _wice) = compute_initial_soil_layers_for_class(
+            Some(prof),
+            "warm_spinup",
+            SoilPhysiographicClass::SubtropicalRedClayLoam,
+        );
+        assert!((t_k[8] - (17.5 + 273.15)).abs() < 0.01);
+        let (smp, hk) = derive_vgm_smp_and_hk(
+            &t_k,
+            &wliq,
+            SoilPhysiographicClass::SubtropicalRedClayLoam,
+        );
+        assert!(smp.iter().all(|v| v.is_finite() && *v <= -10.0));
+        assert!(hk.iter().all(|v| v.is_finite() && *v > 0.0));
+
+        let (nl, dz5, z5, fsno) = compute_snow_5layer_profile(0.08, 16.8);
+        assert_eq!(nl, -3);
+        assert!((dz5.iter().sum::<f64>() - 0.08).abs() < 1e-6);
+        assert!(z5[4] < 0.0 && z5[3] < z5[4] && z5[2] < z5[3]);
+        assert!(fsno > 0.5 && fsno <= 1.0);
+
+        let tmp = std::env::temp_dir().join(format!("colm_warm_bundle_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let p = tmp.join("run_001");
+        let colm = ColmHourlyOutputs {
+            metadata: ColmRunMetadata {
+                case_dir: p.display().to_string(),
+                case_name: "test".to_owned(),
+                runtime_ms: 10,
+                landtype: 2,
+                runoff_scheme: 3,
+                init_mode: "warm_spinup".to_owned(),
+                history_files: vec![],
+                matched_steps: 2,
+            },
+            rsur_mm_h: vec![0.1, 0.2],
+            rsub_mm_h: vec![0.05, 0.05],
+            rnof_mm_h: vec![0.15, 0.25],
+            qinfl_mm_h: vec![0.2, 0.2],
+            h2osoi_surf_m3m3: vec![0.32, 0.33],
+            h2osoi_root_m3m3: vec![0.30, 0.31],
+            soil_sat_pct: vec![65.0, 66.0],
+            scv_mm: vec![0.0, 0.0],
+            snowdp_m: vec![0.0, 0.0],
+            t_grnd_c: vec![21.0, 21.5],
+            lfevpa_w_m2: vec![50.0, 60.0],
+            fsena_w_m2: vec![10.0, 12.0],
+            rnet_w_m2: vec![200.0, 220.0],
+            etr_mm_h: vec![0.05, 0.06],
+            soil_liq_layers_m3m3: vec![vec![0.31, 0.32]; 10],
+            soil_temp_layers_c: vec![vec![20.0, 20.2]; 10],
+        };
+        let saved = save_t0_warm_state_bundle(
+            &p,
+            "2026-11-15T00:00",
+            1794700800,
+            "watershed",
+            "ecmwf_ifs_official",
+            None,
+            None,
+            Some(&colm),
+            (23.13, 113.26),
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(saved.is_file());
+        let (loaded, loaded_path) = load_warm_state_bundle(&tmp, Some(1794704400)).unwrap();
+        assert_eq!(loaded_path, saved);
+        assert_eq!(loaded.cells.len(), 1);
+        assert!((loaded.cells[0].soil_liq_m3m3[0] - 0.31).abs() < 1e-6);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -62,18 +62,33 @@ export function worldYToLat(wy: number): number {
 
 export type BasemapKind = 'vector' | 'terrain' | 'dark';
 
-// Coarse built-in vector polygons & rivers so offline / air-gapped servers render cleanly
+// Refined offline vector coastlines, South China & provincial borders so Guangdong/East Asia render crisply offline
 const OFFLINE_COASTLINES: [number, number][][] = [
-  // East / Southeast / South Asia outline
+  // East / Southeast / South Asia mainland outline with refined Leizhou, Pearl River Estuary & Fujian coast
   [
     [1.3, 103.8],
     [7.0, 100.5],
     [13.7, 100.5],
     [10.0, 105.0],
     [16.0, 108.2],
-    [21.0, 107.0],
-    [22.3, 114.2],
-    [25.0, 119.5],
+    [20.8, 107.2],
+    [21.5, 108.3],
+    [21.45, 109.1],
+    [20.23, 109.92],
+    [20.28, 110.22],
+    [21.18, 110.42],
+    [21.45, 111.08],
+    [21.75, 112.18],
+    [22.18, 113.48],
+    [22.72, 113.65],
+    [22.48, 114.12],
+    [22.68, 114.68],
+    [22.74, 115.32],
+    [23.22, 116.76],
+    [23.68, 117.35],
+    [24.48, 118.12],
+    [26.05, 119.65],
+    [28.0, 121.2],
     [30.8, 121.8],
     [35.0, 119.5],
     [37.5, 122.0],
@@ -89,6 +104,16 @@ const OFFLINE_COASTLINES: [number, number][][] = [
     [72.0, 130.0],
     [73.0, 80.0],
     [69.0, 60.0],
+  ],
+  // Hainan Island
+  [
+    [20.02, 110.18],
+    [19.95, 110.95],
+    [19.22, 110.65],
+    [18.25, 109.52],
+    [18.55, 108.68],
+    [19.45, 108.95],
+    [20.02, 110.18],
   ],
   // Indochina / India / Arabian west flank
   [
@@ -117,7 +142,7 @@ const OFFLINE_COASTLINES: [number, number][][] = [
     [34.0, 136.9],
     [31.4, 130.5],
   ],
-  // Taiwan & Philippines
+  // Taiwan
   [
     [21.9, 120.8],
     [25.1, 121.5],
@@ -169,6 +194,24 @@ const OFFLINE_COASTLINES: [number, number][][] = [
   ],
 ];
 
+const PROVINCE_BORDERS: [number, number][][] = [
+  // Guangdong land border (Guangxi-Guangdong-Hunan-Jiangxi-Fujian)
+  [
+    [21.55, 109.75],
+    [22.12, 110.42],
+    [22.85, 110.88],
+    [23.48, 111.45],
+    [24.28, 111.88],
+    [25.08, 112.35],
+    [25.48, 113.55],
+    [25.35, 114.48],
+    [24.72, 115.65],
+    [24.75, 116.45],
+    [24.15, 116.85],
+    [23.62, 117.08],
+  ],
+];
+
 const OFFLINE_RIVERS: { name: string; pts: [number, number][] }[] = [
   {
     name: 'Yangtze',
@@ -196,26 +239,93 @@ const OFFLINE_RIVERS: { name: string; pts: [number, number][] }[] = [
     ],
   },
   {
-    name: 'Pearl',
+    name: 'West River (Xijiang)',
     pts: [
       [24.5, 104.0],
       [23.9, 108.0],
-      [23.4, 111.3],
-      [23.1, 113.3],
-      [22.2, 113.5],
+      [23.48, 111.3],
+      [23.08, 112.46],
+      [23.16, 112.9],
+      [22.65, 113.15],
+      [22.18, 113.45],
+    ],
+  },
+  {
+    name: 'North River (Beijiang)',
+    pts: [
+      [25.15, 113.38],
+      [24.81, 113.6],
+      [24.22, 113.42],
+      [23.68, 113.08],
+      [23.16, 112.9],
+    ],
+  },
+  {
+    name: 'East River (Dongjiang)',
+    pts: [
+      [24.48, 115.25],
+      [23.74, 114.7],
+      [23.15, 114.4],
+      [23.06, 113.75],
+      [22.85, 113.55],
+    ],
+  },
+  {
+    name: 'Hanjiang',
+    pts: [
+      [24.65, 116.58],
+      [24.41, 116.56],
+      [23.66, 116.62],
+      [23.35, 116.72],
+    ],
+  },
+  {
+    name: 'Jianjiang',
+    pts: [
+      [22.35, 110.95],
+      [21.66, 110.75],
+      [21.38, 110.62],
+      [21.22, 110.72],
     ],
   },
 ];
 
-const REFERENCE_CITIES: { nameZh: string; nameEn: string; lat: number; lon: number }[] = [
-  { nameZh: '北京', nameEn: 'Beijing', lat: 39.9, lon: 116.4 },
-  { nameZh: '上海', nameEn: 'Shanghai', lat: 31.2, lon: 121.5 },
-  { nameZh: '武汉', nameEn: 'Wuhan', lat: 30.6, lon: 114.3 },
-  { nameZh: '南昌', nameEn: 'Nanchang', lat: 28.68, lon: 115.86 },
-  { nameZh: '成都', nameEn: 'Chengdu', lat: 30.6, lon: 104.1 },
-  { nameZh: '广州', nameEn: 'Guangzhou', lat: 23.1, lon: 113.3 },
-  { nameZh: '拉萨', nameEn: 'Lhasa', lat: 29.6, lon: 91.1 },
-  { nameZh: '乌鲁木齐', nameEn: 'Urumqi', lat: 43.8, lon: 87.6 },
+const REFERENCE_CITIES: {
+  nameZh: string;
+  nameEn: string;
+  lat: number;
+  lon: number;
+  tier: 1 | 2;
+}[] = [
+  { nameZh: '北京', nameEn: 'Beijing', lat: 39.9, lon: 116.4, tier: 1 },
+  { nameZh: '上海', nameEn: 'Shanghai', lat: 31.2, lon: 121.5, tier: 1 },
+  { nameZh: '武汉', nameEn: 'Wuhan', lat: 30.6, lon: 114.3, tier: 1 },
+  { nameZh: '南昌', nameEn: 'Nanchang', lat: 28.68, lon: 115.86, tier: 1 },
+  { nameZh: '成都', nameEn: 'Chengdu', lat: 30.6, lon: 104.1, tier: 1 },
+  { nameZh: '拉萨', nameEn: 'Lhasa', lat: 29.6, lon: 91.1, tier: 1 },
+  { nameZh: '乌鲁木齐', nameEn: 'Urumqi', lat: 43.8, lon: 87.6, tier: 1 },
+  // All 21 Guangdong Prefecture-Level Cities (Guangzhou & Shenzhen prioritized Tier 1)
+  { nameZh: '广州', nameEn: 'Guangzhou', lat: 23.13, lon: 113.26, tier: 1 },
+  { nameZh: '深圳', nameEn: 'Shenzhen', lat: 22.54, lon: 114.06, tier: 1 },
+  { nameZh: '韶关', nameEn: 'Shaoguan', lat: 24.81, lon: 113.6, tier: 2 },
+  { nameZh: '湛江', nameEn: 'Zhanjiang', lat: 21.27, lon: 110.36, tier: 2 },
+  { nameZh: '汕头', nameEn: 'Shantou', lat: 23.35, lon: 116.68, tier: 2 },
+  { nameZh: '梅州', nameEn: 'Meizhou', lat: 24.29, lon: 116.12, tier: 2 },
+  { nameZh: '肇庆', nameEn: 'Zhaoqing', lat: 23.05, lon: 112.46, tier: 2 },
+  { nameZh: '阳江', nameEn: 'Yangjiang', lat: 21.86, lon: 111.98, tier: 2 },
+  { nameZh: '惠州', nameEn: 'Huizhou', lat: 23.11, lon: 114.42, tier: 2 },
+  { nameZh: '茂名', nameEn: 'Maoming', lat: 21.66, lon: 110.93, tier: 2 },
+  { nameZh: '河源', nameEn: 'Heyuan', lat: 23.74, lon: 114.7, tier: 2 },
+  { nameZh: '清远', nameEn: 'Qingyuan', lat: 23.68, lon: 113.06, tier: 2 },
+  { nameZh: '汕尾', nameEn: 'Shanwei', lat: 22.79, lon: 115.37, tier: 2 },
+  { nameZh: '珠海', nameEn: 'Zhuhai', lat: 22.27, lon: 113.58, tier: 2 },
+  { nameZh: '佛山', nameEn: 'Foshan', lat: 23.02, lon: 113.12, tier: 2 },
+  { nameZh: '东莞', nameEn: 'Dongguan', lat: 23.02, lon: 113.75, tier: 2 },
+  { nameZh: '江门', nameEn: 'Jiangmen', lat: 22.58, lon: 113.08, tier: 2 },
+  { nameZh: '中山', nameEn: 'Zhongshan', lat: 22.52, lon: 113.39, tier: 2 },
+  { nameZh: '云浮', nameEn: 'Yunfu', lat: 22.92, lon: 112.04, tier: 2 },
+  { nameZh: '潮州', nameEn: 'Chaozhou', lat: 23.66, lon: 116.62, tier: 2 },
+  { nameZh: '揭阳', nameEn: 'Jieyang', lat: 23.55, lon: 116.37, tier: 2 },
 ];
 
 function renderWarpedRaster(
@@ -963,6 +1073,7 @@ export default function ForecastMapCanvas({
 
   const mercatorScalarField = useMemo(() => {
     if (!report || !reg || cells.length < 2 || !smoothField) return null;
+    const dense = cells.length > 80;
     return buildRegionalScalarField({
       report,
       layer: activeLayer,
@@ -971,8 +1082,8 @@ export default function ForecastMapCanvas({
       compareReport,
       compareAlignMode,
       isDelta: isDeltaActive,
-      rows: 64,
-      cols: 84,
+      rows: dense ? 96 : 64,
+      cols: dense ? 120 : 84,
       latDistribution: 'mercator',
     });
   }, [
@@ -1030,6 +1141,7 @@ export default function ForecastMapCanvas({
 
   const isoContours = useMemo(() => {
     if (!report || !reg || cells.length < 2 || !showContours) return [];
+    const dense = cells.length > 80;
     const field = buildRegionalScalarField({
       report,
       layer: activeLayer,
@@ -1038,8 +1150,8 @@ export default function ForecastMapCanvas({
       compareReport,
       compareAlignMode,
       isDelta: isDeltaActive,
-      rows: 36,
-      cols: 48,
+      rows: dense ? 54 : 36,
+      cols: dense ? 68 : 48,
       latDistribution: 'linear',
     });
     if (!field) return [];
@@ -1196,31 +1308,55 @@ export default function ForecastMapCanvas({
               className="wf-vector-river"
             />
           ))}
+          {PROVINCE_BORDERS.map((border, bIdx) => (
+            <polyline
+              key={`pborder-${bIdx}`}
+              points={border.map(([la, lo]) => project(la, lo).join(',')).join(' ')}
+              className="wf-vector-border"
+            />
+          ))}
         </g>
 
-        {/* Subtle Geographic Reference Cities */}
-        <g pointerEvents="none" opacity={basemap === 'vector' ? 0.88 : 0.72}>
-          {REFERENCE_CITIES.map((city) => {
-            const [cx, cy] = project(city.lat, city.lon);
-            if (cx < 12 || cx > size.width - 12 || cy < 12 || cy > size.height - 12) return null;
-            return (
-              <g key={city.nameEn} transform={`translate(${cx}, ${cy})`}>
-                <circle r={2.3} fill="#94a3b8" stroke="rgba(2, 6, 23, 0.85)" strokeWidth={1} />
-                <text
-                  x={5}
-                  y={3}
-                  fontSize={10}
-                  fontWeight={600}
-                  fill={theme === 'light' ? '#334155' : '#cbd5e1'}
-                  stroke={theme === 'light' ? 'rgba(248, 250, 252, 0.85)' : 'rgba(2, 6, 23, 0.85)'}
-                  strokeWidth={2.5}
-                  style={{ paintOrder: 'stroke' }}
-                >
-                  {en ? city.nameEn : city.nameZh}
-                </text>
-              </g>
-            );
-          })}
+        {/* Subtle Geographic Reference Cities with Screen-Space Collision Culling */}
+        <g
+          pointerEvents="none"
+          opacity={basemap === 'vector' ? 0.9 : 0.76}
+          data-testid="map-ref-cities"
+        >
+          {(() => {
+            const placed: { x: number; y: number }[] = [];
+            return REFERENCE_CITIES.map((city) => {
+              if (city.tier === 2 && viewport.zoom < 5.0) return null;
+              const [cx, cy] = project(city.lat, city.lon);
+              if (cx < 14 || cx > size.width - 28 || cy < 14 || cy > size.height - 20) return null;
+              if (placed.some((p) => Math.abs(p.x - cx) < 42 && Math.abs(p.y - cy) < 15)) {
+                return null;
+              }
+              placed.push({ x: cx, y: cy });
+              return (
+                <g key={city.nameEn} transform={`translate(${cx}, ${cy})`}>
+                  <circle
+                    r={city.tier === 1 ? 2.6 : 1.9}
+                    fill={city.tier === 1 ? '#e2e8f0' : '#94a3b8'}
+                    stroke="rgba(2, 6, 23, 0.85)"
+                    strokeWidth={1}
+                  />
+                  <text
+                    x={5}
+                    y={3}
+                    fontSize={city.tier === 1 ? 10.5 : 9.5}
+                    fontWeight={city.tier === 1 ? 700 : 500}
+                    fill={theme === 'light' ? '#1e293b' : '#e2e8f0'}
+                    stroke={theme === 'light' ? 'rgba(248, 250, 252, 0.9)' : 'rgba(2, 6, 23, 0.88)'}
+                    strokeWidth={2.6}
+                    style={{ paintOrder: 'stroke' }}
+                  >
+                    {en ? city.nameEn : city.nameZh}
+                  </text>
+                </g>
+              );
+            });
+          })()}
         </g>
 
         {/* Draft Target Geometry Preview */}
@@ -1383,10 +1519,20 @@ export default function ForecastMapCanvas({
                         : isUpstream
                           ? '#38bdf8'
                           : smoothRasterActive
-                            ? 'rgba(148, 163, 184, 0.22)'
+                            ? cells.length > 100
+                              ? 'rgba(148, 163, 184, 0.09)'
+                              : 'rgba(148, 163, 184, 0.22)'
                             : 'rgba(15, 23, 42, 0.55)'
                   }
-                  strokeWidth={isSelected ? 2.6 : isUpstream || isDownstream ? 1.8 : 0.8}
+                  strokeWidth={
+                    isSelected
+                      ? 2.6
+                      : isUpstream || isDownstream
+                        ? 1.8
+                        : smoothRasterActive && cells.length > 100
+                          ? 0.45
+                          : 0.8
+                  }
                 />
                 {rw >= 34 &&
                   rh >= 24 &&
@@ -1455,7 +1601,7 @@ export default function ForecastMapCanvas({
         {/* Reported Watershed Boundary */}
         {repPolyPoints && <polygon points={repPolyPoints} className="wf-report-poly" />}
 
-        {/* CoLM-Hydro D8 Channel Flow Network Overlay */}
+        {/* CoLM GridRiverLakeFlow Channel Network Overlay */}
         {flowEdges.map((edge, idx) => {
           const [x1, y1] = project(edge.from.lat, edge.from.lon);
           const [x2, y2] = project(edge.to.lat, edge.to.lon);
@@ -1485,8 +1631,33 @@ export default function ForecastMapCanvas({
           );
         })}
 
-        {/* Catchment Outlet & Hotspot Markers */}
+        {/* Catchment Multi-Outlet & Hotspot Markers */}
+        {reg?.hydro_coupled && (reg.outlets?.length ?? 0) > 0 && (
+          <g data-testid="map-outlet-pins" pointerEvents="none">
+            {reg.outlets!.slice(0, 8).map((o) => {
+              const [ox, oy] = project(o.lat, o.lon);
+              if (ox < -20 || ox > size.width + 20 || oy < -20 || oy > size.height + 20) {
+                return null;
+              }
+              const flooded = o.peak_flood_depth_m >= 0.3;
+              return (
+                <g key={`mo-${o.rank}-${o.iy}-${o.ix}`} transform={`translate(${ox}, ${oy})`}>
+                  <circle
+                    r={o.rank === 1 ? 8 : 6.2}
+                    fill={flooded ? 'rgba(249, 115, 22, 0.28)' : 'rgba(14, 165, 233, 0.25)'}
+                    stroke={flooded ? '#fb923c' : '#38bdf8'}
+                    strokeWidth={o.rank === 1 ? 2.1 : 1.5}
+                  />
+                  <text x={9} y={3.5} className="wf-marker-tag wf-outlet-tag">
+                    🌊 O{o.rank} {o.peak_discharge_m3s.toFixed(0)} m³/s
+                  </text>
+                </g>
+              );
+            })}
+          </g>
+        )}
         {reg?.hydro_coupled &&
+          !(reg.outlets && reg.outlets.length > 0) &&
           reg.outlet_lat != null &&
           reg.outlet_lon != null &&
           (() => {

@@ -955,6 +955,8 @@ struct StartForecastJobRequest {
     polygon: Option<Vec<[f64; 2]>>,
     landtype: Option<i32>,
     init_mode: Option<String>,
+    #[serde(default)]
+    restart_path: Option<String>,
     physics_json: Option<String>,
 }
 
@@ -976,6 +978,7 @@ impl From<&forecast_store::ForecastScheduleJobSpec> for StartForecastJobRequest 
             polygon: spec.polygon.clone(),
             landtype: spec.landtype,
             init_mode: spec.init_mode.clone(),
+            restart_path: None,
             physics_json: spec.physics_json.clone(),
         }
     }
@@ -1167,6 +1170,17 @@ fn start_forecast_job_with_kind(
                 cmd.arg("--init-mode").arg(init_mode.trim());
             }
         }
+        let init_trimmed = req.init_mode.as_deref().map(str::trim).unwrap_or("");
+        let explicit_rst = req
+            .restart_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(rst) = explicit_rst {
+            cmd.arg("--restart-path").arg(rst);
+        } else if init_trimmed == "warm_restart" {
+            cmd.arg("--restart-path").arg(&state.runs_dir);
+        }
         if let Some(ref phys) = req.physics_json {
             if !phys.trim().is_empty() {
                 cmd.arg("--physics-json").arg(phys.trim());
@@ -1199,6 +1213,7 @@ fn start_forecast_job_with_kind(
     }
 
     let worker_job_id = job_id.clone();
+    let worker_work_dir = run_work_dir.clone();
     let params_json = serde_json::to_value(&req).unwrap_or(Value::Null);
     std::thread::Builder::new()
         .name("colm-forecast-job".into())
@@ -1208,6 +1223,7 @@ fn start_forecast_job_with_kind(
                 &mut child,
                 &hub,
                 &state.runs_dir,
+                &worker_work_dir,
                 params_json,
             );
         })?;
@@ -1220,6 +1236,7 @@ fn execute_child_job(
     child: &mut Child,
     hub: &Arc<JobHub>,
     runs_dir: &Path,
+    run_work_dir: &Path,
     params_json: Value,
 ) {
     let stdout = child.stdout.take();
@@ -1307,6 +1324,12 @@ fn execute_child_job(
                     )
                     .ok();
                     if let Some(ref rec) = saved {
+                        let snap_src = run_work_dir.join("t0_state_snapshot.json");
+                        if snap_src.is_file() {
+                            let snap_dir = runs_dir.join(&rec.summary.id);
+                            let _ = std::fs::create_dir_all(&snap_dir);
+                            let _ = std::fs::copy(&snap_src, snap_dir.join("t0_state_snapshot.json"));
+                        }
                         let _ = forecast_store::evaluate_and_record_alert(
                             runs_dir,
                             &rec.summary,

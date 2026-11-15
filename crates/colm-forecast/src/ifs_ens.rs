@@ -15,8 +15,8 @@ use crate::region::{RegionalGridSpec, RegionalHourlyGrid};
 const ENSEMBLE_VARIABLES: &str = concat!(
     "temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,wind_direction_10m,",
     "shortwave_radiation,cloud_cover,soil_temperature_0_to_7cm,",
-    "soil_temperature_7_to_28cm,soil_temperature_28_to_100cm,",
-    "soil_moisture_0_to_7cm,soil_moisture_7_to_28cm,soil_moisture_28_to_100cm,snow_depth"
+    "soil_temperature_7_to_28cm,soil_temperature_28_to_100cm,soil_temperature_100_to_255cm,",
+    "soil_moisture_0_to_7cm,soil_moisture_7_to_28cm,soil_moisture_28_to_100cm,soil_moisture_100_to_255cm,snow_depth"
 );
 
 fn round1(v: f64) -> f64 {
@@ -56,9 +56,11 @@ struct ParsedEnsLocation {
     soil_t0_7: Vec<Vec<Option<f64>>>,
     soil_t7_28: Vec<Vec<Option<f64>>>,
     soil_t28_100: Vec<Vec<Option<f64>>>,
+    soil_t100_289: Vec<Vec<Option<f64>>>,
     soil_m0_7: Vec<Vec<Option<f64>>>,
     soil_m7_28: Vec<Vec<Option<f64>>>,
     soil_m28_100: Vec<Vec<Option<f64>>>,
+    soil_m100_289: Vec<Vec<Option<f64>>>,
     snow_depth: Vec<Vec<Option<f64>>>,
 }
 
@@ -148,9 +150,11 @@ fn parse_location_object(obj: &Value) -> Result<ParsedEnsLocation> {
         soil_t0_7: extract_member_arrays(hourly, "soil_temperature_0_to_7cm", len),
         soil_t7_28: extract_member_arrays(hourly, "soil_temperature_7_to_28cm", len),
         soil_t28_100: extract_member_arrays(hourly, "soil_temperature_28_to_100cm", len),
+        soil_t100_289: extract_member_arrays(hourly, "soil_temperature_100_to_255cm", len),
         soil_m0_7: extract_member_arrays(hourly, "soil_moisture_0_to_7cm", len),
         soil_m7_28: extract_member_arrays(hourly, "soil_moisture_7_to_28cm", len),
         soil_m28_100: extract_member_arrays(hourly, "soil_moisture_28_to_100cm", len),
+        soil_m100_289: extract_member_arrays(hourly, "soil_moisture_100_to_255cm", len),
         snow_depth: extract_member_arrays(hourly, "snow_depth", len),
     })
 }
@@ -400,12 +404,16 @@ fn finalize_location(
             .push(member_mean_at(&loc.soil_t7_28, t));
         out.soil_temperature_28_to_100cm
             .push(member_mean_at(&loc.soil_t28_100, t));
+        out.soil_temperature_100_to_289cm
+            .push(member_mean_at(&loc.soil_t100_289, t));
         out.soil_moisture_0_to_7cm
             .push(member_mean_at(&loc.soil_m0_7, t));
         out.soil_moisture_7_to_28cm
             .push(member_mean_at(&loc.soil_m7_28, t));
         out.soil_moisture_28_to_100cm
             .push(member_mean_at(&loc.soil_m28_100, t));
+        out.soil_moisture_100_to_289cm
+            .push(member_mean_at(&loc.soil_m100_289, t));
         out.snow_depth
             .push(member_mean_at(&loc.snow_depth, t).map(|v| v.max(0.0)));
     }
@@ -491,6 +499,14 @@ fn build_ensemble_url(
     )
 }
 
+fn build_ens_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(8)))
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .build()
+        .into()
+}
+
 /// Fetch single-point 51-member ECMWF IFS-ENS forecast via Open-Meteo Ensemble API (key-free).
 pub fn fetch_ecmwf_ifs_ens(
     lat: f64,
@@ -504,7 +520,9 @@ pub fn fetch_ecmwf_ifs_ens(
         past_days,
         forecast_days,
     );
-    let resp_str = ureq::get(&url)
+    let agent = build_ens_agent();
+    let resp_str = agent
+        .get(&url)
         .call()
         .context("Failed to connect to Open-Meteo ECMWF IFS-ENS API")?
         .body_mut()
@@ -524,6 +542,7 @@ pub fn fetch_ecmwf_ifs_ens_grid(
     let mut all_raw = Vec::with_capacity(active.len());
     // Each ensemble location returns ~700 arrays, so batch conservatively to keep payload bounded.
     const BATCH_LIMIT: usize = 4;
+    let agent = build_ens_agent();
 
     for chunk in active.chunks(BATCH_LIMIT) {
         let lats_csv: String = chunk
@@ -537,7 +556,8 @@ pub fn fetch_ecmwf_ifs_ens_grid(
             .collect::<Vec<_>>()
             .join(",");
         let url = build_ensemble_url(&lats_csv, &lons_csv, past_days, forecast_days);
-        let resp_str = ureq::get(&url)
+        let resp_str = agent
+            .get(&url)
             .call()
             .context("Failed to connect to Open-Meteo ECMWF IFS-ENS batch API")?
             .body_mut()

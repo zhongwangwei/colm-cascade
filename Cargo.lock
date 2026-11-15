@@ -292,8 +292,10 @@ version = "0.3.0-beta.8"
 dependencies = [
  "anyhow",
  "colm-case",
+ "colm-core",
  "colm-forcing",
  "colm-namelist",
+ "colm-runtime",
  "grib",
  "netcdf",
  "serde",

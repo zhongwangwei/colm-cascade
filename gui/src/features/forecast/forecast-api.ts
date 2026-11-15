@@ -258,6 +258,7 @@ export async function executeForecastSimulation(
     polygon,
     landtype: config.landtype ?? 10,
     initMode: config.initMode,
+    restartPath: config.restartPath?.trim() || undefined,
     physicsJson: physicsOverrides ? JSON.stringify(physicsOverrides) : undefined,
   };
 
@@ -648,7 +649,7 @@ function toSavedRun(rec: ForecastPersistedRecord): SavedForecastRun {
     typeof params.modelName === 'string' && params.modelName
       ? params.modelName
       : rec.report.summary.hydro_coupled
-        ? 'CoLM-Hydro Coupled'
+        ? 'CoLM GridRiverLakeFlow'
         : 'CoLM-rs Land Surface';
 
   return {

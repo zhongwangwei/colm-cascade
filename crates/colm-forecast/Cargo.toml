@@ -10,8 +10,10 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 colm-case = { path = "../colm-case" }
+colm-core = { path = "../colm-core" }
 colm-forcing = { path = "../colm-forcing" }
 colm-namelist = { path = "../colm-namelist" }
+colm-runtime = { path = "../colm-runtime" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ureq = { version = "3", features = ["json"] }

@@ -51,6 +51,7 @@ export type ForecastSeries = {
   soil_layer_depths_cm?: number[];
   soil_moisture_layers_m3m3?: number[][];
   soil_temp_layers_c?: number[][];
+  flood_depth_m?: number[];
 };
 
 export type HazardAssessment = {
@@ -160,6 +161,59 @@ export type RegionalCellSeries = {
   soil_layer_depths_cm?: number[];
   soil_moisture_layers_m3m3?: number[][];
   soil_temp_layers_c?: number[][];
+  flood_depth_m?: number[];
+};
+
+export type ForecastInitDiagnostics = {
+  init_mode: string;
+  source_kind: string;
+  matched_warm_cells: number;
+  total_active_cells: number;
+  assimilated_4layer_soil: boolean;
+  assimilated_snowpack: boolean;
+  hydrated_hydraulic_equilibrium: boolean;
+  heterogeneous_soil_classes: string[];
+  warm_snapshot_path?: string | null;
+};
+
+export type SubHazardAssessment = {
+  id: string;
+  title: string;
+  score: number;
+  level: string;
+  peak_time?: string | null;
+  hotspot_cell_id?: string | null;
+  physical_metric_label: string;
+  physical_metric_value: number;
+  summary: string;
+};
+
+export type DisasterChainSummary = {
+  init_diagnostics: ForecastInitDiagnostics;
+  sub_hazards: SubHazardAssessment[];
+  coupled_cascades: string[];
+  multi_outlet_count: number;
+  domain_peak_outflow_m3s: number;
+  max_inundation_depth_m: number;
+  min_wetting_fos: number;
+  min_paw_fraction: number;
+};
+
+export type RiverOutletSummary = {
+  rank: number;
+  cell_idx: number;
+  iy: number;
+  ix: number;
+  lat: number;
+  lon: number;
+  basin_name: string;
+  drainage_area_km2: number;
+  peak_discharge_m3s: number;
+  peak_time_idx: number;
+  bankfull_discharge_m3s: number;
+  peak_stage_ratio: number;
+  peak_flood_depth_m: number;
+  discharge_m3s?: number[];
 };
 
 export type RegionalCellSummary = {
@@ -186,6 +240,12 @@ export type RegionalCellSummary = {
   slope_fos_min?: number;
   flow_to_iy?: number | null;
   flow_to_ix?: number | null;
+  peak_flood_depth_m?: number;
+  peak_stage_ratio?: number;
+  flash_flood_score?: number;
+  urban_waterlogging_score?: number;
+  paw_fraction_min?: number;
+  soil_class?: string;
   ensemble_precip_p10_mm?: number | null;
   ensemble_precip_p50_mm?: number | null;
   ensemble_precip_p90_mm?: number | null;
@@ -217,6 +277,9 @@ export type RegionalSummary = {
   polygon?: [number, number][];
   max_prob_24h_ge25_pct?: number | null;
   max_prob_24h_ge50_pct?: number | null;
+  outlets?: RiverOutletSummary[];
+  domain_total_outflow_m3s?: number[];
+  max_inundation_depth_m?: number;
   cells: RegionalCellSummary[];
 };
 
@@ -235,6 +298,7 @@ export type ForecastReport = {
   risk_windows: RiskWindow[];
   series: ForecastSeries;
   regional?: RegionalSummary | null;
+  disaster_chain?: DisasterChainSummary | null;
 };
 
 export type ForecastModelOption = {
@@ -285,6 +349,11 @@ export type SitePreset = {
   defaultBbox: [number, number, number, number];
   defaultPolygon: [number, number][];
   defaultLandtype: number;
+  defaultSpatialMode?: SpatialMode;
+  defaultSourceId?: string;
+  defaultGridStepDeg?: string;
+  defaultForecastDays?: ForecastHorizonDays;
+  defaultModelKey?: string;
   focusZh: string;
   focusEn: string;
 };
@@ -563,6 +632,86 @@ export const SITE_PRESETS: SitePreset[] = [
     focusZh: '高频 0℃ 穿越与浅层冻融滞水',
     focusEn: 'Frequent 0°C freeze-thaw & alpine snowmelt',
   },
+  {
+    id: 'gd-025',
+    name: 'Guangdong-0.25°',
+    labelZh: '广东省全域 0.25° 珠江多口门洪涝滑坡链示范域',
+    labelEn: 'Guangdong 0.25° Pearl River Multi-Hazard Benchmark',
+    regionZh: '华南热带/亚热带海陆边界与粤北南岭山地-珠三角低洼平原 (~369 陆面格点)',
+    regionEn: 'Greater Guangdong Ocean-Masked Land Domain (~369 0.25° cells)',
+    latitude: 23.13,
+    longitude: 113.26,
+    defaultBbox: [20.1, 109.1, 26.0, 117.35],
+    defaultPolygon: [
+      [20.23, 109.92],
+      [20.42, 109.78],
+      [20.78, 109.72],
+      [21.18, 109.72],
+      [21.48, 109.48],
+      [21.82, 109.18],
+      [22.25, 109.1],
+      [22.7, 109.32],
+      [23.15, 109.58],
+      [23.58, 109.92],
+      [23.95, 110.38],
+      [24.38, 110.82],
+      [24.8, 111.18],
+      [25.18, 111.55],
+      [25.52, 111.95],
+      [25.82, 112.42],
+      [25.92, 112.95],
+      [25.95, 113.5],
+      [25.88, 114.05],
+      [25.72, 114.58],
+      [25.55, 115.05],
+      [25.35, 115.48],
+      [25.18, 115.92],
+      [24.98, 116.38],
+      [24.75, 116.8],
+      [24.42, 117.12],
+      [24.02, 117.28],
+      [23.62, 117.15],
+      [23.45, 117.02],
+      [23.25, 116.82],
+      [23.05, 116.6],
+      [22.92, 116.28],
+      [22.88, 115.92],
+      [22.78, 115.62],
+      [22.74, 115.32],
+      [22.82, 114.95],
+      [22.65, 114.68],
+      [22.58, 114.42],
+      [22.54, 114.12],
+      [22.52, 113.88],
+      [22.72, 113.65],
+      [22.45, 113.52],
+      [22.18, 113.48],
+      [22.05, 113.18],
+      [21.92, 112.92],
+      [21.82, 112.52],
+      [21.75, 112.18],
+      [21.62, 111.82],
+      [21.52, 111.42],
+      [21.45, 111.08],
+      [21.35, 110.75],
+      [21.25, 110.42],
+      [21.02, 110.38],
+      [20.78, 110.42],
+      [20.52, 110.35],
+      [20.28, 110.18],
+      [20.22, 110.05],
+      [20.21, 109.98],
+    ],
+    defaultLandtype: 2,
+    defaultSpatialMode: 'watershed',
+    defaultSourceId: 'ecmwf_ifs_official',
+    defaultGridStepDeg: '0.25',
+    defaultForecastDays: 3,
+    defaultModelKey: 'coupled-watershed-future',
+    focusZh: '强台风暴雨·珠江/韩江/鉴江多口门洪泛·南岭湿润锋滑坡链全流程诊断',
+    focusEn:
+      'Guangdong 0.25° typhoon flood inundation, multi-estuary routing & Nanling slope FoS chain',
+  },
 ];
 
 export const DEFAULT_FORECAST_CONFIG: ForecastConfigState = {
@@ -671,17 +820,25 @@ export function buildForecastModelCatalog(
     key: 'coupled-watershed-future',
     id: 'coupled-watershed-future',
     revision: 1,
-    name: 'CoLM-Hydro 二维网格汇流-滑坡耦合版',
-    badgeZh: 'D8 汇流 + 边坡稳定',
-    badgeEn: '2D Routing + FoS · Ready',
+    name: 'CoLM GridRiverLakeFlow 原生河湖流-滑坡耦合版',
+    badgeZh: 'GridRiverLakeFlow + FoS',
+    badgeEn: 'GridRiverLakeFlow + FoS · Ready',
     kind: 'coupled',
     enabled: true,
     summaryZh:
-      '耦合 DEM Priority-Flood + D8 流域汇流、Muskingum-Cunge 河道演进与分布式无限边坡安全系数（FoS）求解，联合纯 Rust CoLM-rs 输出河道洪峰与斜坡失稳风险。',
+      '直接调用 CoLM-rs 原生网格河湖流内核（GridRiverLakeFlow：1D 浅水 HLL 黎曼通量、Manning 动量与 10 层漫滩曲线），并同步求解分布式无限边坡安全系数（FoS）。',
     summaryEn:
-      'Coupled Priority-Flood D8 catchment routing, Muskingum-Cunge channel propagation, and distributed infinite-slope Safety Factor (FoS) over live CoLM-rs runoff & soil wetness.',
-    capabilitiesZh: ['D8 + MC 流域汇流', '分布式边坡安全系数 FoS', '控制断面洪峰过程线'],
-    capabilitiesEn: ['D8 + MC Basin Routing', 'Distributed Slope FoS', 'Outlet Hydrograph'],
+      'Native CoLM-rs GridRiverLakeFlow (MOD_Grid_RiverLakeFlow.F90 Rust port: 1D shallow-water HLL Riemann flux & 10-layer floodplain curve) plus distributed infinite-slope Safety Factor (FoS).',
+    capabilitiesZh: [
+      '原生 GridRiverLakeFlow 河湖流',
+      '分布式边坡安全系数 FoS',
+      '多出口洪峰与漫滩过程线',
+    ],
+    capabilitiesEn: [
+      'Native GridRiverLakeFlow',
+      'Distributed Slope FoS',
+      'Multi-Outlet Hydrograph',
+    ],
     paramOverrideCount: 0,
     fingerprint: 'hydro-v1',
     sites: [],
@@ -875,9 +1032,11 @@ export function pointInPolygonLatLon(lat: number, lon: number, poly: [number, nu
   return inside;
 }
 
+export const FORECAST_HARD_MAX_CELLS = 1024;
+
 function buildGridAxis(minV: number, maxV: number, step: number): number[] {
   const span = Math.max(0, maxV - minV);
-  const count = Math.min(32, Math.max(1, Math.floor(span / step) + 1));
+  const count = Math.min(64, Math.max(1, Math.floor(span / step) + 1));
   if (count === 1) return [Number((0.5 * (minV + maxV)).toFixed(4))];
   const actual = span / (count - 1);
   return Array.from({ length: count }, (_, i) => Number((minV + i * actual).toFixed(4)));
@@ -904,12 +1063,15 @@ export function computeRegionalGridAxes(
   if (![s, w, n, e].every(Number.isFinite) || s >= n || w >= e) return null;
   let step =
     Number.isFinite(requestedStepDeg) && requestedStepDeg >= 0.05 ? requestedStepDeg : 0.25;
-  while ((Math.floor((n - s) / step) + 1) * (Math.floor((e - w) / step) + 1) > 64) {
+  while (
+    (Math.floor((n - s) / step) + 1) * (Math.floor((e - w) / step) + 1) >
+    FORECAST_HARD_MAX_CELLS
+  ) {
     step *= 1.5;
   }
   let lats = buildGridAxis(s, n, step);
   let lons = buildGridAxis(w, e, step);
-  while (lats.length * lons.length > 64) {
+  while (lats.length * lons.length > FORECAST_HARD_MAX_CELLS) {
     step *= 1.5;
     lats = buildGridAxis(s, n, step);
     lons = buildGridAxis(w, e, step);
@@ -1374,7 +1536,7 @@ export function parseImportedForecastReport(rawText: string, en = false): SavedF
     typeof obj.modelName === 'string' && obj.modelName.trim()
       ? obj.modelName
       : report.summary.hydro_coupled
-        ? 'CoLM-Hydro'
+        ? 'CoLM GridRiverLakeFlow'
         : report.summary.colm_executed
           ? 'CoLM-rs'
           : report.source_label || report.source_id;
@@ -1529,6 +1691,12 @@ export function formatRegionalCellsCsv(report: ForecastReport): string | null {
     'slope_fos_min',
     'flow_to_iy',
     'flow_to_ix',
+    'peak_flood_depth_m',
+    'peak_stage_ratio',
+    'flash_flood_score',
+    'urban_waterlogging_score',
+    'paw_fraction_min',
+    'soil_class',
     ...(hasEns
       ? [
           'ensemble_precip_p10_mm',
@@ -1566,6 +1734,12 @@ export function formatRegionalCellsCsv(report: ForecastReport): string | null {
         c.slope_fos_min != null ? c.slope_fos_min.toFixed(3) : '',
         c.flow_to_iy != null ? String(c.flow_to_iy) : '',
         c.flow_to_ix != null ? String(c.flow_to_ix) : '',
+        c.peak_flood_depth_m != null ? c.peak_flood_depth_m.toFixed(3) : '',
+        c.peak_stage_ratio != null ? c.peak_stage_ratio.toFixed(3) : '',
+        c.flash_flood_score != null ? c.flash_flood_score.toFixed(1) : '',
+        c.urban_waterlogging_score != null ? c.urban_waterlogging_score.toFixed(1) : '',
+        c.paw_fraction_min != null ? c.paw_fraction_min.toFixed(3) : '',
+        c.soil_class ?? '',
         ...(hasEns
           ? [
               c.ensemble_precip_p10_mm != null ? c.ensemble_precip_p10_mm.toFixed(1) : '',
@@ -1708,6 +1882,35 @@ export function formatBriefingMarkdown(
           (c, i) =>
             `- #${i + 1} (${c.lat.toFixed(3)}°N, ${c.lon.toFixed(3)}°E)：风险指数 ${c.overall_score}/100 [${severityLabel(c.overall_level, false)}]，总降水 ${c.forecast_precip_total_mm.toFixed(1)} mm，CoLM 径流 ${c.colm_runoff_total_mm.toFixed(1)} mm，饱和度 ${c.soil_sat_peak_pct.toFixed(1)}%`,
         ),
+      );
+    }
+  }
+  if (report.disaster_chain) {
+    const dc = report.disaster_chain;
+    const init = dc.init_diagnostics;
+    if (en) {
+      lines.push(
+        '',
+        '## Full-Chain T0 Initialization & 6-Sub-Hazard Chain',
+        `- **T0 Init**: mode=${init.init_mode}, source=${init.source_kind}, warm_matched=${init.matched_warm_cells}/${init.total_active_cells}, 4L_soil=${init.assimilated_4layer_soil}, hydraulic_eq=${init.hydrated_hydraulic_equilibrium}`,
+        `- **Outlets / Peak Inundation / Min FoS / Min PAW**: ${dc.multi_outlet_count} outlets, peak Q=${dc.domain_peak_outflow_m3s.toFixed(1)} m³/s, max flood depth=${dc.max_inundation_depth_m.toFixed(2)} m, min wetting FoS=${dc.min_wetting_fos.toFixed(2)}, min PAW=${dc.min_paw_fraction.toFixed(2)}`,
+        ...dc.sub_hazards.map(
+          (sh) =>
+            `- **${sh.title}** [${severityLabel(sh.level as RiskLevel, true)} · score ${sh.score.toFixed(1)}]: ${sh.summary}`,
+        ),
+        ...dc.coupled_cascades.map((c) => `- **Cascade**: ${c}`),
+      );
+    } else {
+      lines.push(
+        '',
+        '## 全链条 T0 初值与六亚型致灾链诊断',
+        `- **T0 初值溯源**：模式=${init.init_mode}，数据源=${init.source_kind}，暖启动匹配=${init.matched_warm_cells}/${init.total_active_cells}，4层土壤同化=${init.assimilated_4layer_soil}，水力学平衡=${init.hydrated_hydraulic_equilibrium}`,
+        `- **多口门总出流 / 洪泛深度 / 湿润锋FoS / PAW**：${dc.multi_outlet_count} 口门，总峰流 ${dc.domain_peak_outflow_m3s.toFixed(1)} m³/s，最大洪泛水深 ${dc.max_inundation_depth_m.toFixed(2)} m，最小湿润锋 FoS=${dc.min_wetting_fos.toFixed(2)}，最小 PAW=${dc.min_paw_fraction.toFixed(2)}`,
+        ...dc.sub_hazards.map(
+          (sh) =>
+            `- **${sh.title}** [${severityLabel(sh.level as RiskLevel, false)} · 指数 ${sh.score.toFixed(1)}]：${sh.summary}`,
+        ),
+        ...dc.coupled_cascades.map((c) => `- **级联耦合**：${c}`),
       );
     }
   }
@@ -1933,6 +2136,8 @@ export type RegionalMetricKey =
   | 'prob_24h_ge25_pct'
   | 'drainage_area_km2'
   | 'routed_discharge_peak_m3s'
+  | 'peak_flood_depth_m'
+  | 'flash_flood_score'
   | 'slope_fos_min';
 
 export function regionalCellMetricValue(
@@ -1958,14 +2163,18 @@ export function regionalCellMetricValue(
       return cell.drainage_area_km2 ?? 0;
     case 'routed_discharge_peak_m3s':
       return cell.routed_discharge_peak_m3s ?? 0;
+    case 'peak_flood_depth_m':
+      return cell.peak_flood_depth_m ?? 0;
+    case 'flash_flood_score':
+      return cell.flash_flood_score ?? 0;
     case 'slope_fos_min':
       return cell.slope_fos_min ?? 9.99;
   }
 }
 
 export function formatRegionalCellMetricText(val: number, metric: RegionalMetricKey): string {
-  if (metric === 'overall_score') return val.toFixed(0);
-  if (metric === 'slope_fos_min') return val.toFixed(2);
+  if (metric === 'overall_score' || metric === 'flash_flood_score') return val.toFixed(0);
+  if (metric === 'slope_fos_min' || metric === 'peak_flood_depth_m') return val.toFixed(2);
   if (metric === 'prob_24h_ge25_pct') return `${val.toFixed(0)}%`;
   if (metric === 'elevation_m') return `${Math.round(val)}m`;
   if (metric === 'drainage_area_km2')
@@ -2238,7 +2447,13 @@ export function regionalMetricOptions(
     ...(hasElevation ? (['elevation_m'] as RegionalMetricKey[]) : []),
     ...(hasProb ? (['prob_24h_ge25_pct'] as RegionalMetricKey[]) : []),
     ...(hydroCoupled
-      ? (['drainage_area_km2', 'routed_discharge_peak_m3s', 'slope_fos_min'] as RegionalMetricKey[])
+      ? ([
+          'drainage_area_km2',
+          'routed_discharge_peak_m3s',
+          'peak_flood_depth_m',
+          'flash_flood_score',
+          'slope_fos_min',
+        ] as RegionalMetricKey[])
       : []),
   ];
   return keys.map((id) => ({ id, label: regionalMetricLabel(id, en) }));
@@ -2259,7 +2474,7 @@ export function compareRegionalCells(
   return diff !== 0 ? diff : b.overall_score - a.overall_score;
 }
 
-/** Resolve active cell-to-downstream D8 flow network links with normalized discharge weight. */
+/** Resolve active cell-to-downstream river network links with normalized discharge weight. */
 export function regionalFlowEdges(cells: RegionalCellSummary[]): RegionalFlowEdge[] {
   if (!cells.length) return [];
   const byCoord = new Map<string, RegionalCellSummary>();
@@ -2301,6 +2516,10 @@ export function regionalMetricLabel(metric: RegionalMetricKey, en: boolean): str
       return en ? 'Drainage Area (km²)' : '汇水面积 (km²)';
     case 'routed_discharge_peak_m3s':
       return en ? 'Routed Q (m³/s)' : '汇流峰值流量 (m³/s)';
+    case 'peak_flood_depth_m':
+      return en ? 'Flood Depth (m)' : '洪泛水深 (m)';
+    case 'flash_flood_score':
+      return en ? 'Flash Flood' : '山洪指数';
     case 'slope_fos_min':
       return en ? 'Min Slope FoS' : '边坡安全系数 FoS';
   }
@@ -2442,7 +2661,17 @@ export function formatRegionalGeoJson(report: ForecastReport): string | null {
 // ── Windy Spatial-Temporal Workbench Helpers ──────────────────────────────────
 
 export type SpatialLayerId =
-  'risk' | 'precip' | 'runoff' | 'soil_sat' | 'discharge' | 'fos' | 'temp' | 'wind' | 'snow';
+  | 'risk'
+  | 'precip'
+  | 'runoff'
+  | 'soil_sat'
+  | 'discharge'
+  | 'inundation'
+  | 'flash_flood'
+  | 'fos'
+  | 'temp'
+  | 'wind'
+  | 'snow';
 
 export type SpatialValueMode = 'instant' | 'peak';
 
@@ -2462,11 +2691,26 @@ export const SPATIAL_LAYER_OPTIONS: SpatialLayerOption[] = [
   { id: 'soil_sat', labelZh: '土壤饱和', labelEn: 'Soil Sat', unit: '%', shortUnit: '%' },
   {
     id: 'discharge',
-    labelZh: 'D8 汇流 Q',
+    labelZh: '河湖流流量 Q',
     labelEn: 'Discharge',
     unit: 'm³/s',
     shortUnit: 'm³/s',
     requiresHydro: true,
+  },
+  {
+    id: 'inundation',
+    labelZh: '河道洪泛深',
+    labelEn: 'Flood Depth',
+    unit: 'm',
+    shortUnit: 'm',
+    requiresHydro: true,
+  },
+  {
+    id: 'flash_flood',
+    labelZh: '山洪/内涝指数',
+    labelEn: 'Flash Flood',
+    unit: 'score',
+    shortUnit: '',
   },
   {
     id: 'fos',
@@ -2655,6 +2899,10 @@ export function buildCellSpotSeries(
             fillFrom(layer, base.soil_temp_layers_c?.[lIdx]),
           )
         : base.soil_temp_layers_c,
+    flood_depth_m:
+      cs.flood_depth_m && cs.flood_depth_m.length > 0
+        ? fillFrom(cs.flood_depth_m, base.flood_depth_m)
+        : base.flood_depth_m,
   };
 }
 
@@ -2678,6 +2926,10 @@ export function regionalCellValueAtHour(
         return cell.soil_sat_peak_pct;
       case 'discharge':
         return cell.routed_discharge_peak_m3s ?? 0;
+      case 'inundation':
+        return cell.peak_flood_depth_m ?? 0;
+      case 'flash_flood':
+        return Math.max(cell.flash_flood_score ?? 0, cell.urban_waterlogging_score ?? 0);
       case 'fos':
         return cell.slope_fos_min ?? 3.5;
       case 'temp':
@@ -2708,6 +2960,13 @@ export function regionalCellValueAtHour(
       return sat;
     case 'discharge':
       return cs.routed_discharge_m3s?.[idx] ?? cell.routed_discharge_peak_m3s ?? 0;
+    case 'inundation':
+      return cs.flood_depth_m?.[idx] ?? cell.peak_flood_depth_m ?? 0;
+    case 'flash_flood':
+      return Math.min(
+        100,
+        Math.round((p * 2.2 + r * 6.5 + Math.max(0, sat - 55) * 0.65) * 10) / 10,
+      );
     case 'fos':
       return fos ?? 3.5;
     case 'temp':
@@ -2723,7 +2982,10 @@ export function formatLayerValue(layer: SpatialLayerId, value: number): string {
   if (!Number.isFinite(value)) return '—';
   switch (layer) {
     case 'risk':
+    case 'flash_flood':
       return `${value.toFixed(0)}`;
+    case 'inundation':
+      return value.toFixed(2);
     case 'precip':
     case 'runoff':
     case 'fos':
@@ -2760,7 +3022,7 @@ export function layerColorScale(
     if (v <= 32) return '#f97316';
     return '#ef4444';
   }
-  if (layer === 'risk') {
+  if (layer === 'risk' || layer === 'flash_flood') {
     if (v >= 70) return '#ef4444';
     if (v >= 45) return '#f97316';
     if (v >= 22) return '#eab308';
@@ -2780,6 +3042,9 @@ export function layerColorScale(
       break;
     case 'discharge':
       t = Math.log10(Math.max(1, v + 1)) / 3.2;
+      break;
+    case 'inundation':
+      t = v / 2.0;
       break;
     case 'wind':
       t = v / 18;
@@ -2802,7 +3067,7 @@ export function getLayerLegendStops(
   en: boolean,
   mode: SpatialValueMode = 'instant',
 ): { label: string; color: string }[] {
-  if (layer === 'risk') {
+  if (layer === 'risk' || layer === 'flash_flood') {
     return [
       { label: en ? 'Normal <22' : '低 <22', color: '#10b981' },
       { label: en ? 'Watch 22+' : '注意 22+', color: '#eab308' },
@@ -2832,6 +3097,7 @@ export function getLayerLegendStops(
     runoff: ['0', '1', '3', '6', '10+mm/h'],
     soil_sat: ['30', '50', '68', '82', '95+%'],
     discharge: ['1', '10', '60', '300', '1500+m³/s'],
+    inundation: ['0', '0.2', '0.5', '1.0', '2.0+m'],
     wind: ['0', '4', '8', '13', '18+m/s'],
     snow: ['0', '20', '50', '85', '120+mm'],
   };
@@ -3104,7 +3370,7 @@ export type SpotSoilProfile = {
   moistureM3m3: number[][];
   saturationPct: number[][];
   tempC: number[][];
-  sourceKind: 'colm10' | 'nwp3' | 'reconstructed5';
+  sourceKind: 'colm10' | 'nwp4' | 'nwp3' | 'reconstructed5';
 };
 
 const COLM10_THETA_SAT = [0.43, 0.44, 0.44, 0.45, 0.45, 0.44, 0.43, 0.42, 0.41, 0.4];
@@ -3119,16 +3385,23 @@ export function extractSpotSoilProfile(
   const tempLayers = series.soil_temp_layers_c ?? [];
 
   if (n > 0 && moistLayers.length >= 2 && moistLayers.every((row) => row.length === n)) {
-    const isColm10 = moistLayers.length === 10 || (Boolean(colmExecuted) && moistLayers.length > 3);
+    const isColm10 = moistLayers.length === 10 || (Boolean(colmExecuted) && moistLayers.length > 4);
+    const isNwp4 = !isColm10 && moistLayers.length === 4;
+    const nwp4Defaults = [7, 28, 100, 255];
     const effDepths =
       depths.length === moistLayers.length
         ? depths
-        : moistLayers.map((_, i) => (i + 1) * (isColm10 ? 35 : 30));
+        : isNwp4
+          ? nwp4Defaults
+          : moistLayers.map((_, i) => (i + 1) * (isColm10 ? 35 : 30));
 
     const layerLabels = effDepths.map((d, i) => {
-      if (moistLayers.length === 3 && i === 0) return '0–7cm';
-      if (moistLayers.length === 3 && i === 1) return '7–28cm';
-      if (moistLayers.length === 3 && i === 2) return '28–100cm';
+      if ((moistLayers.length === 3 || moistLayers.length === 4) && i === 0) return '0–7cm';
+      if ((moistLayers.length === 3 || moistLayers.length === 4) && i === 1) return '7–28cm';
+      if ((moistLayers.length === 3 || moistLayers.length === 4) && i === 2) return '28–100cm';
+      if (moistLayers.length === 4 && i === 3) {
+        return d >= 270 ? '100–289cm' : '100–255cm';
+      }
       return d >= 100 ? `${(d / 100).toFixed(2)}m` : `${d.toFixed(1)}cm`;
     });
 
@@ -3156,7 +3429,7 @@ export function extractSpotSoilProfile(
       moistureM3m3: moistLayers,
       saturationPct,
       tempC: resolvedTemps,
-      sourceKind: isColm10 ? 'colm10' : 'nwp3',
+      sourceKind: isColm10 ? 'colm10' : isNwp4 ? 'nwp4' : 'nwp3',
     };
   }
 
@@ -3303,9 +3576,12 @@ export function formatSignedDelta(layer: SpatialLayerId, delta: number): string 
   const sign = delta > 0.0005 ? '+' : '';
   switch (layer) {
     case 'risk':
+    case 'flash_flood':
     case 'soil_sat':
     case 'snow':
       return `${sign}${Math.round(delta)}`;
+    case 'inundation':
+      return `${sign}${delta.toFixed(2)}`;
     case 'discharge':
       return `${sign}${Math.abs(delta) >= 100 ? delta.toFixed(0) : delta.toFixed(1)}`;
     case 'precip':
@@ -3328,6 +3604,9 @@ export function deltaColorScale(
     case 'risk':
       maxSpan = 35;
       break;
+    case 'flash_flood':
+      maxSpan = 30;
+      break;
     case 'precip':
       maxSpan = mode === 'peak' ? 40 : 8;
       break;
@@ -3339,6 +3618,9 @@ export function deltaColorScale(
       break;
     case 'discharge':
       maxSpan = 80;
+      break;
+    case 'inundation':
+      maxSpan = 0.8;
       break;
     case 'fos':
       maxSpan = 0.6;
@@ -3440,6 +3722,7 @@ export function alignBaselineSeriesToTarget(
     colm_etr_mm_h: remap(baseSpot.colm_etr_mm_h),
     routed_discharge_m3s: remap(baseSpot.routed_discharge_m3s),
     min_slope_fos: remap(baseSpot.min_slope_fos),
+    flood_depth_m: remap(baseSpot.flood_depth_m),
   };
 }
 
@@ -3759,6 +4042,9 @@ export function continuousLayerRgba(
       case 'risk':
         maxSpan = 35;
         break;
+      case 'flash_flood':
+        maxSpan = 30;
+        break;
       case 'precip':
         maxSpan = mode === 'peak' ? 40 : 8;
         break;
@@ -3770,6 +4056,9 @@ export function continuousLayerRgba(
         break;
       case 'discharge':
         maxSpan = 80;
+        break;
+      case 'inundation':
+        maxSpan = 0.8;
         break;
       case 'fos':
         maxSpan = 0.6;
@@ -3791,7 +4080,8 @@ export function continuousLayerRgba(
 
   if (layer === 'fos') return interpolateColorKnots(v, FOS_COLOR_KNOTS);
   if (layer === 'temp') return interpolateColorKnots(v, TEMP_COLOR_KNOTS);
-  if (layer === 'risk') return interpolateColorKnots(v, RISK_COLOR_KNOTS);
+  if (layer === 'risk' || layer === 'flash_flood')
+    return interpolateColorKnots(v, RISK_COLOR_KNOTS);
 
   let t = 0;
   switch (layer) {
@@ -3806,6 +4096,9 @@ export function continuousLayerRgba(
       break;
     case 'discharge':
       t = Math.log10(Math.max(1, v + 1)) / 3.2;
+      break;
+    case 'inundation':
+      t = v / 2.0;
       break;
     case 'wind':
       t = v / 18;
@@ -4074,6 +4367,7 @@ export function getIsoContourLevels(
   if (isDelta) {
     switch (layer) {
       case 'risk':
+      case 'flash_flood':
         canonical.push(-25, -10, 0, 10, 25);
         break;
       case 'precip':
@@ -4087,6 +4381,9 @@ export function getIsoContourLevels(
         break;
       case 'discharge':
         canonical.push(-60, -20, 0, 20, 60);
+        break;
+      case 'inundation':
+        canonical.push(-0.8, -0.25, 0, 0.25, 0.8);
         break;
       case 'fos':
         canonical.push(-0.4, -0.15, 0, 0.15, 0.4);
@@ -4104,6 +4401,7 @@ export function getIsoContourLevels(
   } else {
     switch (layer) {
       case 'risk':
+      case 'flash_flood':
         canonical.push(22, 45, 70, 85);
         break;
       case 'precip':
@@ -4117,6 +4415,9 @@ export function getIsoContourLevels(
         break;
       case 'discharge':
         canonical.push(5, 15, 40, 100, 250, 600);
+        break;
+      case 'inundation':
+        canonical.push(0.15, 0.35, 0.75, 1.25, 2.0);
         break;
       case 'fos':
         canonical.push(1.05, 1.3, 1.6, 2.2, 2.8);
@@ -4313,7 +4614,10 @@ export function extractIsoContours(
     const midPt = longest[Math.floor(longest.length / 2)] ?? null;
     const isZero = isDelta && Math.abs(level) < 1e-6;
     const isCritical =
-      !isDelta && ((layer === 'fos' && level <= 1.31) || (layer === 'risk' && level >= 45));
+      !isDelta &&
+      ((layer === 'fos' && level <= 1.31) ||
+        ((layer === 'risk' || layer === 'flash_flood') && level >= 45) ||
+        (layer === 'inundation' && level >= 0.74));
     const label = isZero
       ? '0'
       : isDelta
@@ -4661,7 +4965,7 @@ export function isStormSandboxModified(spec: StormSandboxSpec): boolean {
 }
 
 /**
- * Infinite-slope Factor of Safety matching crates/colm-forecast/src/hydro_routing.rs.
+ * Infinite-slope Factor of Safety matching crates/colm-forecast/src/hazard.rs.
  */
 export function computeInfiniteSlopeFos(macroSlopeDeg: number, soilSatPct: number): number {
   const betaDeg = clampNumber(6.0 + 5.5 * Math.max(0, macroSlopeDeg), 6.0, 42.0);
@@ -5057,7 +5361,7 @@ function buildScenarioHazardsAndWindows(opts: {
 }
 
 /**
- * Dynamically re-evaluate hydrology, D8 channel routing, infinite-slope FoS,
+ * Dynamically re-evaluate hydrology, GridRiverLakeFlow channel routing, infinite-slope FoS,
  * and hazard assessments under a user-defined What-If Storm Sandbox scenario.
  * Returns the exact original report reference when unmodified.
  */
@@ -5097,7 +5401,7 @@ export function applyStormSandboxScenario(
     spec,
   });
 
-  // Update regional cells + D8 discharge routing if present
+  // Update regional cells + GridRiverLakeFlow discharge routing if present
   let nextRegional: RegionalSummary | null | undefined = report.regional;
   const domainRoutedHourly = new Array<number>(n).fill(0);
   const domainMinFosHourly = new Array<number>(n).fill(5.0);
@@ -5158,7 +5462,7 @@ export function applyStormSandboxScenario(
       return w;
     });
 
-    // Topological D8 routing ordered by upstream drainage area (headwaters first)
+    // Topological river network routing ordered by upstream drainage area (headwaters first)
     const topoOrder = [...works].sort(
       (a, b) => (a.orig.drainage_area_km2 ?? 0) - (b.orig.drainage_area_km2 ?? 0),
     );
@@ -5772,6 +6076,158 @@ export function buildDefaultBasinExposures(
         note: en ? 'Downstream crossing corridor' : '下游交通保畅节点',
       },
     ];
+  }
+
+  const cLat = cells.reduce((s, c) => s + c.lat, 0) / cells.length;
+  const cLon = cells.reduce((s, c) => s + c.lon, 0) / cells.length;
+  const inGuangdong =
+    (cLat >= 19.5 && cLat <= 26.5 && cLon >= 108.5 && cLon <= 118.0) ||
+    /guangdong|gd-025|广东|珠江/i.test(report.site_name);
+  if (inGuangdong) {
+    const gdSeeds: ForecastExposurePoint[] = [
+      {
+        id: 'gd_exp_guangzhou',
+        name: en ? 'Guangzhou Pearl River Front' : '广州珠江前航道',
+        category: 'settlement',
+        lat: 23.1291,
+        lon: 113.2644,
+        population: 187000,
+        warnDischargeM3s: 650,
+        warnFos: 1.35,
+        warnPrecipMmH: 18,
+        note: en ? 'PRD core urban drainage & tidal flood zone' : '珠三角核心都市排涝与感潮防洪区',
+      },
+      {
+        id: 'gd_exp_shenzhen',
+        name: en ? 'Shenzhen Qianhai Drainage' : '深圳前海排涝区',
+        category: 'settlement',
+        lat: 22.5431,
+        lon: 114.0579,
+        population: 175000,
+        warnDischargeM3s: 280,
+        warnFos: 1.32,
+        warnPrecipMmH: 20,
+        note: en
+          ? 'High-density coastal urban waterlogging belt'
+          : '高密度滨海都市内涝与风暴潮复合带',
+      },
+      {
+        id: 'gd_exp_shaoguan',
+        name: en ? 'Shaoguan Beijiang Confluence' : '韶关北江武江汇口',
+        category: 'bridge',
+        lat: 24.8104,
+        lon: 113.5972,
+        population: 62000,
+        warnDischargeM3s: 450,
+        warnFos: 1.25,
+        warnPrecipMmH: 15,
+        note: en
+          ? 'Northern Guangdong Nanling gorge confluence'
+          : '粤北南岭山地强降水山洪与北江上游控制站',
+      },
+      {
+        id: 'gd_exp_qingyuan',
+        name: en ? 'Qingyuan Feilaixia Reservoir' : '清远飞来峡枢纽',
+        category: 'reservoir',
+        lat: 23.7785,
+        lon: 113.218,
+        population: 41000,
+        warnDischargeM3s: 780,
+        warnFos: 1.35,
+        warnPrecipMmH: 16,
+        note: en
+          ? 'Key Beijiang flood-control reservoir hinge'
+          : '北江干流关键防洪调度枢纽与滑坡敏感岸坡',
+      },
+      {
+        id: 'gd_exp_zhaoqing',
+        name: en ? 'Zhaoqing Xijiang Gaoyao' : '肇庆西江高要断面',
+        category: 'bridge',
+        lat: 23.0277,
+        lon: 112.444,
+        population: 52000,
+        warnDischargeM3s: 950,
+        warnFos: 1.38,
+        warnPrecipMmH: 16,
+        note: en
+          ? 'Xijiang mainstem flood peak entry section'
+          : '西江干流入粤首道控制断面临界洪峰监测',
+      },
+      {
+        id: 'gd_exp_foshan',
+        name: en ? 'Foshan Sanshui Sixianjiao' : '佛山三水思贤滘',
+        category: 'settlement',
+        lat: 23.156,
+        lon: 112.897,
+        population: 98000,
+        warnDischargeM3s: 820,
+        warnFos: 1.4,
+        warnPrecipMmH: 18,
+        note: en ? 'Xijiang-Beijiang delta bifurcation hub' : '西江-北江思贤滘网河分流交汇枢纽',
+      },
+      {
+        id: 'gd_exp_huizhou',
+        name: en ? 'Huizhou Dongjiang Boluo' : '惠州东江博罗站',
+        category: 'reservoir',
+        lat: 23.167,
+        lon: 114.289,
+        population: 68000,
+        warnDischargeM3s: 420,
+        warnFos: 1.35,
+        warnPrecipMmH: 16,
+        note: en
+          ? 'Dongjiang lower trunk control & supply corridor'
+          : '东江下游干流洪水调度与供水保障廊道',
+      },
+      {
+        id: 'gd_exp_meizhou',
+        name: en ? 'Meizhou Hanjiang Sanheba' : '梅州韩江三河坝',
+        category: 'school',
+        lat: 24.415,
+        lon: 116.565,
+        population: 34000,
+        warnDischargeM3s: 360,
+        warnFos: 1.24,
+        warnPrecipMmH: 14,
+        note: en
+          ? 'Eastern Guangdong granite hillslope & Hanjiang convergence'
+          : '梅江汀江交汇及粤东花岗岩风化壳滑坡高风险区',
+      },
+      {
+        id: 'gd_exp_zhanjiang',
+        name: en ? 'Zhanjiang Jianjiang Estuary' : '湛江鉴江黄坡口门',
+        category: 'settlement',
+        lat: 21.385,
+        lon: 110.618,
+        population: 74000,
+        warnDischargeM3s: 320,
+        warnFos: 1.4,
+        warnPrecipMmH: 18,
+        note: en
+          ? 'Western Guangdong typhoon landfall & estuary inundation'
+          : '粤西台风正面登陆暴雨鉴江口门洪泛防御点',
+      },
+      {
+        id: 'gd_exp_yangjiang',
+        name: en ? 'Yangjiang Moyang Shuangjie' : '阳江漠阳江双捷',
+        category: 'bridge',
+        lat: 21.925,
+        lon: 111.982,
+        population: 39000,
+        warnDischargeM3s: 310,
+        warnFos: 1.3,
+        warnPrecipMmH: 17,
+        note: en
+          ? 'Moyang River coastal foothill flash flood bottleneck'
+          : '漠阳江下游海陆风坡地特大暴雨山洪阻水断面',
+      },
+    ];
+    const matchedGd = gdSeeds.filter((pt) =>
+      cells.some((c) => Math.hypot(c.lat - pt.lat, c.lon - pt.lon) <= 1.2),
+    );
+    if (matchedGd.length >= 3) {
+      return matchedGd;
+    }
   }
 
   const byQ = [...cells].sort(

@@ -13,8 +13,8 @@ use crate::client::HourlyData;
 use crate::hazard::HazardAssessment;
 
 const EARTH_RADIUS_KM: f64 = 6371.0088;
-const DEFAULT_MAX_CELLS: usize = 36;
-const HARD_MAX_CELLS: usize = 64;
+const DEFAULT_MAX_CELLS: usize = 64;
+const HARD_MAX_CELLS: usize = 1024;
 
 /// Supported spatial domain geometries for forecast execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,7 +299,7 @@ fn round_grid_coord(v: f64) -> f64 {
 fn build_axis(min_v: f64, max_v: f64, step: f64) -> Vec<f64> {
     let span = (max_v - min_v).max(0.0);
     let count = ((span / step).floor() as usize) + 1;
-    let n = count.clamp(1, 32);
+    let n = count.clamp(1, 64);
     if n == 1 {
         return vec![round_grid_coord(0.5 * (min_v + max_v))];
     }
@@ -594,6 +594,11 @@ impl RegionalHourlyGrid {
                 |h| &h.soil_temperature_28_to_100cm,
                 t,
             ));
+            out.soil_temperature_100_to_289cm.push(mean_opt_slice(
+                &weighted,
+                |h| &h.soil_temperature_100_to_289cm,
+                t,
+            ));
             out.soil_moisture_0_to_7cm.push(mean_opt_slice(
                 &weighted,
                 |h| &h.soil_moisture_0_to_7cm,
@@ -607,6 +612,11 @@ impl RegionalHourlyGrid {
             out.soil_moisture_28_to_100cm.push(mean_opt_slice(
                 &weighted,
                 |h| &h.soil_moisture_28_to_100cm,
+                t,
+            ));
+            out.soil_moisture_100_to_289cm.push(mean_opt_slice(
+                &weighted,
+                |h| &h.soil_moisture_100_to_289cm,
                 t,
             ));
             out.snow_depth
@@ -823,6 +833,8 @@ pub struct RegionalCellSeries {
     pub soil_moisture_layers_m3m3: Vec<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub soil_temp_layers_c: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flood_depth_m: Vec<f64>,
 }
 
 /// Per-cell physical and multi-hazard diagnostic summary for spatial choropleth & hotspot tables.
@@ -857,6 +869,18 @@ pub struct RegionalCellSummary {
     pub flow_to_iy: Option<usize>,
     #[serde(default)]
     pub flow_to_ix: Option<usize>,
+    #[serde(default)]
+    pub peak_flood_depth_m: f64,
+    #[serde(default)]
+    pub peak_stage_ratio: f64,
+    #[serde(default)]
+    pub flash_flood_score: f64,
+    #[serde(default)]
+    pub urban_waterlogging_score: f64,
+    #[serde(default)]
+    pub paw_fraction_min: f64,
+    #[serde(default)]
+    pub soil_class: String,
     #[serde(default)]
     pub ensemble_precip_p10_mm: Option<f64>,
     #[serde(default)]
@@ -907,6 +931,14 @@ pub struct RegionalSummary {
     pub max_prob_24h_ge25_pct: Option<f64>,
     #[serde(default)]
     pub max_prob_24h_ge50_pct: Option<f64>,
+    #[serde(default)]
+    pub outlets: Vec<crate::grid_riverlake::RiverOutletSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domain_total_outflow_m3s: Vec<f64>,
+    #[serde(default)]
+    pub max_inundation_depth_m: f64,
+    #[serde(default, skip_serializing)]
+    pub t0_channel_storage_m3: Vec<f64>,
     pub cells: Vec<RegionalCellSummary>,
 }
 
@@ -929,6 +961,20 @@ mod tests {
             RegionalGridSpec::build(SpatialDomainKind::Bbox, large, None, None).unwrap();
         assert!(grid_large.ny() * grid_large.nx() <= HARD_MAX_CELLS);
         assert!(grid_large.step_deg >= 0.75);
+
+        let guangdong = BoundingBox::validated(20.1, 109.6, 25.5, 117.3).unwrap();
+        let grid_gd =
+            RegionalGridSpec::build(SpatialDomainKind::Bbox, guangdong, Some(0.25), None).unwrap();
+        assert_eq!(grid_gd.step_deg, 0.25);
+        assert_eq!(grid_gd.ny(), 22);
+        assert_eq!(grid_gd.nx(), 31);
+        assert!(grid_gd.ny() * grid_gd.nx() <= HARD_MAX_CELLS);
+
+        let huge = BoundingBox::validated(15.0, 100.0, 38.0, 125.0).unwrap();
+        let grid_huge =
+            RegionalGridSpec::build(SpatialDomainKind::Bbox, huge, Some(0.25), None).unwrap();
+        assert!(grid_huge.ny() * grid_huge.nx() <= HARD_MAX_CELLS);
+        assert!(grid_huge.step_deg > 0.25);
     }
 
     #[test]

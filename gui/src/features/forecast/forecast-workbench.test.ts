@@ -326,7 +326,7 @@ function makeSyntheticRegionalReport(): {
   return { report, upstreamCell, outletCell };
 }
 
-test('buildCellSpotSeries maps CoLM-rs, CoLM-Hydro and ensemble fields with clean fallbacks', () => {
+test('buildCellSpotSeries maps CoLM-rs, GridRiverLakeFlow and ensemble fields with clean fallbacks', () => {
   const { report, upstreamCell, outletCell } = makeSyntheticRegionalReport();
 
   const fullSpot = buildCellSpotSeries(report, upstreamCell);
@@ -979,7 +979,7 @@ test('applyStormSandboxScenario preserves default identity and amplifies flood/F
   assert.ok(
     (stressed.summary.routed_discharge_peak_m3s ?? 0) >
       (report.summary.routed_discharge_peak_m3s ?? 0),
-    'expected D8 routed peak discharge to increase under stressed rainfall',
+    'expected GridRiverLakeFlow routed peak discharge to increase under stressed rainfall',
   );
 
   // Check timing shift moves peak hour later by ~2 hours
@@ -1068,7 +1068,7 @@ test('buildDefaultBasinExposures, evaluateExposureImpacts, formatExposuresCsv & 
   assert.match(csv, /^id,name,category,lat,lon,population,peak_level,/);
   assert.match(csv, /exp_test_bridge/);
 
-  const md = formatBriefingMarkdown(stressed, 'CoLM-Hydro Test', false, {
+  const md = formatBriefingMarkdown(stressed, 'GridRiverLakeFlow Test', false, {
     sandbox: {
       precipMultiplier: 1.8,
       antecedentSatOffsetPct: 15,

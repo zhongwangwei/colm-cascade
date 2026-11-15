@@ -23,8 +23,8 @@ use crate::grib_http::{
 use crate::region::{RegionalGridSpec, RegionalHourlyGrid};
 
 const ECMWF_MIRRORS: [&str; 2] = [
-    "https://data.ecmwf.int/forecasts",
     "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
+    "https://data.ecmwf.int/forecasts",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,9 +42,11 @@ enum FieldKey {
     Sot1,
     Sot2,
     Sot3,
+    Sot4,
     Vsw1,
     Vsw2,
     Vsw3,
+    Vsw4,
     Orz,
 }
 
@@ -85,9 +87,11 @@ struct DecodedStep {
     sot1_c: Option<f64>,
     sot2_c: Option<f64>,
     sot3_c: Option<f64>,
+    sot4_c: Option<f64>,
     vsw1: Option<f64>,
     vsw2: Option<f64>,
     vsw3: Option<f64>,
+    vsw4: Option<f64>,
     elev_m: Option<f64>,
 }
 
@@ -247,9 +251,11 @@ fn match_field_key(
         ("sol", "sot", Some("1")) if want_soil_and_elev => Some(FieldKey::Sot1),
         ("sol", "sot", Some("2")) if want_soil_and_elev => Some(FieldKey::Sot2),
         ("sol", "sot", Some("3")) if want_soil_and_elev => Some(FieldKey::Sot3),
+        ("sol", "sot", Some("4")) if want_soil_and_elev => Some(FieldKey::Sot4),
         ("sol", "vsw", Some("1")) if want_soil_and_elev => Some(FieldKey::Vsw1),
         ("sol", "vsw", Some("2")) if want_soil_and_elev => Some(FieldKey::Vsw2),
         ("sol", "vsw", Some("3")) if want_soil_and_elev => Some(FieldKey::Vsw3),
+        ("sol", "vsw", Some("4")) if want_soil_and_elev => Some(FieldKey::Vsw4),
         _ => None,
     }
 }
@@ -276,9 +282,11 @@ fn assign_decoded_field(
         FieldKey::Sot1 => step.sot1_c = Some(raw_val - 273.15),
         FieldKey::Sot2 => step.sot2_c = Some(raw_val - 273.15),
         FieldKey::Sot3 => step.sot3_c = Some(raw_val - 273.15),
+        FieldKey::Sot4 => step.sot4_c = Some(raw_val - 273.15),
         FieldKey::Vsw1 => step.vsw1 = Some(raw_val.clamp(0.0, 1.0)),
         FieldKey::Vsw2 => step.vsw2 = Some(raw_val.clamp(0.0, 1.0)),
         FieldKey::Vsw3 => step.vsw3 = Some(raw_val.clamp(0.0, 1.0)),
+        FieldKey::Vsw4 => step.vsw4 = Some(raw_val.clamp(0.0, 1.0)),
         FieldKey::Orz => step.elev_m = Some((raw_val / GRAVITY).max(0.0)),
     }
 }
@@ -666,9 +674,11 @@ fn fetch_ecmwf_open_data_stream_points(
                 sot1_c: d.sot1_c,
                 sot2_c: d.sot2_c,
                 sot3_c: d.sot3_c.or(d.sot2_c),
+                sot4_c: d.sot4_c.or(d.sot3_c).or(d.sot2_c),
                 vsw1: d.vsw1,
                 vsw2: d.vsw2,
                 vsw3: d.vsw3.or(d.vsw2),
+                vsw4: d.vsw4.or(d.vsw3).or(d.vsw2),
             })
             .unwrap_or_default();
 

@@ -29,12 +29,16 @@ pub struct HourlyData {
     pub soil_temperature_7_to_28cm: Vec<Option<f64>>,
     #[serde(default)]
     pub soil_temperature_28_to_100cm: Vec<Option<f64>>,
+    #[serde(default, alias = "soil_temperature_100_to_255cm")]
+    pub soil_temperature_100_to_289cm: Vec<Option<f64>>,
     #[serde(default)]
     pub soil_moisture_0_to_7cm: Vec<Option<f64>>,
     #[serde(default)]
     pub soil_moisture_7_to_28cm: Vec<Option<f64>>,
     #[serde(default)]
     pub soil_moisture_28_to_100cm: Vec<Option<f64>>,
+    #[serde(default, alias = "soil_moisture_100_to_255cm")]
+    pub soil_moisture_100_to_289cm: Vec<Option<f64>>,
     #[serde(default)]
     pub snow_depth: Vec<Option<f64>>,
     /// Direct surface downward longwave radiation [W/m^2] when supplied by NWP (e.g. ECMWF `strd`).
@@ -118,6 +122,14 @@ pub fn vector_mean_wind_dir_deg(samples: &[(f64, f64, f64)]) -> Option<f64> {
 ///
 /// `past_days`: number of days prior to current date (e.g. 5 to fill the ERA5 latency gap).
 /// `forecast_days`: number of days of forward prediction (e.g. 7 or 14).
+fn build_open_meteo_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(8)))
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .build()
+        .into()
+}
+
 pub fn fetch_open_meteo_ifs(
     lat: f64,
     lon: f64,
@@ -130,11 +142,13 @@ pub fn fetch_open_meteo_ifs(
         past_days={past_days}&forecast_days={forecast_days}&wind_speed_unit=ms&\
         models=ecmwf_ifs025&\
         hourly=temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,wind_direction_10m,shortwave_radiation,cloud_cover,\
-        soil_temperature_0_to_7cm,soil_temperature_7_to_28cm,soil_temperature_28_to_100cm,\
-        soil_moisture_0_to_7cm,soil_moisture_7_to_28cm,soil_moisture_28_to_100cm,snow_depth"
+        soil_temperature_0_to_7cm,soil_temperature_7_to_28cm,soil_temperature_28_to_100cm,soil_temperature_100_to_255cm,\
+        soil_moisture_0_to_7cm,soil_moisture_7_to_28cm,soil_moisture_28_to_100cm,soil_moisture_100_to_255cm,snow_depth"
     );
 
-    let resp_str = ureq::get(&url)
+    let agent = build_open_meteo_agent();
+    let resp_str = agent
+        .get(&url)
         .call()
         .context("Failed to connect to Open-Meteo API")?
         .body_mut()
@@ -202,42 +216,71 @@ pub fn parse_open_meteo_batch_response(
 }
 
 /// Fetch Open-Meteo ECMWF IFS 0.25 deg hourly series across every active cell in `spec`
-/// using batched multi-coordinate API queries.
+/// using batched multi-coordinate API queries across bounded worker threads.
 pub fn fetch_open_meteo_ifs_grid(
     spec: &crate::region::RegionalGridSpec,
     past_days: u32,
     forecast_days: u32,
 ) -> Result<crate::region::RegionalHourlyGrid> {
     let active = spec.active_cells();
+    const BATCH_LIMIT: usize = 64;
+    let chunks: Vec<&[(usize, usize, f64, f64)]> = active.chunks(BATCH_LIMIT).collect();
+    let workers = chunks.len().clamp(1, 4);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let mut chunk_results: Vec<Option<Result<Vec<HourlyData>>>> =
+        (0..chunks.len()).map(|_| None).collect();
+    let results_mutex = std::sync::Mutex::new(&mut chunk_results);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let agent = build_open_meteo_agent();
+                loop {
+                    let cidx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if cidx >= chunks.len() {
+                        break;
+                    }
+                    let chunk = chunks[cidx];
+                    let res = (|| -> Result<Vec<HourlyData>> {
+                        let lats_csv: String = chunk
+                            .iter()
+                            .map(|&(_, _, lat, _)| format!("{lat:.4}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let lons_csv: String = chunk
+                            .iter()
+                            .map(|&(_, _, _, lon)| format!("{lon:.4}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let url = format!(
+                            "https://api.open-meteo.com/v1/forecast?\
+                            latitude={lats_csv}&longitude={lons_csv}&timezone=GMT&\
+                            past_days={past_days}&forecast_days={forecast_days}&wind_speed_unit=ms&\
+                            models=ecmwf_ifs025&\
+                            hourly=temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,wind_direction_10m,shortwave_radiation,cloud_cover,\
+                            soil_temperature_0_to_7cm,soil_temperature_7_to_28cm,soil_temperature_28_to_100cm,soil_temperature_100_to_255cm,\
+                            soil_moisture_0_to_7cm,soil_moisture_7_to_28cm,soil_moisture_28_to_100cm,soil_moisture_100_to_255cm,snow_depth"
+                        );
+                        let resp_str = agent
+                            .get(&url)
+                            .call()
+                            .context("Failed to connect to Open-Meteo batch API")?
+                            .body_mut()
+                            .read_to_string()
+                            .context("Failed reading Open-Meteo batch response")?;
+                        parse_open_meteo_batch_response(&resp_str, chunk.len())
+                    })();
+                    let mut guard = results_mutex.lock().unwrap();
+                    guard[cidx] = Some(res);
+                }
+            });
+        }
+    });
+
     let mut all_series = Vec::with_capacity(active.len());
-    const BATCH_LIMIT: usize = 25;
-    for chunk in active.chunks(BATCH_LIMIT) {
-        let lats_csv: String = chunk
-            .iter()
-            .map(|&(_, _, lat, _)| format!("{lat:.4}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let lons_csv: String = chunk
-            .iter()
-            .map(|&(_, _, _, lon)| format!("{lon:.4}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let url = format!(
-            "https://api.open-meteo.com/v1/forecast?\
-            latitude={lats_csv}&longitude={lons_csv}&timezone=GMT&\
-            past_days={past_days}&forecast_days={forecast_days}&wind_speed_unit=ms&\
-            models=ecmwf_ifs025&\
-            hourly=temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,wind_direction_10m,shortwave_radiation,cloud_cover,\
-            soil_temperature_0_to_7cm,soil_temperature_7_to_28cm,soil_temperature_28_to_100cm,\
-            soil_moisture_0_to_7cm,soil_moisture_7_to_28cm,soil_moisture_28_to_100cm,snow_depth"
-        );
-        let resp_str = ureq::get(&url)
-            .call()
-            .context("Failed to connect to Open-Meteo batch API")?
-            .body_mut()
-            .read_to_string()
-            .context("Failed reading Open-Meteo batch response")?;
-        all_series.extend(parse_open_meteo_batch_response(&resp_str, chunk.len())?);
+    for slot in chunk_results {
+        let batch = slot.context("Missing Open-Meteo batch result")??;
+        all_series.extend(batch);
     }
     crate::region::RegionalHourlyGrid::from_active_series(spec.clone(), all_series)
 }
@@ -327,9 +370,44 @@ mod tests {
             let (mut sock, _) = listener.accept().unwrap();
             sock.set_read_timeout(Some(std::time::Duration::from_secs(3)))
                 .ok();
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let mut accumulated = Vec::new();
+            let mut chunk = [0u8; 2048];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                match sock.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        accumulated.extend_from_slice(&chunk[..n]);
+                        if expected_total.is_none() {
+                            if let Some(hdr_end) = accumulated
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr = String::from_utf8_lossy(&accumulated[..hdr_end]);
+                                let content_len = hdr
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                        }
+                        if let Some(total) = expected_total {
+                            if accumulated.len() >= total {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let req = String::from_utf8_lossy(&accumulated).to_string();
             sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                 .unwrap();
             req

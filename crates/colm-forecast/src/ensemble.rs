@@ -387,6 +387,13 @@ pub(crate) fn blend_hourly_members_with_past(
         |d| &d.soil_temperature_28_to_100cm,
         id,
     );
+    let soil_temperature_100_to_289cm = blend_opt_series(
+        members,
+        &time_maps,
+        &common_times,
+        |d| &d.soil_temperature_100_to_289cm,
+        id,
+    );
 
     let soil_moisture_0_to_7cm = blend_opt_series(
         members,
@@ -407,6 +414,13 @@ pub(crate) fn blend_hourly_members_with_past(
         &time_maps,
         &common_times,
         |d| &d.soil_moisture_28_to_100cm,
+        soil_moist_clamp,
+    );
+    let soil_moisture_100_to_289cm = blend_opt_series(
+        members,
+        &time_maps,
+        &common_times,
+        |d| &d.soil_moisture_100_to_289cm,
         soil_moist_clamp,
     );
     let snow_depth = blend_opt_series(
@@ -461,9 +475,11 @@ pub(crate) fn blend_hourly_members_with_past(
         soil_temperature_0_to_7cm,
         soil_temperature_7_to_28cm,
         soil_temperature_28_to_100cm,
+        soil_temperature_100_to_289cm,
         soil_moisture_0_to_7cm,
         soil_moisture_7_to_28cm,
         soil_moisture_28_to_100cm,
+        soil_moisture_100_to_289cm,
         snow_depth,
         longwave_radiation,
         elevation_m,
@@ -506,9 +522,11 @@ mod tests {
             soil_temperature_0_to_7cm: vec![Some(10.0); n],
             soil_temperature_7_to_28cm: vec![Some(11.0); n],
             soil_temperature_28_to_100cm: vec![Some(12.0); n],
+            soil_temperature_100_to_289cm: vec![Some(12.5); n],
             soil_moisture_0_to_7cm: vec![Some(0.30); n],
             soil_moisture_7_to_28cm: vec![Some(0.32); n],
             soil_moisture_28_to_100cm: vec![Some(0.35); n],
+            soil_moisture_100_to_289cm: vec![Some(0.36); n],
             snow_depth: vec![snow; n],
             longwave_radiation: vec![Some(300.0); n],
             elevation_m: Some(elev),

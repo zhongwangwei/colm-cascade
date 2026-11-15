@@ -8,21 +8,31 @@ import ForecastStage from './ForecastStage';
 import GeoPreviewMap from './GeoPreviewMap';
 import {
   DEFAULT_FORECAST_CONFIG,
+  FORECAST_HARD_MAX_CELLS,
   FORECAST_SOURCES,
   IGBP_LANDTYPE_OPTIONS,
+  SITE_PRESETS,
   appendWatershedVertexPatch,
   buildForecastModelCatalog,
+  buildRegionalScalarField,
   compareRegionalCells,
   computeRegionalGridAxes,
+  continuousLayerRgba,
   estimateRegionalMesh,
   expectedForcingFilename,
   expectedForcingPath,
+  extractIsoContours,
+  extractSpotSoilProfile,
   formatBriefingMarkdown,
   formatHourlyCsv,
+  formatLayerValue,
   formatRegionalCellMetricText,
   formatRegionalCellsCsv,
   formatRegionalGeoJson,
+  getIsoContourLevels,
+  getLayerLegendStops,
   igbpLandtypeLabel,
+  layerColorScale,
   loadSavedForecastRuns,
   overallRiskLevel,
   parseGeoJsonWatershed,
@@ -30,6 +40,7 @@ import {
   pointInPolygonLatLon,
   polygonBboxPatch,
   recenterRegionalPatch,
+  regionalCellValueAtHour,
   regionalFlowEdges,
   regionalMetricOptions,
   resolvedForcingHostDir,
@@ -41,6 +52,8 @@ import {
   validateForecastTarget,
   validateRegionalBounds,
   type ForecastReport,
+  type ForecastSeries,
+  type RegionalCellSummary,
   type RegionalSummary,
   type SavedForecastRun,
 } from './forecast-model';
@@ -441,7 +454,7 @@ test('Regional bounding box / watershed validation, adaptive mesh estimator, and
     bboxEast: '120.0',
   });
   assert.ok(largeMesh);
-  assert.ok(largeMesh.totalCells <= 64);
+  assert.ok(largeMesh.totalCells <= FORECAST_HARD_MAX_CELLS);
   assert.ok(largeMesh.stepDeg > 0.25);
 
   const regFilename = expectedForcingFilename(regConfig, new Date('2026-11-12T07:00:00Z'));
@@ -802,7 +815,7 @@ test('formatRegionalCellsCsv returns null for point runs and sorted cell CSV for
   assert.match(lines[2], /^0,0,28\.7500,115\.7500,,.*normal,20\.0,/);
 });
 
-test('CoLM-Hydro coupled model restoration, CSV routing/FoS columns, Wizard hints, and Dashboard/Map SSR', () => {
+test('CoLM GridRiverLakeFlow coupled model restoration, CSV routing/FoS columns, Wizard hints, and Dashboard/Map SSR', () => {
   const base = sampleReport();
   const hydroReport: ForecastReport = {
     ...base,
@@ -900,7 +913,7 @@ test('CoLM-Hydro coupled model restoration, CSV routing/FoS columns, Wizard hint
   const hydroRun: SavedForecastRun = {
     runId: 'hydro-1',
     createdAtIso: '2026-11-12T08:00:00Z',
-    modelName: 'CoLM-Hydro',
+    modelName: 'CoLM GridRiverLakeFlow',
     initMode: 'warm_spinup',
     hazardsFocus: ['flood', 'landslide'],
     report: hydroReport,
@@ -922,16 +935,16 @@ test('CoLM-Hydro coupled model restoration, CSV routing/FoS columns, Wizard hint
   const csvLines = hydroCsv.trim().split('\n');
   assert.match(
     csvLines[0],
-    /,slope_deg,drainage_area_km2,routed_discharge_peak_m3s,slope_fos_min,flow_to_iy,flow_to_ix$/,
+    /,slope_deg,drainage_area_km2,routed_discharge_peak_m3s,slope_fos_min,flow_to_iy,flow_to_ix,peak_flood_depth_m,peak_stage_ratio,flash_flood_score,urban_waterlogging_score,paw_fraction_min,soil_class$/,
   );
-  assert.match(csvLines[1], /,24\.60,1240\.0,28\.40,1\.120,0,1$/);
+  assert.match(csvLines[1], /,24\.60,1240\.0,28\.40,1\.120,0,1,,,,,,$/);
 
   const zhDash = renderToStaticMarkup(
     createElement(ForecastDashboard, {
       en: false,
       theme: 'light',
       report: hydroReport,
-      modelName: 'CoLM-Hydro',
+      modelName: 'CoLM GridRiverLakeFlow',
       config: restoredHydro,
       savedRuns: [hydroRun],
       reloading: false,
@@ -1330,7 +1343,7 @@ test('parseGeoJsonWatershed, formatRegionalGeoJson, Wizard watershed import butt
       en: false,
       theme: 'light',
       report: regionalReport,
-      modelName: 'CoLM-Hydro 耦合版',
+      modelName: 'CoLM GridRiverLakeFlow 耦合版',
       config: { ...DEFAULT_FORECAST_CONFIG, spatialMode: 'watershed' },
       savedRuns: [],
       reloading: false,
@@ -1342,7 +1355,7 @@ test('parseGeoJsonWatershed, formatRegionalGeoJson, Wizard watershed import butt
     }),
   );
   assert.match(dashHtml, /导出空间 GeoJSON/);
-  assert.match(dashHtml, /D8 汇流河网/);
+  assert.match(dashHtml, /网格河湖流河网/);
 
   const mapHtml = renderToStaticMarkup(
     createElement(GeoPreviewMap, {
@@ -1573,7 +1586,7 @@ test('ForecastStage watershed header consistency and traceCellHydroTopology upst
           cells,
         },
       },
-      modelName: 'CoLM-Hydro',
+      modelName: 'CoLM GridRiverLakeFlow',
       config: { ...DEFAULT_FORECAST_CONFIG, spatialMode: 'watershed' },
       savedRuns: [],
       reloading: false,
@@ -1699,7 +1712,7 @@ test('Per-cell hourly hydrograph drilldown, DEM elevation/drainage map metrics, 
       en: false,
       theme: 'light',
       report: drillReport,
-      modelName: 'CoLM-Hydro',
+      modelName: 'CoLM GridRiverLakeFlow',
       config: { ...DEFAULT_FORECAST_CONFIG, spatialMode: 'watershed' },
       savedRuns: [],
       reloading: false,
@@ -1735,7 +1748,7 @@ test('Per-cell hourly hydrograph drilldown, DEM elevation/drainage map metrics, 
     const olderRun: SavedForecastRun = {
       runId: 'run-old',
       createdAtIso: '2026-11-12T00:00:00Z',
-      modelName: 'CoLM-Hydro',
+      modelName: 'CoLM GridRiverLakeFlow',
       initMode: 'warm_spinup',
       hazardsFocus: ['flood'],
       report: drillReport,
@@ -1780,7 +1793,7 @@ test('Per-cell hourly hydrograph drilldown, DEM elevation/drainage map metrics, 
   assert.match(stageHtml, /导入报告 \(\.json\)/);
 
   const importedRaw = parseImportedForecastReport(JSON.stringify(drillReport), false);
-  assert.equal(importedRaw.modelName, 'CoLM-Hydro');
+  assert.equal(importedRaw.modelName, 'CoLM GridRiverLakeFlow');
   assert.equal(importedRaw.report.regional?.cells.length, 2);
   assert.throws(() => parseImportedForecastReport('{bad', true), /not valid JSON/i);
 
@@ -1805,4 +1818,274 @@ test('Per-cell hourly hydrograph drilldown, DEM elevation/drainage map metrics, 
     }),
   );
   assert.match(dockedAppendWiz, /已开启拐点绘制：点击右侧地图即可追加流域边界拐点/);
+});
+
+test('gd-025 Guangdong 0.25 deg preset ocean-masks South China Sea and supports inundation/flash_flood/nwp4/chain UI', () => {
+  const gd = SITE_PRESETS.find((p) => p.id === 'gd-025');
+  assert.ok(gd);
+  assert.equal(gd.defaultSpatialMode, 'watershed');
+  assert.equal(gd.defaultGridStepDeg, '0.25');
+  assert.equal(gd.defaultSourceId, 'ecmwf_ifs_official');
+  assert.equal(gd.defaultForecastDays, 3);
+  assert.equal(gd.defaultModelKey, 'coupled-watershed-future');
+
+  const mesh = estimateRegionalMesh({
+    spatialMode: gd.defaultSpatialMode ?? 'watershed',
+    bboxSouth: gd.defaultBbox[0].toString(),
+    bboxWest: gd.defaultBbox[1].toString(),
+    bboxNorth: gd.defaultBbox[2].toString(),
+    bboxEast: gd.defaultBbox[3].toString(),
+    gridStepDeg: gd.defaultGridStepDeg ?? '0.25',
+    watershedPolygon: gd.defaultPolygon,
+  });
+  assert.ok(mesh);
+  assert.equal(mesh.stepDeg, 0.25);
+  assert.ok(mesh.totalCells <= FORECAST_HARD_MAX_CELLS);
+  assert.ok(mesh.activeCells >= 330 && mesh.activeCells <= 400, `got ${mesh.activeCells}`);
+
+  // Major Guangdong cities inside polygon; South China Sea points masked out
+  assert.equal(pointInPolygonLatLon(23.13, 113.26, gd.defaultPolygon), true); // Guangzhou
+  assert.equal(pointInPolygonLatLon(22.58, 114.05, gd.defaultPolygon), true); // Shenzhen
+  assert.equal(pointInPolygonLatLon(24.81, 113.6, gd.defaultPolygon), true); // Shaoguan
+  assert.equal(pointInPolygonLatLon(21.27, 110.36, gd.defaultPolygon), true); // Zhanjiang
+  assert.equal(pointInPolygonLatLon(23.35, 116.68, gd.defaultPolygon), true); // Shantou
+  assert.equal(pointInPolygonLatLon(20.35, 111.5, gd.defaultPolygon), false); // Open sea
+  assert.equal(pointInPolygonLatLon(21.35, 113.0, gd.defaultPolygon), false); // Open sea
+
+  // Layer evaluation for inundation and flash_flood
+  const mkCell = (
+    iy: number,
+    ix: number,
+    lat: number,
+    lon: number,
+    depth: number,
+  ): RegionalCellSummary => ({
+    iy,
+    ix,
+    lat,
+    lon,
+    elevation_m: 18,
+    forecast_precip_total_mm: 95,
+    max_precip_1h_mm: 24,
+    colm_runoff_total_mm: 48,
+    colm_runoff_peak_mm_h: 6.2,
+    soil_sat_peak_pct: 88,
+    colm_scv_peak_mm: 0,
+    overall_level: 'warning',
+    overall_score: 68,
+    flood_score: 64,
+    landslide_score: 35,
+    snowmelt_score: 0,
+    drought_score: 4,
+    peak_flood_depth_m: depth,
+    flash_flood_score: 74,
+    urban_waterlogging_score: 62,
+    paw_fraction_min: 0.72,
+    soil_class: 'clay_loam',
+    cell_series: {
+      precip_mm_h: [2, 18, 24],
+      runoff_mm_h: [0.5, 4.1, 6.2],
+      soil_sat_pct: [70, 82, 88],
+      routed_discharge_m3s: [120, 460, 720],
+      flood_depth_m: [0.05, depth * 0.6, depth],
+      slope_fos: [1.9, 1.5, 1.35],
+    },
+  });
+
+  const c1 = mkCell(0, 0, 23.0, 113.25, 0.95);
+  const c2 = mkCell(0, 1, 23.0, 113.5, 0.25);
+  const c3 = mkCell(1, 0, 23.25, 113.25, 1.35);
+  const c4 = mkCell(1, 1, 23.25, 113.5, 0.1);
+
+  assert.equal(regionalCellValueAtHour(c1, 'inundation', 2, 'instant'), 0.95);
+  assert.equal(regionalCellValueAtHour(c1, 'inundation', 0, 'peak'), 0.95);
+  assert.equal(regionalCellValueAtHour(c1, 'flash_flood', 0, 'peak'), 74);
+  assert.ok(regionalCellValueAtHour(c1, 'flash_flood', 2, 'instant') > 60);
+  assert.equal(formatLayerValue('inundation', 0.95), '0.95');
+  assert.equal(formatLayerValue('flash_flood', 74.2), '74');
+  assert.ok(layerColorScale('inundation', 1.5).startsWith('#'));
+  assert.ok(layerColorScale('flash_flood', 74).startsWith('#'));
+  assert.equal(getLayerLegendStops('inundation', true).length, 5);
+  assert.equal(getLayerLegendStops('flash_flood', false).length, 4);
+  assert.equal(continuousLayerRgba('inundation', 1.2).length, 4);
+  assert.equal(continuousLayerRgba('flash_flood', 50).length, 4);
+  assert.ok(getIsoContourLevels('inundation', 'instant', false, 0, 2.0).length >= 2);
+  assert.ok(getIsoContourLevels('flash_flood', 'peak', false, 10, 90).length >= 2);
+
+  // 4-horizon NWP soil profile support (nwp4)
+  const nwp4Series: ForecastSeries = {
+    time_iso: ['2026-11-15T00:00Z', '2026-11-15T01:00Z'],
+    epoch_s: [1000, 4600],
+    temp_c: [22, 23],
+    dewpoint_c: [18, 19],
+    rh_pct: [80, 82],
+    qair_g_kg: [13, 14],
+    psurf_hpa: [1010, 1009],
+    precip_mm_h: [4, 12],
+    forecast_cum_precip_mm: [4, 16],
+    wind_ms: [5, 7],
+    sw_down_w_m2: [100, 200],
+    lw_down_w_m2: [380, 390],
+    cloud_pct: [85, 90],
+    api_mm: [35, 42],
+    saturation_proxy_pct: [70, 78],
+    runoff_proxy_mm_h: [1.5, 4.0],
+    soil_layer_depths_cm: [7, 28, 100, 255],
+    soil_moisture_layers_m3m3: [
+      [0.34, 0.37],
+      [0.32, 0.35],
+      [0.3, 0.32],
+      [0.29, 0.3],
+    ],
+  };
+  const prof4 = extractSpotSoilProfile(nwp4Series, false);
+  assert.equal(prof4.sourceKind, 'nwp4');
+  assert.deepEqual(prof4.layerLabels, ['0–7cm', '7–28cm', '28–100cm', '100–255cm']);
+
+  const repWithChain: ForecastReport = {
+    site_name: 'Guangdong-0.25°',
+    source_id: 'ecmwf_ifs_official',
+    source_label: 'ECMWF Open Data',
+    latitude: 23.13,
+    longitude: 113.26,
+    past_days: 5,
+    forecast_days: 3,
+    generated_at_iso: '2026-11-15T00:00Z',
+    forcing_nc_path: '/tmp/f.nc',
+    summary: {
+      t0_index: 1,
+      t0_time: '2026-11-15T01:00Z',
+      t0_epoch_s: 4600,
+      past_hours: 1,
+      forecast_hours: 2,
+      past_precip_total_mm: 4,
+      forecast_precip_total_mm: 95,
+      max_precip_1h_mm: 24,
+      max_precip_1h_time: '2026-11-15T02:00Z',
+      max_precip_24h_mm: 95,
+      max_precip_24h_time: '2026-11-15T02:00Z',
+      temp_min_c: 21,
+      temp_max_c: 26,
+      wind_max_ms: 12,
+      api_at_t0_mm: 35,
+      api_peak_forecast_mm: 65,
+      saturation_peak_pct: 88,
+      zero_crossings_forecast: 0,
+      max_dry_spell_hours: 0,
+      rainy_hours_forecast: 2,
+      mean_sw_down_w_m2: 150,
+      mean_lw_down_w_m2: 385,
+      colm_executed: true,
+      hydro_coupled: true,
+      routed_discharge_peak_m3s: 720,
+      min_slope_fos: 1.35,
+    },
+    hazards: [
+      {
+        id: 'flood',
+        level: 'warning',
+        score: 64,
+        peak_value: 720,
+        unit: 'm3/s',
+        peak_time: '2026-11-15T02:00Z',
+        detail_zh: '洪峰超警戒',
+        detail_en: 'Peak flow elevated',
+      },
+    ],
+    risk_windows: [],
+    series: nwp4Series,
+    regional: {
+      spatial_mode: 'watershed',
+      bbox: [23.0, 113.25, 23.25, 113.5],
+      step_deg: 0.25,
+      ny: 2,
+      nx: 2,
+      active_cells: 4,
+      area_km2: 2800,
+      area_at_risk_pct: 50,
+      hotspot_lat: 23.25,
+      hotspot_lon: 113.25,
+      hotspot_level: 'warning',
+      hotspot_score: 68,
+      hydro_coupled: true,
+      max_inundation_depth_m: 1.35,
+      outlets: [
+        {
+          rank: 1,
+          cell_idx: 2,
+          iy: 1,
+          ix: 0,
+          lat: 23.25,
+          lon: 113.25,
+          basin_name: 'Pearl River Mainstem',
+          drainage_area_km2: 1400,
+          peak_discharge_m3s: 720,
+          peak_time_idx: 2,
+          bankfull_discharge_m3s: 420,
+          peak_stage_ratio: 1.71,
+          peak_flood_depth_m: 1.35,
+        },
+      ],
+      cells: [c1, c2, c3, c4],
+    },
+    disaster_chain: {
+      init_diagnostics: {
+        init_mode: 'warm_restart',
+        source_kind: 'ecmwf_ifs_official',
+        matched_warm_cells: 4,
+        total_active_cells: 4,
+        assimilated_4layer_soil: true,
+        assimilated_snowpack: false,
+        hydrated_hydraulic_equilibrium: true,
+        heterogeneous_soil_classes: ['clay_loam'],
+      },
+      sub_hazards: [
+        {
+          id: 'flash_flood',
+          title: '山洪 Flash Flood',
+          score: 74,
+          level: 'warning',
+          physical_metric_label: 'Peak 1h mm/h',
+          physical_metric_value: 24,
+          summary: 'High 1h rainfall on steep foothills',
+        },
+      ],
+      coupled_cascades: ['Wet soil amplified flash flood and river overbank'],
+      multi_outlet_count: 1,
+      domain_peak_outflow_m3s: 720,
+      max_inundation_depth_m: 1.35,
+      min_wetting_fos: 1.35,
+      min_paw_fraction: 0.72,
+    },
+  };
+
+  const field = buildRegionalScalarField({
+    report: repWithChain,
+    layer: 'inundation',
+    hourIdx: 2,
+    valueMode: 'instant',
+  });
+  assert.ok(field);
+  assert.ok(extractIsoContours(field, 'inundation', 'instant', false).length >= 1);
+
+  const dashHtml = renderToStaticMarkup(
+    createElement(ForecastDashboard, {
+      en: true,
+      theme: 'dark',
+      report: repWithChain,
+      modelName: 'CoLM-rs',
+      config: DEFAULT_FORECAST_CONFIG,
+      savedRuns: [],
+      reloading: false,
+      onRerun: () => {},
+      onEditWizard: () => {},
+      onLoadRun: () => {},
+      onDeleteRun: () => {},
+      onSwitchMode: () => {},
+    }),
+  );
+  assert.match(dashHtml, /data-testid="disaster-chain-panel"/);
+  assert.match(dashHtml, /data-testid="multi-outlets-panel"/);
+  assert.match(dashHtml, /Pearl River Mainstem/);
+  assert.match(dashHtml, /warm_restart/);
 });

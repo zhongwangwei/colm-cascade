@@ -1056,6 +1056,7 @@ pub async fn run_forecast_analysis(
         let _ = std::fs::create_dir_all(parent);
     }
 
+    let resolved_init_mode = init_mode.unwrap_or_else(|| "warm_spinup".to_string());
     let mut args = vec![
         "forecast-fetch".into(),
         dst_path.display().to_string(),
@@ -1078,7 +1079,7 @@ pub async fn run_forecast_analysis(
         "--landtype".into(),
         landtype.unwrap_or(10).clamp(1, 17).to_string(),
         "--init-mode".into(),
-        init_mode.unwrap_or_else(|| "warm_spinup".to_string()),
+        resolved_init_mode.clone(),
         "--spatial-mode".into(),
         mode_str.clone(),
         "--progress-stderr".into(),
@@ -1108,6 +1109,7 @@ pub async fn run_forecast_analysis(
             args.push(encoded);
         }
     }
+    let mut has_explicit_restart = false;
     if let Some(raw_rst) = restart_path {
         let trimmed_rst = raw_rst.trim();
         if !trimmed_rst.is_empty() {
@@ -1123,6 +1125,21 @@ pub async fn run_forecast_analysis(
             };
             args.push("--restart-path".into());
             args.push(expanded);
+            has_explicit_restart = true;
+        }
+    }
+    if !has_explicit_restart && resolved_init_mode == "warm_restart" {
+        let fallback_dir = dst_path
+            .parent()
+            .filter(|p| p.join("t0_state_snapshot.json").is_file())
+            .or_else(|| {
+                case_dir
+                    .parent()
+                    .filter(|p| p.exists())
+            });
+        if let Some(dir) = fallback_dir {
+            args.push("--restart-path".into());
+            args.push(dir.display().to_string());
         }
     }
     if let Some(overrides) = physics_overrides {

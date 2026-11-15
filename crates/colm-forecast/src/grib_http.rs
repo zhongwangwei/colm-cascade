@@ -50,9 +50,11 @@ pub(crate) struct InitialSoilState {
     pub sot1_c: Option<f64>,
     pub sot2_c: Option<f64>,
     pub sot3_c: Option<f64>,
+    pub sot4_c: Option<f64>,
     pub vsw1: Option<f64>,
     pub vsw2: Option<f64>,
     pub vsw3: Option<f64>,
+    pub vsw4: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -548,6 +550,9 @@ pub(crate) fn build_hourly_series(
             .soil_temperature_28_to_100cm
             .push(if idx == 0 { soil_source.sot3_c } else { None });
         hourly
+            .soil_temperature_100_to_289cm
+            .push(if idx == 0 { soil_source.sot4_c } else { None });
+        hourly
             .soil_moisture_0_to_7cm
             .push(if idx == 0 { soil_source.vsw1 } else { None });
         hourly
@@ -556,6 +561,9 @@ pub(crate) fn build_hourly_series(
         hourly
             .soil_moisture_28_to_100cm
             .push(if idx == 0 { soil_source.vsw3 } else { None });
+        hourly
+            .soil_moisture_100_to_289cm
+            .push(if idx == 0 { soil_source.vsw4 } else { None });
     }
 
     Ok(hourly)

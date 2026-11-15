@@ -219,8 +219,8 @@ export default function ForecastWizard({
           : 'Synthesizing single-point site.nc & CoLM NetCDF forcing file',
         isHydro
           ? isRegional
-            ? `Running parallel CoLM-rs + CoLM-Hydro D8 Muskingum-Cunge & Slope FoS (${meshEst ? meshEst.activeCells : 'grid'} cells)`
-            : 'Running CoLM-rs physics + CoLM-Hydro routing & Slope FoS diagnostic'
+            ? `Running parallel CoLM-rs + GridRiverLakeFlow (1D HLL) & Slope FoS (${meshEst ? meshEst.activeCells : 'grid'} cells)`
+            : 'Running CoLM-rs physics + GridRiverLakeFlow routing & Slope FoS diagnostic'
           : isRegional
             ? `Running parallel mksrfdata-rs → mkinidata-rs → colm-rs (${meshEst ? meshEst.activeCells : 'grid'} cells)`
             : 'Running mksrfdata-rs → mkinidata-rs → colm-rs physics solver',
@@ -239,8 +239,8 @@ export default function ForecastWizard({
           : '合成单点站点参数 site.nc 与 CoLM POINT NetCDF 强迫驱动场',
         isHydro
           ? isRegional
-            ? `并行执行 CoLM-rs 与 CoLM-Hydro D8 流域汇流-边坡安全系数 FoS (${meshEst ? meshEst.activeCells : '多'}像元)`
-            : '执行 CoLM-rs 陆面物理求解 + CoLM-Hydro 边坡安全系数 FoS 诊断'
+            ? `并行执行 CoLM-rs 与原生 GridRiverLakeFlow 河湖流-边坡安全系数 FoS (${meshEst ? meshEst.activeCells : '多'}像元)`
+            : '执行 CoLM-rs 陆面物理求解 + 原生 GridRiverLakeFlow 边坡安全系数 FoS 诊断'
           : isRegional
             ? `并行执行 mksrfdata-rs → mkinidata-rs → colm-rs (${meshEst ? meshEst.activeCells : '多'}像元求解)`
             : '顺序执行 mksrfdata-rs → mkinidata-rs → colm-rs 陆面物理求解',
@@ -432,12 +432,12 @@ export default function ForecastWizard({
                     >
                       <span>
                         {en
-                          ? 'CoLM-Hydro activates Priority-Flood DEM sink filling, D8 Muskingum-Cunge channel routing, and distributed infinite-slope Safety Factor (FoS) across every watershed grid cell.'
-                          : '已选择 CoLM-Hydro 耦合版：将在 CoLM-rs 并行求解基础上自动执行 DEM 填洼 + D8 流域汇流演进，以及分布式无限边坡安全系数（FoS）计算。'}
+                          ? 'GridRiverLakeFlow runs CoLM-rs native 1D shallow-water HLL channel & floodplain routing over unit catchments, plus distributed infinite-slope Safety Factor (FoS) for landslide diagnosis.'
+                          : '已选择原生 GridRiverLakeFlow 耦合版：将在 CoLM-rs 并行求解基础上运行原生网格河湖流（1D 浅水 HLL 河道与漫滩演算），并同步计算分布式无限边坡安全系数（FoS）。'}
                         {config.spatialMode === 'point'
                           ? en
                             ? ' (Currently in Single-Point mode — switch to Watershed Catchment for full 2D basin routing.)'
-                            : '（当前处于「单点站点」模式；切换为「流域边界」可获得完整二维D8河道汇流。）'
+                            : '（当前处于「单点站点」模式；切换为「流域边界」可获得完整二维河湖流汇流。）'
                           : ''}
                       </span>
                       {config.spatialMode === 'point' && (
@@ -620,6 +620,17 @@ export default function ForecastWizard({
                             bboxEast: preset.defaultBbox[3].toFixed(2),
                             watershedPolygon: preset.defaultPolygon,
                             landtype: preset.defaultLandtype,
+                            ...(preset.defaultSpatialMode
+                              ? { spatialMode: preset.defaultSpatialMode }
+                              : {}),
+                            ...(preset.defaultSourceId ? { sourceId: preset.defaultSourceId } : {}),
+                            ...(preset.defaultGridStepDeg
+                              ? { gridStepDeg: preset.defaultGridStepDeg }
+                              : {}),
+                            ...(preset.defaultForecastDays
+                              ? { forecastDays: preset.defaultForecastDays }
+                              : {}),
+                            ...(preset.defaultModelKey ? { modelKey: preset.defaultModelKey } : {}),
                           })
                         }
                       >
@@ -1219,8 +1230,8 @@ export default function ForecastWizard({
                     <strong>
                       {isHydro
                         ? en
-                          ? 'CoLM-Hydro D8 Routing + Slope FoS (--hydro-coupled 1)'
-                          : 'CoLM-Hydro D8 汇流 + 边坡 FoS (--hydro-coupled 1)'
+                          ? 'CoLM GridRiverLakeFlow + Slope FoS (--hydro-coupled 1)'
+                          : 'CoLM 原生网格河湖流 + 边坡 FoS (--hydro-coupled 1)'
                         : en
                           ? 'Standard CoLM-rs Offline Physics'
                           : '标准 CoLM-rs 陆面离线求解'}

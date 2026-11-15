@@ -9150,6 +9150,48 @@ fn cmd_forecast_fetch(
             history_attr,
         )?;
 
+        let mean_hourly = grid.domain_mean_hourly()?;
+        let expected_epochs = colm_forecast::epochs_from_hourly(&mean_hourly);
+        let t0_idx_est = mean_hourly
+            .t0_index_hint
+            .unwrap_or_else(|| (past_days as usize) * 24)
+            .min(expected_epochs.len().saturating_sub(1));
+        let expected_t0_epoch = expected_epochs.get(t0_idx_est).copied();
+
+        let warm_channel_storage: Option<Vec<f64>> = if init_mode == "warm_restart" {
+            restart_path
+                .and_then(|rp| colm_forecast::load_warm_state_bundle(rp, expected_t0_epoch))
+                .map(|(bundle, _)| {
+                    let ny_g = grid.ny();
+                    let nx_g = grid.nx();
+                    let mut storage = vec![0.0_f64; ny_g * nx_g];
+                    for iy in 0..ny_g {
+                        for ix in 0..nx_g {
+                            let idx = iy * nx_g + ix;
+                            if !grid.spec.active_mask[idx] {
+                                continue;
+                            }
+                            let lat = grid.spec.lats[iy];
+                            let lon = grid.spec.lons[ix];
+                            if let Some(best) = bundle.cells.iter().min_by(|a, b| {
+                                let da = (a.lat - lat).powi(2) + (a.lon - lon).powi(2);
+                                let db = (b.lat - lat).powi(2) + (b.lon - lon).powi(2);
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            }) {
+                                if ((best.lat - lat).powi(2) + (best.lon - lon).powi(2)).sqrt()
+                                    <= 0.55
+                                {
+                                    storage[idx] = best.channel_storage_m3;
+                                }
+                            }
+                        }
+                    }
+                    storage
+                })
+        } else {
+            None
+        };
+
         let regional_colm = if run_model {
             let default_case = destination
                 .parent()
@@ -9173,8 +9215,6 @@ fn cmd_forecast_fetch(
                     landtype
                 );
             }
-            let mean_hourly = grid.domain_mean_hourly()?;
-            let expected_epochs = colm_forecast::epochs_from_hourly(&mean_hourly);
             let sidecar_dir = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(PathBuf::from));
@@ -9184,6 +9224,7 @@ fn cmd_forecast_fetch(
                 &grid,
                 landtype,
                 &expected_epochs,
+                expected_t0_epoch,
                 init_mode,
                 physics_overrides,
                 restart_path,
@@ -9205,9 +9246,9 @@ fn cmd_forecast_fetch(
             progress_stderr,
             4,
             84,
-            "Solving CoLM-Hydro D8 routing, slope FoS & multi-hazard matrix...",
+            "Solving CoLM GridRiverLakeFlow routing, slope FoS & multi-hazard chain...",
         );
-        let report = colm_forecast::build_regional_forecast_report_with_options(
+        let report = colm_forecast::build_regional_forecast_report_with_chain(
             &grid,
             &site_name,
             &source_id,
@@ -9217,7 +9258,29 @@ fn cmd_forecast_fetch(
             &destination.display().to_string(),
             regional_colm.as_ref(),
             hydro_coupled,
+            warm_channel_storage.as_deref(),
+            init_mode,
         )?;
+        if run_model {
+            let save_dir = destination.parent().unwrap_or_else(|| Path::new("."));
+            let ch_stor = report
+                .regional
+                .as_ref()
+                .map(|r| r.t0_channel_storage_m3.as_slice());
+            let _ = colm_forecast::save_t0_warm_state_bundle(
+                save_dir,
+                &report.summary.t0_time,
+                report.summary.t0_epoch_s,
+                domain_kind.as_str(),
+                &source_id,
+                Some(&grid),
+                regional_colm.as_ref(),
+                None,
+                (report.latitude, report.longitude),
+                report.summary.t0_index,
+                ch_stor,
+            );
+        }
         emit_forecast_stage(progress_stderr, 4, 99, "Regional forecast report ready.");
         if json_mode {
             println!("{}", serde_json::to_string(&report)?);
@@ -9291,6 +9354,11 @@ fn cmd_forecast_fetch(
             );
         }
         let expected_epochs = colm_forecast::epochs_from_hourly(&hourly);
+        let t0_idx_est = hourly
+            .t0_index_hint
+            .unwrap_or_else(|| (past_days as usize) * 24)
+            .min(expected_epochs.len().saturating_sub(1));
+        let expected_t0_epoch = expected_epochs.get(t0_idx_est).copied();
         let initial_soil = colm_forecast::initial_soil_profile(&hourly);
         let sidecar_dir = std::env::current_exe()
             .ok()
@@ -9305,6 +9373,7 @@ fn cmd_forecast_fetch(
                 landtype,
                 forcing_nc: destination,
                 expected_epochs_s: &expected_epochs,
+                target_t0_epoch_s: expected_t0_epoch,
                 init_mode,
                 physics_overrides,
                 initial_soil: Some(initial_soil),
@@ -9342,6 +9411,22 @@ fn cmd_forecast_fetch(
     )?;
     if hydro_coupled {
         colm_forecast::apply_point_hydro_coupling(&mut report);
+    }
+    if run_model {
+        let save_dir = destination.parent().unwrap_or_else(|| Path::new("."));
+        let _ = colm_forecast::save_t0_warm_state_bundle(
+            save_dir,
+            &report.summary.t0_time,
+            report.summary.t0_epoch_s,
+            "point",
+            &source_id,
+            None,
+            None,
+            colm_outputs.as_ref(),
+            (latitude, longitude),
+            report.summary.t0_index,
+            None,
+        );
     }
     emit_forecast_stage(progress_stderr, 4, 99, "Point forecast report ready.");
     if json_mode {

@@ -9,8 +9,8 @@ pub mod client;
 pub mod ecmwf_open_data;
 pub mod ensemble;
 pub mod grib_http;
+pub mod grid_riverlake;
 pub mod hazard;
-pub mod hydro_routing;
 pub mod ifs_ens;
 pub mod model_run;
 pub mod nc_writer;
@@ -32,22 +32,29 @@ pub use ecmwf_open_data::{
     fetch_ecmwf_open_data_ifs_grid,
 };
 pub use ensemble::{fetch_multi_model_ensemble, fetch_multi_model_ensemble_grid};
+pub use grid_riverlake::{
+    load_official_unitcatchment_network, solve_point_grid_riverlake,
+    solve_regional_grid_riverlake, solve_regional_grid_riverlake_with_warm,
+    solve_regional_hydro_coupling, solve_regional_hydro_coupling_with_warm, PointRiverLakeOutput,
+    RegionalHydroSolution, RegionalRiverLakeSolution, RiverOutletSummary,
+};
 pub use hazard::{
     apply_point_hydro_coupling, build_forecast_report, build_forecast_report_with_model,
-    build_regional_forecast_report, build_regional_forecast_report_with_options, ForecastReport,
-    ForecastSeries, ForecastSummary, HazardAssessment, RiskWindow,
-};
-pub use hydro_routing::{
-    compute_infinite_slope_fos, solve_regional_hydro_coupling, RegionalHydroSolution,
+    build_regional_forecast_report, build_regional_forecast_report_with_chain,
+    build_regional_forecast_report_with_options, compute_infinite_slope_fos,
+    DisasterChainSummary, ForecastReport, ForecastSeries, ForecastSummary, HazardAssessment,
+    RiskWindow, SubHazardAssessment,
 };
 pub use ifs_ens::{
     fetch_ecmwf_ifs_ens, fetch_ecmwf_ifs_ens_grid, parse_ifs_ens_batch_response,
     parse_ifs_ens_response,
 };
 pub use model_run::{
-    epochs_from_hourly, initial_soil_profile, resolve_sidecar_binary, run_regional_colm,
-    run_single_point_colm, ColmHourlyOutputs, ColmRunMetadata, ColmRunRequest, InitialSoilProfile,
-    RegionalColmOutputs, COLM_SOIL_DEPTHS_CM,
+    epochs_from_hourly, initial_soil_profile, load_warm_state_bundle, resolve_sidecar_binary,
+    run_regional_colm, run_single_point_colm, save_t0_warm_state_bundle, CellWarmStateSnapshot,
+    ColmHourlyOutputs, ColmRunMetadata, ColmRunRequest, ForecastInitDiagnostics,
+    ForecastWarmStateBundle, InitialSoilProfile, RegionalCellSurfaceSpec, RegionalColmOutputs,
+    SoilPhysiographicClass, COLM_SOIL_DEPTHS_CM,
 };
 pub use nc_writer::{
     write_point_forcing_nc, write_point_forcing_nc_with_meta, write_regional_forcing_nc_with_meta,

@@ -439,7 +439,7 @@ export default function ForecastSpotDrawer({
 
     if (routed.length === t.length) {
       specs.push({
-        label: en ? 'Routed Q (m³/s)' : 'D8 汇流流量 (m³/s)',
+        label: en ? 'Routed Q (m³/s)' : '网格河湖流流量 (m³/s)',
         stroke: '#f59e0b',
         width: 2.2,
         scale: 'y2',
@@ -681,6 +681,13 @@ export default function ForecastSpotDrawer({
               {targetCell.drainage_area_km2 != null && targetCell.drainage_area_km2 > 0 && (
                 <span>💧 {targetCell.drainage_area_km2.toFixed(0)} km²</span>
               )}
+              {targetCell.soil_class && <span>🧱 {targetCell.soil_class}</span>}
+              {targetCell.peak_flood_depth_m != null && targetCell.peak_flood_depth_m > 0.01 && (
+                <span>🌊 {targetCell.peak_flood_depth_m.toFixed(2)} m</span>
+              )}
+              {targetCell.paw_fraction_min != null && targetCell.paw_fraction_min > 0 && (
+                <span>🌱 PAW {Math.round(targetCell.paw_fraction_min * 100)}%</span>
+              )}
               {targetCell.landtype != null && (
                 <span>{igbpLandtypeLabel(targetCell.landtype, en)}</span>
               )}
@@ -691,7 +698,7 @@ export default function ForecastSpotDrawer({
               <span>
                 ΣP: {report.summary.forecast_precip_total_mm.toFixed(1)} mm ·{' '}
                 {report.summary.colm_executed ? 'CoLM-rs ✓' : 'Proxy'}
-                {report.summary.hydro_coupled ? ' · CoLM-Hydro D8 ✓' : ''}
+                {report.summary.hydro_coupled ? ' · GridRiverLakeFlow ✓' : ''}
               </span>
             </>
           )}
@@ -1598,9 +1605,11 @@ export default function ForecastSpotDrawer({
                   const sourceBadge =
                     soilProfile.sourceKind === 'colm10'
                       ? 'CoLM 10-Layer (0–3.8m)'
-                      : soilProfile.sourceKind === 'nwp3'
-                        ? 'NWP 3-Layer (0–1m)'
-                        : '5-Layer Profile';
+                      : soilProfile.sourceKind === 'nwp4'
+                        ? 'ECMWF/ERA5 4-Layer (0–2.55m)'
+                        : soilProfile.sourceKind === 'nwp3'
+                          ? 'NWP 3-Layer (0–1m)'
+                          : '5-Layer Profile';
                   const probeM = soilProfile.moistureM3m3[probeL]?.[probeH] ?? 0;
                   const probeSat = soilProfile.saturationPct[probeL]?.[probeH] ?? 0;
                   const probeT = soilProfile.tempC[probeL]?.[probeH] ?? 0;

@@ -31,6 +31,7 @@ import {
 } from './forecast-api';
 import {
   appendWatershedVertexPatch,
+  applyScheduleJobSpecToConfig,
   applyStormSandboxScenario,
   buildDefaultBasinExposures,
   buildForecastModelCatalog,
@@ -48,6 +49,7 @@ import {
   exposureCategoryMeta,
   FORECAST_SOURCES,
   formatBriefingMarkdown,
+  formatDischargeM3s,
   formatEnsembleMemberLabel,
   formatExposuresCsv,
   formatHourlyCsv,
@@ -407,6 +409,21 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     running,
     config,
   };
+  const pollActionsRef = useRef<{
+    applyReport?: (
+      nextReport: ForecastReport,
+      opts?: { runId?: string | null; switchTab?: boolean },
+    ) => void;
+    execute?: (
+      runCfg: ForecastConfigState,
+      opts?: {
+        stressSpec?: StormSandboxSpec;
+        trigger?: 'manual' | 'scheduled';
+        comparePreviousRunId?: string | null;
+        closeSandboxMenu?: boolean;
+      },
+    ) => Promise<void>;
+  }>({});
 
   // Animated hourly playback across forcing + simulation window
   useEffect(() => {
@@ -444,7 +461,10 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
           if (found && !latestPollRef.current.running) {
             const prevId = latestPollRef.current.activeRunId;
             setConfig((prev) => restoreConfigFromSavedRun(prev, found));
-            applyReportToWorkbench(found.report, { runId: found.runId, switchTab: false });
+            pollActionsRef.current.applyReport?.(found.report, {
+              runId: found.runId,
+              switchTab: false,
+            });
             if (prevId && prevId !== found.runId) {
               setCompareRunId(prevId);
             }
@@ -461,8 +481,23 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
           typeof nextSched.schedule.nextRunEpochS === 'number' &&
           nowSec >= nextSched.schedule.nextRunEpochS
         ) {
-          await saveForecastScheduleConfig(nextSched.schedule);
-          void executeWithConfig(latestPollRef.current.config);
+          const prevId = latestPollRef.current.activeRunId;
+          const triggered = await triggerScheduledForecastNow().catch(() => null);
+          const targetCfg = applyScheduleJobSpecToConfig(
+            latestPollRef.current.config,
+            triggered?.job ?? nextSched.schedule.job,
+          );
+          if (!triggered) {
+            await saveForecastScheduleConfig({
+              ...nextSched.schedule,
+              lastRunEpochS: nowSec,
+              nextRunEpochS: nowSec + Math.max(15, nextSched.schedule.intervalMin) * 60,
+            });
+          }
+          void pollActionsRef.current.execute?.(targetCfg, {
+            trigger: 'scheduled',
+            comparePreviousRunId: prevId,
+          });
         }
       })();
     }, 10000);
@@ -503,6 +538,20 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     setActiveHourIdx(t0);
 
     const reg = nextReport.regional;
+    const hasEnsembleSpatial = Boolean(
+      (nextReport.summary.ensemble_member_count ?? 0) >= 2 ||
+        nextReport.summary.prob_24h_ge25_pct != null ||
+        reg?.cells.some(
+          (c) =>
+            c.prob_hydro_exceed_pct != null ||
+            c.prob_24h_ge25_pct != null ||
+            c.ensemble_discharge_p90_m3s != null ||
+            c.ensemble_precip_p90_mm != null,
+        ),
+    );
+    if (!hasEnsembleSpatial && (activeLayer === 'ens_prob' || activeLayer === 'ens_spread')) {
+      setActiveLayer(reg?.hydro_coupled ? 'discharge' : 'precip');
+    }
     if (reg && reg.cells.length > 0) {
       const sorted = [...reg.cells].sort((a, b) => compareRegionalCells(a, b, 'overall_score'));
       setSelectedCell(sorted[0] ?? null);
@@ -518,8 +567,19 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     }
   };
 
-  const executeWithConfig = async (runCfg: ForecastConfigState) => {
+  const executeWithConfig = async (
+    runCfg: ForecastConfigState,
+    execOpts?: {
+      stressSpec?: StormSandboxSpec;
+      trigger?: 'manual' | 'scheduled';
+      comparePreviousRunId?: string | null;
+      closeSandboxMenu?: boolean;
+    },
+  ) => {
     setErrorMsg(null);
+    if (execOpts?.closeSandboxMenu) {
+      setSandboxOpen(false);
+    }
     const isRegional = runCfg.spatialMode === 'bbox' || runCfg.spatialMode === 'watershed';
     const regCheck = validateRegionalBounds(runCfg, en);
     if (!regCheck.ok) {
@@ -571,6 +631,14 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     };
 
     try {
+      const stressPayload =
+        execOpts?.stressSpec && isStormSandboxModified(execOpts.stressSpec)
+          ? {
+              precipMultiplier: execOpts.stressSpec.precipMultiplier,
+              satOffsetPct: execOpts.stressSpec.antecedentSatOffsetPct,
+              stormShiftHours: execOpts.stressSpec.stormShiftHours,
+            }
+          : undefined;
       const result = await executeForecastSimulation(
         {
           config: runCfg,
@@ -582,6 +650,8 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
           bbox: isRegional ? [s, w, n, e] : undefined,
           gridStepDeg: isRegional ? (meshEst?.stepDeg ?? 0.25) : undefined,
           polygon: runCfg.spatialMode === 'watershed' ? runCfg.watershedPolygon : undefined,
+          stressSpec: stressPayload,
+          trigger: execOpts?.trigger,
         },
         onProgress,
       );
@@ -592,6 +662,9 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
       });
       void fetchForecastScheduleState().then(setScheduleState);
       applyReportToWorkbench(result.report, { runId: result.persistedId ?? null });
+      if (execOpts?.comparePreviousRunId && result.persistedId !== execOpts.comparePreviousRunId) {
+        setCompareRunId(execOpts.comparePreviousRunId);
+      }
     } catch (err) {
       const msg = errorText(err);
       setErrorMsg(en ? `Forecast pipeline failed: ${msg}` : `起报执行失败：${msg}`);
@@ -601,6 +674,11 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     } finally {
       setRunning(false);
     }
+  };
+
+  pollActionsRef.current = {
+    applyReport: applyReportToWorkbench,
+    execute: executeWithConfig,
   };
 
   const handleLaunchForecast = () => executeWithConfig(config);
@@ -668,15 +746,12 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
 
   const handleTriggerScheduleNow = async () => {
     setScheduleOpen(false);
-    if (runtime === 'desktop') {
-      void executeWithConfig(config);
-      return;
-    }
     setErrorMsg(null);
     try {
-      if (!scheduleState.schedule.job) {
+      let activeSched = scheduleState.schedule;
+      if (!activeSched.job) {
         const saved = await saveForecastScheduleConfig({
-          ...scheduleState.schedule,
+          ...activeSched,
           enabled: schedDraft.enabled,
           intervalMin: schedDraft.intervalMin,
           retentionRuns: schedDraft.retentionRuns,
@@ -685,12 +760,30 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
           job: buildScheduleJobSpecFromConfig(config, selectedModel, en),
         });
         setScheduleState(saved);
+        activeSched = saved.schedule;
       }
-      await triggerScheduledForecastNow();
+      const triggered = await triggerScheduledForecastNow();
       const next = await fetchForecastScheduleState();
       setScheduleState(next);
+      if (runtime === 'desktop') {
+        const schedCfg = applyScheduleJobSpecToConfig(
+          config,
+          triggered.job ?? next.schedule.job ?? activeSched.job,
+        );
+        void executeWithConfig(schedCfg, {
+          trigger: 'scheduled',
+          comparePreviousRunId: activeRunId,
+        });
+      }
     } catch (err) {
-      setErrorMsg(errorText(err));
+      if (runtime === 'desktop') {
+        void executeWithConfig(config, {
+          trigger: 'scheduled',
+          comparePreviousRunId: activeRunId,
+        });
+      } else {
+        setErrorMsg(errorText(err));
+      }
     }
   };
 
@@ -1317,6 +1410,30 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                       : '在图表与 I–D 曲线叠加 1.0× 原预报虚线对比'}
                   </span>
                 </label>
+
+                <div className="wf-sandbox-exact-box">
+                  <button
+                    type="button"
+                    className="wf-sandbox-run-btn"
+                    data-testid="sandbox-run-colm-btn"
+                    disabled={running || !sandboxModified}
+                    onClick={() =>
+                      void executeWithConfig(config, {
+                        stressSpec: sandboxSpec,
+                        trigger: 'manual',
+                        comparePreviousRunId: activeRunId,
+                        closeSandboxMenu: true,
+                      })
+                    }
+                  >
+                    {en ? '🚀 Run Exact CoLM-rs Re-Simulation' : '🚀 提交 CoLM-rs 物理精算'}
+                  </button>
+                  <p className="wf-sandbox-hint">
+                    {en
+                      ? 'Sliders above preview instant response scaling; click to re-solve full CoLM-rs + GridRiverLakeFlow on perturbed forcing and auto-diff against current run.'
+                      : '上方滑块为即时响应面快览；点击按钮将按扰动降水、土壤饱和度与雨峰平移重构强迫，重跑完整 CoLM-rs 与河湖流物理求解并自动叠加对比。'}
+                  </p>
+                </div>
               </div>
             )}
           </div>
@@ -1798,7 +1915,9 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                           <div>
                             <span>{en ? 'Routed Peak Q' : '汇流洪峰 Q'}</span>
                             <strong>
-                              {(effectiveReport.summary.routed_discharge_peak_m3s ?? 0).toFixed(1)}{' '}
+                              {formatDischargeM3s(
+                                effectiveReport.summary.routed_discharge_peak_m3s ?? 0,
+                              )}{' '}
                               m³/s
                             </strong>
                           </div>
@@ -1965,12 +2084,12 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                               </span>
                               <strong className="wf-hydro-ens-kpi-val">
                                 {qSpan
-                                  ? `${qSpan[0].toFixed(1)}–${qSpan[2].toFixed(1)} m³/s`
+                                  ? `${formatDischargeM3s(qSpan[0])}–${formatDischargeM3s(qSpan[2])} m³/s`
                                   : '—'}
                               </strong>
                               {qSpan && (
                                 <span className="wf-hydro-ens-kpi-sub">
-                                  P50: {qSpan[1].toFixed(1)} m³/s
+                                  P50: {formatDischargeM3s(qSpan[1])} m³/s
                                 </span>
                               )}
                             </div>
@@ -2018,7 +2137,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                                   </td>
                                   <td className="forecast-mono">
                                     {m.peak_discharge_m3s != null
-                                      ? `${m.peak_discharge_m3s.toFixed(1)} m³/s`
+                                      ? `${formatDischargeM3s(m.peak_discharge_m3s)} m³/s`
                                       : `${m.peak_runoff_mm_h.toFixed(2)} mm/h`}
                                   </td>
                                   <td>
@@ -2076,7 +2195,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                                 <span className="wf-outlet-rank">O{o.rank}</span>
                                 <span className="wf-outlet-name">{o.basin_name}</span>
                                 <span className="wf-outlet-metrics">
-                                  {o.peak_discharge_m3s.toFixed(0)} m³/s ·{' '}
+                                  {formatDischargeM3s(o.peak_discharge_m3s)} m³/s ·{' '}
                                   {o.peak_flood_depth_m.toFixed(2)}m
                                 </span>
                               </button>
@@ -2468,7 +2587,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                                 </span>
                                 <small>
                                   {cell.routed_discharge_peak_m3s != null
-                                    ? `Q ${cell.routed_discharge_peak_m3s.toFixed(1)} m³/s`
+                                    ? `Q ${formatDischargeM3s(cell.routed_discharge_peak_m3s)} m³/s`
                                     : `${cell.colm_runoff_peak_mm_h.toFixed(1)} mm/h`}
                                 </small>
                               </div>

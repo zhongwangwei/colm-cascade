@@ -264,8 +264,11 @@ export type RegionalCellSummary = {
   ensemble_precip_p10_mm?: number | null;
   ensemble_precip_p50_mm?: number | null;
   ensemble_precip_p90_mm?: number | null;
+  ensemble_discharge_p10_m3s?: number | null;
+  ensemble_discharge_p90_m3s?: number | null;
   prob_24h_ge25_pct?: number | null;
   prob_24h_ge50_pct?: number | null;
+  prob_hydro_exceed_pct?: number | null;
   landtype?: number | null;
   hazards?: HazardAssessment[];
   cell_series?: RegionalCellSeries | null;
@@ -326,12 +329,26 @@ export type HydroEnsembleSpread = {
   members: HydroEnsembleMemberSummary[];
 };
 
+export function formatDischargeM3s(val: number): string {
+  if (!Number.isFinite(val)) return '—';
+  const abs = Math.abs(val);
+  if (abs < 1e-6) return '0';
+  if (abs < 0.1) return val.toFixed(3);
+  if (abs < 10) return val.toFixed(2);
+  if (abs < 100) return val.toFixed(1);
+  return Math.round(val).toString();
+}
+
 export function formatEnsembleMemberLabel(memberId: string, en: boolean): string {
   switch (memberId) {
     case 'ifs_ens_p10':
       return en ? 'IFS-ENS P10 (Dry/Low)' : 'IFS-ENS P10 下分位';
+    case 'ifs_ens_p25':
+      return en ? 'IFS-ENS P25 (Low-Mid)' : 'IFS-ENS P25 偏枯分位';
     case 'ifs_ens_p50':
       return en ? 'IFS-ENS P50 (Median)' : 'IFS-ENS P50 中位';
+    case 'ifs_ens_p75':
+      return en ? 'IFS-ENS P75 (Mid-High)' : 'IFS-ENS P75 偏丰分位';
     case 'ifs_ens_p90':
       return en ? 'IFS-ENS P90 (Wet/High)' : 'IFS-ENS P90 上分位';
     case 'ecmwf_ifs_official':
@@ -2802,7 +2819,9 @@ export type SpatialLayerId =
   | 'fos'
   | 'temp'
   | 'wind'
-  | 'snow';
+  | 'snow'
+  | 'ens_prob'
+  | 'ens_spread';
 
 export type SpatialValueMode = 'instant' | 'peak';
 
@@ -2813,6 +2832,7 @@ export type SpatialLayerOption = {
   unit: string;
   shortUnit: string;
   requiresHydro?: boolean;
+  requiresEnsemble?: boolean;
 };
 
 export const SPATIAL_LAYER_OPTIONS: SpatialLayerOption[] = [
@@ -2854,6 +2874,22 @@ export const SPATIAL_LAYER_OPTIONS: SpatialLayerOption[] = [
   { id: 'temp', labelZh: '气温 T2m', labelEn: 'Temp', unit: '°C', shortUnit: '°C' },
   { id: 'wind', labelZh: '风速 10m', labelEn: 'Wind', unit: 'm/s', shortUnit: 'm/s' },
   { id: 'snow', labelZh: '雪水当量', labelEn: 'Snow SWE', unit: 'mm', shortUnit: 'mm' },
+  {
+    id: 'ens_prob',
+    labelZh: '集合超警概率',
+    labelEn: 'Ens Prob ≥25mm',
+    unit: '%',
+    shortUnit: '%',
+    requiresEnsemble: true,
+  },
+  {
+    id: 'ens_spread',
+    labelZh: '集合离散 P90–P10',
+    labelEn: 'Ens Spread',
+    unit: 'm³/s',
+    shortUnit: 'ΔQ',
+    requiresEnsemble: true,
+  },
 ];
 
 export type WindyWeatherIcon =
@@ -3069,6 +3105,15 @@ export function regionalCellValueAtHour(
         return cs?.wind_ms?.length ? Math.max(...cs.wind_ms) : (report?.summary.wind_max_ms ?? 3);
       case 'snow':
         return cell.colm_scv_peak_mm;
+      case 'ens_prob':
+        return cell.prob_hydro_exceed_pct ?? cell.prob_24h_ge25_pct ?? 0;
+      case 'ens_spread':
+        return cell.ensemble_discharge_p90_m3s != null && cell.ensemble_discharge_p10_m3s != null
+          ? Math.max(0, cell.ensemble_discharge_p90_m3s - cell.ensemble_discharge_p10_m3s)
+          : Math.max(
+              0,
+              (cell.ensemble_precip_p90_mm ?? 0) - (cell.ensemble_precip_p10_mm ?? 0),
+            );
     }
   }
 
@@ -3106,6 +3151,22 @@ export function regionalCellValueAtHour(
       return cs.wind_ms?.[idx] ?? report?.series.wind_ms[idx] ?? 3;
     case 'snow':
       return scv ?? cell.colm_scv_peak_mm ?? 0;
+    case 'ens_prob':
+      return (
+        cs.precip_prob_ge3_pct?.[idx] ??
+        cell.prob_hydro_exceed_pct ??
+        cell.prob_24h_ge25_pct ??
+        0
+      );
+    case 'ens_spread':
+      return cs.precip_p90_mm_h?.[idx] != null && cs.precip_p10_mm_h?.[idx] != null
+        ? Math.max(0, (cs.precip_p90_mm_h[idx] ?? 0) - (cs.precip_p10_mm_h[idx] ?? 0))
+        : cell.ensemble_discharge_p90_m3s != null && cell.ensemble_discharge_p10_m3s != null
+          ? Math.max(0, cell.ensemble_discharge_p90_m3s - cell.ensemble_discharge_p10_m3s)
+          : Math.max(
+              0,
+              (cell.ensemble_precip_p90_mm ?? 0) - (cell.ensemble_precip_p10_mm ?? 0),
+            );
   }
 }
 
@@ -3123,9 +3184,11 @@ export function formatLayerValue(layer: SpatialLayerId, value: number): string {
     case 'wind':
       return value.toFixed(1);
     case 'discharge':
-      return value >= 100 ? value.toFixed(0) : value.toFixed(1);
+    case 'ens_spread':
+      return formatDischargeM3s(value);
     case 'soil_sat':
     case 'snow':
+    case 'ens_prob':
       return value.toFixed(0);
     case 'temp':
       return value.toFixed(1);
@@ -3183,6 +3246,12 @@ export function layerColorScale(
     case 'snow':
       t = v / 120;
       break;
+    case 'ens_prob':
+      t = v / 100;
+      break;
+    case 'ens_spread':
+      t = Math.log10(Math.max(1, v + 1)) / 2.6;
+      break;
   }
   const c = Math.max(0, Math.min(1, t));
   if (c < 0.16) return '#1e3a5f';
@@ -3231,6 +3300,8 @@ export function getLayerLegendStops(
     inundation: ['0', '0.2', '0.5', '1.0', '2.0+m'],
     wind: ['0', '4', '8', '13', '18+m/s'],
     snow: ['0', '20', '50', '85', '120+mm'],
+    ens_prob: ['0', '25', '50', '75', '100%'],
+    ens_spread: ['0', '2', '10', '40', '150+'],
   };
   const colors = ['#1e3a5f', '#0284c7', '#10b981', '#eab308', '#ef4444'];
   const labels = presets[layer] ?? ['0', '25', '50', '75', '100'];
@@ -3710,11 +3781,19 @@ export function formatSignedDelta(layer: SpatialLayerId, delta: number): string 
     case 'flash_flood':
     case 'soil_sat':
     case 'snow':
+    case 'ens_prob':
       return `${sign}${Math.round(delta)}`;
     case 'inundation':
       return `${sign}${delta.toFixed(2)}`;
     case 'discharge':
-      return `${sign}${Math.abs(delta) >= 100 ? delta.toFixed(0) : delta.toFixed(1)}`;
+    case 'ens_spread':
+      return `${sign}${
+        Math.abs(delta) < 10
+          ? delta.toFixed(2)
+          : Math.abs(delta) < 100
+            ? delta.toFixed(1)
+            : delta.toFixed(0)
+      }`;
     case 'precip':
     case 'runoff':
     case 'temp':
@@ -3764,6 +3843,12 @@ export function deltaColorScale(
       break;
     case 'snow':
       maxSpan = 25;
+      break;
+    case 'ens_prob':
+      maxSpan = 40;
+      break;
+    case 'ens_spread':
+      maxSpan = 50;
       break;
   }
   // For FoS, negative delta = MORE unstable slope -> orient red toward dangerous negative FoS change
@@ -3991,6 +4076,38 @@ export function buildScheduleJobSpecFromConfig(
   };
 }
 
+export function applyScheduleJobSpecToConfig(
+  base: ForecastConfigState,
+  job?: ForecastScheduleJobSpec | null,
+): ForecastConfigState {
+  if (!job) return base;
+  return {
+    ...base,
+    siteName: job.siteName || base.siteName,
+    sourceId: job.sourceId || base.sourceId,
+    spatialMode: job.spatialMode || base.spatialMode,
+    latitude: Number.isFinite(job.lat) ? job.lat.toFixed(4) : base.latitude,
+    longitude: Number.isFinite(job.lon) ? job.lon.toFixed(4) : base.longitude,
+    bboxSouth: job.bbox ? job.bbox[0].toFixed(3) : base.bboxSouth,
+    bboxWest: job.bbox ? job.bbox[1].toFixed(3) : base.bboxWest,
+    bboxNorth: job.bbox ? job.bbox[2].toFixed(3) : base.bboxNorth,
+    bboxEast: job.bbox ? job.bbox[3].toFixed(3) : base.bboxEast,
+    gridStepDeg:
+      typeof job.gridStepDeg === 'number' && Number.isFinite(job.gridStepDeg)
+        ? String(job.gridStepDeg)
+        : base.gridStepDeg,
+    watershedPolygon:
+      Array.isArray(job.polygon) && job.polygon.length >= 3
+        ? job.polygon.map(([la, lo]) => [la, lo])
+        : base.watershedPolygon,
+    landtype: typeof job.landtype === 'number' ? job.landtype : base.landtype,
+    rawdataPath: job.rawdataPath ?? base.rawdataPath,
+    pastDays: (job.pastDays as PastTransitionDays) || base.pastDays,
+    forecastDays: (job.forecastDays as ForecastHorizonDays) || base.forecastDays,
+    initMode: job.initMode || base.initMode,
+  };
+}
+
 export function formatScheduleCountdown(
   nextRunEpochS: number | null | undefined,
   nowEpochS: number,
@@ -4212,6 +4329,12 @@ export function continuousLayerRgba(
       case 'snow':
         maxSpan = 25;
         break;
+      case 'ens_prob':
+        maxSpan = 40;
+        break;
+      case 'ens_spread':
+        maxSpan = 50;
+        break;
     }
     const oriented = layer === 'fos' ? -v : v;
     const norm = clampNumber(oriented / maxSpan, -1, 1);
@@ -4245,6 +4368,12 @@ export function continuousLayerRgba(
       break;
     case 'snow':
       t = v / 120;
+      break;
+    case 'ens_prob':
+      t = v / 100;
+      break;
+    case 'ens_spread':
+      t = Math.log10(Math.max(1, v + 1)) / 2.6;
       break;
   }
   return interpolateColorKnots(clampNumber(t, 0, 1), NORM_COLOR_KNOTS);
@@ -4537,6 +4666,12 @@ export function getIsoContourLevels(
       case 'snow':
         canonical.push(-20, -5, 0, 5, 20);
         break;
+      case 'ens_prob':
+        canonical.push(-30, -10, 0, 10, 30);
+        break;
+      case 'ens_spread':
+        canonical.push(-25, -8, 0, 8, 25);
+        break;
     }
   } else {
     switch (layer) {
@@ -4570,6 +4705,12 @@ export function getIsoContourLevels(
         break;
       case 'snow':
         canonical.push(10, 30, 60, 100);
+        break;
+      case 'ens_prob':
+        canonical.push(25, 50, 75, 90);
+        break;
+      case 'ens_spread':
+        canonical.push(2, 10, 40, 120);
         break;
     }
   }
@@ -5971,17 +6112,17 @@ export function applyStormSandboxScenario(
 
     nextHydroEnsemble = {
       ...baseHydroEns,
-      discharge_p10_m3s: shiftScaleNullable(baseHydroEns.discharge_p10_m3s, qGain, 2),
-      discharge_p50_m3s: shiftScaleNullable(baseHydroEns.discharge_p50_m3s, qGain, 2),
-      discharge_p90_m3s: shiftScaleNullable(baseHydroEns.discharge_p90_m3s, qGain, 2),
+      discharge_p10_m3s: shiftScaleNullable(baseHydroEns.discharge_p10_m3s, qGain, 3),
+      discharge_p50_m3s: shiftScaleNullable(baseHydroEns.discharge_p50_m3s, qGain, 3),
+      discharge_p90_m3s: shiftScaleNullable(baseHydroEns.discharge_p90_m3s, qGain, 3),
       runoff_p10_mm_h: shiftScaleNullable(baseHydroEns.runoff_p10_mm_h, runoffGain, 3),
       runoff_p50_mm_h: shiftScaleNullable(baseHydroEns.runoff_p50_mm_h, runoffGain, 3),
       runoff_p90_mm_h: shiftScaleNullable(baseHydroEns.runoff_p90_mm_h, runoffGain, 3),
       peak_discharge_quantiles_m3s: baseHydroEns.peak_discharge_quantiles_m3s
         ? ([
-            Math.round(baseHydroEns.peak_discharge_quantiles_m3s[0] * qGain * 100) / 100,
-            Math.round(baseHydroEns.peak_discharge_quantiles_m3s[1] * qGain * 100) / 100,
-            Math.round(baseHydroEns.peak_discharge_quantiles_m3s[2] * qGain * 100) / 100,
+            Math.round(baseHydroEns.peak_discharge_quantiles_m3s[0] * qGain * 1000) / 1000,
+            Math.round(baseHydroEns.peak_discharge_quantiles_m3s[1] * qGain * 1000) / 1000,
+            Math.round(baseHydroEns.peak_discharge_quantiles_m3s[2] * qGain * 1000) / 1000,
           ] as [number, number, number])
         : null,
       min_fos_quantiles: baseHydroEns.min_fos_quantiles
@@ -6837,4 +6978,275 @@ export function formatExposuresCsv(assessments: ExposureImpactAssessment[]): str
     ].join(','),
   );
   return `${header}\n${rows.join('\n')}\n`;
+}
+
+
+export type ObservedHydroPoint = {
+  timeLabel: string;
+  epochS: number;
+  dischargeM3s: number;
+};
+
+export type HydroVerificationSummary = {
+  matchedCount: number;
+  nse: number | null;
+  kge: number | null;
+  rmseM3s: number | null;
+  pbiasPct: number | null;
+  obsPeakM3s: number | null;
+  simPeakM3s: number | null;
+  peakRelErrorPct: number | null;
+  peakTimingDeltaHours: number | null;
+  meanCrpsM3s: number | null;
+  alignedObsDischarge: (number | null)[];
+};
+
+function parseCsvTimestampEpochS(raw: string): number | null {
+  const trimmed = raw.trim().replace(/^["']|["']$/g, '');
+  if (!trimmed) return null;
+  if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (!Number.isFinite(num)) return null;
+    return Math.abs(num) > 1e11 ? num / 1000 : num;
+  }
+  const normalized =
+    /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(trimmed) && !trimmed.includes('T')
+      ? trimmed.replace(/\s+/, 'T')
+      : trimmed;
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized);
+  const parsed = Date.parse(hasTz ? normalized : `${normalized}Z`);
+  if (!Number.isFinite(parsed)) {
+    const fallback = Date.parse(normalized);
+    return Number.isFinite(fallback) ? fallback / 1000 : null;
+  }
+  return parsed / 1000;
+}
+
+export function parseObservationCsv(csvText: string): ObservedHydroPoint[] {
+  const byEpoch = new Map<number, ObservedHydroPoint>();
+  const lines = csvText.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const cols = line.split(/[,\t;]+/).map((c) => c.trim().replace(/^["']|["']$/g, ''));
+    if (cols.length < 2) continue;
+    const q = Number(cols[1]);
+    if (!Number.isFinite(q) || q < 0) continue;
+    const epochS = parseCsvTimestampEpochS(cols[0]);
+    if (epochS == null || !Number.isFinite(epochS)) continue;
+    byEpoch.set(Math.round(epochS), {
+      timeLabel: cols[0],
+      epochS,
+      dischargeM3s: q,
+    });
+  }
+  return Array.from(byEpoch.values()).sort((a, b) => a.epochS - b.epochS);
+}
+
+export function buildDemoObservationCsv(
+  timeIso: string[],
+  simDischarge: (number | null)[],
+): string {
+  const rows: string[] = ['time_iso,obs_discharge_m3s'];
+  const n = Math.min(timeIso.length, simDischarge.length);
+  for (let i = 0; i < n; i += 1) {
+    const prev = i > 0 ? simDischarge[i - 1] : null;
+    const cur = simDischarge[i];
+    const base = cur != null && Number.isFinite(cur) ? cur : prev;
+    if (base == null || !Number.isFinite(base)) continue;
+    const lagged =
+      prev != null && Number.isFinite(prev) ? 0.65 * base + 0.35 * prev : base;
+    const obs = Math.max(0, lagged * (0.95 + 0.07 * Math.sin(i * 0.45)));
+    rows.push(`${timeIso[i]},${formatDischargeM3s(obs)}`);
+  }
+  return `${rows.join('\n')}\n`;
+}
+
+function empiricalWeightedCrps(samples: { value: number; weight: number }[], obs: number): number {
+  let term1 = 0;
+  let term2 = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    term1 += samples[i].weight * Math.abs(samples[i].value - obs);
+    for (let j = 0; j < samples.length; j += 1) {
+      term2 +=
+        samples[i].weight *
+        samples[j].weight *
+        Math.abs(samples[i].value - samples[j].value);
+    }
+  }
+  return Math.max(0, term1 - 0.5 * term2);
+}
+
+export function computeHydroVerification(
+  timeIso: string[],
+  epochS: number[],
+  simDischarge: (number | null)[],
+  obsPoints: ObservedHydroPoint[],
+  ensembleQ?: {
+    p10: (number | null)[];
+    p50: (number | null)[];
+    p90: (number | null)[];
+  } | null,
+): HydroVerificationSummary {
+  const n = epochS.length;
+  const alignedObsDischarge: (number | null)[] = new Array(n).fill(null);
+  if (n === 0 || obsPoints.length === 0) {
+    return {
+      matchedCount: 0,
+      nse: null,
+      kge: null,
+      rmseM3s: null,
+      pbiasPct: null,
+      obsPeakM3s: null,
+      simPeakM3s: null,
+      peakRelErrorPct: null,
+      peakTimingDeltaHours: null,
+      meanCrpsM3s: null,
+      alignedObsDischarge,
+    };
+  }
+
+  for (const pt of obsPoints) {
+    let bestIdx = -1;
+    let bestDiff = 2701;
+    for (let i = 0; i < n; i += 1) {
+      const diff = Math.abs(epochS[i] - pt.epochS);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) {
+      const hourPrefix = pt.timeLabel.trim().replace(' ', 'T').slice(0, 13);
+      if (hourPrefix.length === 13) {
+        bestIdx = timeIso.findIndex((t) => t.slice(0, 13) === hourPrefix);
+      }
+    }
+    if (bestIdx >= 0) {
+      alignedObsDischarge[bestIdx] = pt.dischargeM3s;
+    }
+  }
+
+  const pairs: { idx: number; obs: number; sim: number }[] = [];
+  for (let i = 0; i < n; i += 1) {
+    const obs = alignedObsDischarge[i];
+    const sim = simDischarge[i];
+    if (obs != null && Number.isFinite(obs) && sim != null && Number.isFinite(sim)) {
+      pairs.push({ idx: i, obs, sim });
+    }
+  }
+
+  if (pairs.length === 0) {
+    return {
+      matchedCount: 0,
+      nse: null,
+      kge: null,
+      rmseM3s: null,
+      pbiasPct: null,
+      obsPeakM3s: null,
+      simPeakM3s: null,
+      peakRelErrorPct: null,
+      peakTimingDeltaHours: null,
+      meanCrpsM3s: null,
+      alignedObsDischarge,
+    };
+  }
+
+  const m = pairs.length;
+  let obsSum = 0;
+  let simSum = 0;
+  let sse = 0;
+  let obsPeakM3s = -Infinity;
+  let obsPeakIdx = pairs[0].idx;
+  let simPeakM3s = -Infinity;
+  let simPeakIdx = pairs[0].idx;
+
+  for (const p of pairs) {
+    obsSum += p.obs;
+    simSum += p.sim;
+    const d = p.sim - p.obs;
+    sse += d * d;
+    if (p.obs > obsPeakM3s) {
+      obsPeakM3s = p.obs;
+      obsPeakIdx = p.idx;
+    }
+    if (p.sim > simPeakM3s) {
+      simPeakM3s = p.sim;
+      simPeakIdx = p.idx;
+    }
+  }
+
+  const obsMean = obsSum / m;
+  const simMean = simSum / m;
+  const rmseM3s = Math.sqrt(sse / m);
+  const pbiasPct =
+    obsSum > 1e-12 ? ((simSum - obsSum) / obsSum) * 100 : simMean === 0 ? 0 : null;
+
+  let denomObs = 0;
+  let denomSim = 0;
+  let cov = 0;
+  for (const p of pairs) {
+    const dobs = p.obs - obsMean;
+    const dsim = p.sim - simMean;
+    denomObs += dobs * dobs;
+    denomSim += dsim * dsim;
+    cov += dobs * dsim;
+  }
+
+  const nse = denomObs > 1e-12 ? 1 - sse / denomObs : null;
+  const stdObs = Math.sqrt(denomObs / m);
+  const stdSim = Math.sqrt(denomSim / m);
+  let kge: number | null = null;
+  if (m >= 2 && stdObs > 1e-12 && stdSim > 1e-12 && obsMean > 1e-12) {
+    const r = Math.max(-1, Math.min(1, cov / Math.sqrt(denomObs * denomSim)));
+    const alpha = stdSim / stdObs;
+    const beta = simMean / obsMean;
+    kge = 1 - Math.sqrt((r - 1) ** 2 + (alpha - 1) ** 2 + (beta - 1) ** 2);
+  }
+
+  const peakRelErrorPct =
+    obsPeakM3s > 1e-9 ? ((simPeakM3s - obsPeakM3s) / obsPeakM3s) * 100 : null;
+  const peakTimingDeltaHours = (epochS[simPeakIdx] - epochS[obsPeakIdx]) / 3600;
+
+  let crpsSum = 0;
+  let crpsCount = 0;
+  if (ensembleQ) {
+    for (const p of pairs) {
+      const q10 = ensembleQ.p10[p.idx];
+      const q50 = ensembleQ.p50[p.idx];
+      const q90 = ensembleQ.p90[p.idx];
+      if (
+        q10 != null &&
+        Number.isFinite(q10) &&
+        q50 != null &&
+        Number.isFinite(q50) &&
+        q90 != null &&
+        Number.isFinite(q90)
+      ) {
+        crpsSum += empiricalWeightedCrps(
+          [
+            { value: q10, weight: 0.25 },
+            { value: q50, weight: 0.5 },
+            { value: q90, weight: 0.25 },
+          ],
+          p.obs,
+        );
+        crpsCount += 1;
+      }
+    }
+  }
+
+  return {
+    matchedCount: m,
+    nse,
+    kge,
+    rmseM3s,
+    pbiasPct,
+    obsPeakM3s,
+    simPeakM3s,
+    peakRelErrorPct,
+    peakTimingDeltaHours,
+    meanCrpsM3s: crpsCount > 0 ? crpsSum / crpsCount : null,
+    alignedObsDischarge,
+  };
 }

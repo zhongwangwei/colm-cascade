@@ -10,9 +10,11 @@ import ForecastSpotDrawer from './ForecastSpotDrawer';
 import { buildForecastApiUrl, detectForecastRuntime } from './forecast-api';
 import {
   alignBaselineSeriesToTarget,
+  applyScheduleJobSpecToConfig,
   applyStormSandboxScenario,
   buildCellSpotSeries,
   buildDefaultBasinExposures,
+  buildDemoObservationCsv,
   buildForecastModelCatalog,
   buildRegionalScalarField,
   buildScheduleJobSpecFromConfig,
@@ -21,6 +23,7 @@ import {
   computeCellComparisonDelta,
   computeCriticalRainfallIdAnalysis,
   computeDefaultTransectEndpoints,
+  computeHydroVerification,
   computeInfiniteSlopeFos,
   continuousLayerRgba,
   DEFAULT_FORECAST_CONFIG,
@@ -33,15 +36,20 @@ import {
   findOutletCell,
   formatBriefingMarkdown,
   formatCriticalIdCsv,
+  formatDischargeM3s,
   formatEnsembleMemberLabel,
   formatExposuresCsv,
   formatHydroPropagationBadge,
+  formatLayerValue,
   formatScheduleCountdown,
   formatSignedDelta,
   getIsoContourLevels,
   isStormSandboxModified,
+  layerColorScale,
+  parseObservationCsv,
   regionalCellValueAtHour,
   sampleSpatialWindAt,
+  SPATIAL_LAYER_OPTIONS,
   windCompassInfo,
   type ForecastExposurePoint,
   type ForecastReport,
@@ -1304,4 +1312,83 @@ test('hydro_ensemble formatters, sandbox propagation, briefing export, and SSR v
   assert.match(dashHtml, /data-testid="dashboard-hydro-ensemble-panel"/);
   assert.match(dashHtml, /IFS-ENS P90 上分位/);
   assert.match(dashHtml, /全成员 CoLM \+ 河湖流非线性传播/);
+});
+
+
+test('discharge adaptive precision, 5-member ensemble labels, spatial ensemble layers, and gauge verification', () => {
+  assert.equal(formatDischargeM3s(0), '0');
+  assert.equal(formatDischargeM3s(0.03), '0.030');
+  assert.equal(formatDischargeM3s(2.456), '2.46');
+  assert.equal(formatDischargeM3s(45.67), '45.7');
+  assert.equal(formatDischargeM3s(235.4), '235');
+
+  assert.equal(formatEnsembleMemberLabel('ifs_ens_p25', false), 'IFS-ENS P25 偏枯分位');
+  assert.equal(formatEnsembleMemberLabel('ifs_ens_p25', true), 'IFS-ENS P25 (Low-Mid)');
+  assert.equal(formatEnsembleMemberLabel('ifs_ens_p75', false), 'IFS-ENS P75 偏丰分位');
+  assert.equal(formatEnsembleMemberLabel('ifs_ens_p75', true), 'IFS-ENS P75 (Mid-High)');
+
+  const probOpt = SPATIAL_LAYER_OPTIONS.find((o) => o.id === 'ens_prob');
+  const spreadOpt = SPATIAL_LAYER_OPTIONS.find((o) => o.id === 'ens_spread');
+  assert.equal(probOpt?.requiresEnsemble, true);
+  assert.equal(spreadOpt?.requiresEnsemble, true);
+
+  const { report, outletCell } = makeSyntheticRegionalReport();
+  const ensCell: RegionalCellSummary = {
+    ...outletCell,
+    prob_24h_ge25_pct: 64,
+    prob_hydro_exceed_pct: 75,
+    ensemble_discharge_p10_m3s: 120.5,
+    ensemble_discharge_p90_m3s: 210.5,
+  };
+  assert.equal(regionalCellValueAtHour(ensCell, 'ens_prob', 5, 'peak', report), 75);
+  assert.equal(regionalCellValueAtHour(ensCell, 'ens_spread', 5, 'peak', report), 90);
+  assert.equal(formatLayerValue('ens_prob', 75), '75');
+  assert.equal(formatLayerValue('ens_spread', 0.045), '0.045');
+  assert.ok(layerColorScale('ens_prob', 75, 'peak').startsWith('#'));
+  assert.ok(layerColorScale('ens_spread', 90, 'peak').startsWith('#'));
+  assert.equal(continuousLayerRgba('ens_prob', 75, 'peak', false).length, 4);
+  assert.equal(continuousLayerRgba('ens_spread', 90, 'peak', true).length, 4);
+  assert.ok(getIsoContourLevels('ens_prob', 'peak', false, 10, 95).length >= 2);
+  assert.ok(getIsoContourLevels('ens_spread', 'peak', false, 0, 100).length >= 2);
+
+  const schedJob = buildScheduleJobSpecFromConfig(DEFAULT_FORECAST_CONFIG, null, false);
+  const restoredCfg = applyScheduleJobSpecToConfig(
+    { ...DEFAULT_FORECAST_CONFIG, siteName: 'Temp', forecastDays: 14 },
+    { ...schedJob, siteName: 'SchedBasin', forecastDays: 7 },
+  );
+  assert.equal(restoredCfg.siteName, 'SchedBasin');
+  assert.equal(restoredCfg.forecastDays, 7);
+
+  const simQ = report.series.routed_discharge_m3s ?? [];
+  const demoCsv = buildDemoObservationCsv(report.series.time_iso, simQ);
+  const obsPoints = parseObservationCsv(demoCsv);
+  assert.equal(obsPoints.length, report.series.time_iso.length);
+
+  const ver = computeHydroVerification(report.series.time_iso, report.series.epoch_s, simQ, obsPoints, {
+    p10: simQ.map((v) => v * 0.8),
+    p50: simQ,
+    p90: simQ.map((v) => v * 1.25),
+  });
+  assert.equal(ver.matchedCount, report.series.time_iso.length);
+  assert.ok((ver.nse ?? 0) > 0.8, `expected NSE > 0.8, got ${ver.nse}`);
+  assert.ok((ver.kge ?? 0) > 0.8, `expected KGE > 0.8, got ${ver.kge}`);
+  assert.ok(Number.isFinite(ver.rmseM3s));
+  assert.ok(Number.isFinite(ver.peakTimingDeltaHours));
+  assert.ok((ver.meanCrpsM3s ?? -1) >= 0);
+
+  const drawerHtml = renderToStaticMarkup(
+    createElement(ForecastSpotDrawer, {
+      en: false,
+      theme: 'dark',
+      report,
+      selectedCell: null,
+      activeHourIdx: 4,
+      expanded: true,
+      onToggleExpanded: () => {},
+      onSelectCell: () => {},
+      onHourChange: () => {},
+    }),
+  );
+  assert.match(drawerHtml, /data-testid="spot-chart-tab-verify"/);
+  assert.match(drawerHtml, /实测水文检验/);
 });

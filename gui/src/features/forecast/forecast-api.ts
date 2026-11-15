@@ -11,6 +11,7 @@ import {
   type ForecastModelOption,
   type ForecastReport,
   type ForecastScheduleConfig,
+  type ForecastScheduleJobSpec,
   type ForecastScheduleState,
   type ForecastSummary,
   type HazardId,
@@ -178,6 +179,12 @@ export async function fetchForecastModels(): Promise<FrozenRevision[]> {
   }
 }
 
+export type ForecastStressParams = {
+  precipMultiplier: number;
+  satOffsetPct: number;
+  stormShiftHours: number;
+};
+
 export type ExecuteForecastParams = {
   config: ForecastConfigState;
   model: ForecastModelOption;
@@ -188,13 +195,27 @@ export type ExecuteForecastParams = {
   bbox?: [number, number, number, number];
   gridStepDeg?: number;
   polygon?: [number, number][];
+  stressSpec?: ForecastStressParams;
+  trigger?: 'manual' | 'scheduled';
 };
 
 export async function executeForecastSimulation(
   req: ExecuteForecastParams,
   onProgress?: (event: ForecastProgressEvent) => void,
 ): Promise<{ report: ForecastReport; persistedId?: string }> {
-  const { config, model, sourceLabel, dstPath, lat, lon, bbox, gridStepDeg, polygon } = req;
+  const {
+    config,
+    model,
+    sourceLabel,
+    dstPath,
+    lat,
+    lon,
+    bbox,
+    gridStepDeg,
+    polygon,
+    stressSpec,
+    trigger,
+  } = req;
   const runColm = true;
   const hydroCoupled = true;
   const rawPhysics = model.raw?.overlay?.physics;
@@ -236,6 +257,9 @@ export async function executeForecastSimulation(
         gridStepDeg,
         hydroCoupled,
         runModel: runColm,
+        precipMultiplier: stressSpec?.precipMultiplier,
+        satOffsetPct: stressSpec?.satOffsetPct,
+        stormShiftHours: stressSpec?.stormShiftHours,
       });
       const saved = await persistForecastRun({
         config,
@@ -243,6 +267,7 @@ export async function executeForecastSimulation(
         initMode: config.initMode,
         hazardsFocus: config.hazardsFocus,
         report,
+        trigger,
       });
       return { report, persistedId: saved?.id };
     } finally {
@@ -272,6 +297,9 @@ export async function executeForecastSimulation(
     modelId,
     modelRevision,
     overlayJson,
+    precipMultiplier: stressSpec?.precipMultiplier,
+    satOffsetPct: stressSpec?.satOffsetPct,
+    stormShiftHours: stressSpec?.stormShiftHours,
   };
 
   const startRes = await fetchForecastApi('/api/forecast/jobs', {
@@ -550,8 +578,13 @@ export async function persistForecastRun(input: {
   initMode: InitMode;
   hazardsFocus: HazardId[];
   report: ForecastReport;
+  trigger?: 'manual' | 'scheduled';
 }): Promise<{ id: string } | null> {
-  const localRunId = `fc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const randSuffix = Math.random().toString(36).slice(2, 7);
+  const localRunId =
+    input.trigger === 'scheduled'
+      ? `job_sched_${Date.now()}_${randSuffix}`
+      : `fc-${Date.now()}-${randSuffix}`;
   saveForecastRun({
     runId: localRunId,
     createdAtIso: input.report.generated_at_iso || new Date().toISOString(),
@@ -563,6 +596,7 @@ export async function persistForecastRun(input: {
   const payload = {
     id: localRunId,
     params: {
+      trigger: input.trigger ?? 'manual',
       modelName: input.modelName,
       modelKey: input.config.modelKey,
       initMode: input.initMode,
@@ -730,11 +764,20 @@ export async function saveForecastScheduleConfig(
   return (await res.json()) as ForecastScheduleState;
 }
 
-export async function triggerScheduledForecastNow(): Promise<{ jobId: string }> {
+export async function triggerScheduledForecastNow(): Promise<{
+  jobId: string;
+  job?: ForecastScheduleJobSpec;
+}> {
+  if (hasBackend()) {
+    return await invoke<{ jobId: string; job?: ForecastScheduleJobSpec }>(
+      'forecast_schedule_trigger',
+      {},
+    );
+  }
   const res = await fetchForecastApi('/api/forecast/schedule/trigger', {
     method: 'POST',
   });
-  return (await res.json()) as { jobId: string };
+  return (await res.json()) as { jobId: string; job?: ForecastScheduleJobSpec };
 }
 
 export async function acknowledgeForecastAlerts(ids?: string[]): Promise<ForecastScheduleState> {

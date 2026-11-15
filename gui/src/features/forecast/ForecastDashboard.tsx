@@ -12,6 +12,7 @@ import GeoPreviewMap from './GeoPreviewMap';
 import {
   compareRegionalCells,
   formatBriefingMarkdown,
+  formatDischargeM3s,
   formatEnsembleMemberLabel,
   formatHourlyCsv,
   formatHydroPropagationBadge,
@@ -1130,7 +1131,7 @@ export default function ForecastDashboard({
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     <strong className="forecast-mono" style={{ fontSize: '0.94rem' }}>
-                      {(regional.outlet_discharge_peak_m3s ?? 0).toFixed(1)} m³/s
+                      {formatDischargeM3s(regional.outlet_discharge_peak_m3s ?? 0)} m³/s
                     </strong>
                     {regional.min_slope_fos != null && (
                       <span
@@ -1291,8 +1292,8 @@ export default function ForecastDashboard({
                         <span>
                           {en ? 'Peak Q (P10 / P50 / P90)' : '洪峰流量 (P10 / P50 / P90)'}:{' '}
                           <strong>
-                            {qSpan[0].toFixed(1)} / {qSpan[1].toFixed(1)} / {qSpan[2].toFixed(1)}{' '}
-                            m³/s
+                            {formatDischargeM3s(qSpan[0])} / {formatDischargeM3s(qSpan[1])} /{' '}
+                            {formatDischargeM3s(qSpan[2])} m³/s
                           </strong>
                         </span>
                       )}
@@ -1335,7 +1336,7 @@ export default function ForecastDashboard({
                           <td className="forecast-mono">{m.peak_runoff_mm_h.toFixed(2)} mm/h</td>
                           <td className="forecast-mono">
                             {m.peak_discharge_m3s != null
-                              ? `${m.peak_discharge_m3s.toFixed(1)} m³/s`
+                              ? `${formatDischargeM3s(m.peak_discharge_m3s)} m³/s`
                               : '—'}
                           </td>
                           <td className="forecast-mono">{m.peak_soil_sat_pct.toFixed(1)}%</td>
@@ -1520,9 +1521,9 @@ export default function ForecastDashboard({
                       </td>
                       <td className="forecast-mono">{o.drainage_area_km2.toFixed(0)} km²</td>
                       <td className="forecast-mono">
-                        <strong>{o.peak_discharge_m3s.toFixed(1)}</strong>
+                        <strong>{formatDischargeM3s(o.peak_discharge_m3s)}</strong>
                       </td>
-                      <td className="forecast-mono">{o.bankfull_discharge_m3s.toFixed(1)}</td>
+                      <td className="forecast-mono">{formatDischargeM3s(o.bankfull_discharge_m3s)}</td>
                       <td className="forecast-mono">{o.peak_stage_ratio.toFixed(2)}×</td>
                       <td className="forecast-mono">{o.peak_flood_depth_m.toFixed(2)} m</td>
                     </tr>
@@ -2245,8 +2246,8 @@ export default function ForecastDashboard({
                             <span>
                               {en ? 'Routed Q Peak:' : '汇流峰值流量：'}{' '}
                               <strong>
-                                {(regionalStats.activeCell.routed_discharge_peak_m3s ?? 0).toFixed(
-                                  2,
+                                {formatDischargeM3s(
+                                  regionalStats.activeCell.routed_discharge_peak_m3s ?? 0,
                                 )}{' '}
                                 m³/s
                               </strong>
@@ -2430,7 +2431,7 @@ export default function ForecastDashboard({
                               {regional.hydro_coupled && (
                                 <>
                                   <td className="forecast-mono">
-                                    {(cell.routed_discharge_peak_m3s ?? 0).toFixed(1)}
+                                    {formatDischargeM3s(cell.routed_discharge_peak_m3s ?? 0)}
                                   </td>
                                   <td className="forecast-mono">
                                     {(cell.slope_fos_min ?? 9.99).toFixed(2)}

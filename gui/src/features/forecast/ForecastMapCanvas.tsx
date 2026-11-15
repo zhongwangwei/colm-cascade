@@ -14,6 +14,7 @@ import {
   deltaColorScale,
   exposureCategoryMeta,
   extractIsoContours,
+  formatDischargeM3s,
   formatLayerValue,
   formatSignedDelta,
   getDeltaLegendStops,
@@ -640,11 +641,26 @@ export default function ForecastMapCanvas({
   const activeTimeIso = report?.series.time_iso[clampedHour] ?? '';
   const t0Index = report?.summary.t0_index ?? 0;
   const hasHydro = Boolean(report?.summary.hydro_coupled || reg?.hydro_coupled);
+  const hasEnsembleSpatial = Boolean(
+    (report?.summary.ensemble_member_count ?? 0) >= 2 ||
+      report?.summary.prob_24h_ge25_pct != null ||
+      reg?.cells.some(
+        (c) =>
+          c.prob_hydro_exceed_pct != null ||
+          c.prob_24h_ge25_pct != null ||
+          c.ensemble_discharge_p90_m3s != null ||
+          c.ensemble_precip_p90_mm != null,
+      ),
+  );
 
   const isDeltaActive = Boolean(compareReport && report && showDeltaChoropleth);
   const visibleLayers = useMemo(
-    () => SPATIAL_LAYER_OPTIONS.filter((opt) => !opt.requiresHydro || hasHydro),
-    [hasHydro],
+    () =>
+      SPATIAL_LAYER_OPTIONS.filter(
+        (opt) =>
+          (!opt.requiresHydro || hasHydro) && (!opt.requiresEnsemble || hasEnsembleSpatial),
+      ),
+    [hasHydro, hasEnsembleSpatial],
   );
   const legendStops = useMemo(
     () =>
@@ -1649,7 +1665,7 @@ export default function ForecastMapCanvas({
                     strokeWidth={o.rank === 1 ? 2.1 : 1.5}
                   />
                   <text x={9} y={3.5} className="wf-marker-tag wf-outlet-tag">
-                    🌊 O{o.rank} {o.peak_discharge_m3s.toFixed(0)} m³/s
+                    🌊 O{o.rank} {formatDischargeM3s(o.peak_discharge_m3s)} m³/s
                   </text>
                 </g>
               );
@@ -2276,7 +2292,7 @@ export default function ForecastMapCanvas({
             <span>R: {calloutTarget.runoff.toFixed(2)}mm/h</span>
             <span>Sat: {calloutTarget.sat.toFixed(0)}%</span>
             {calloutTarget.discharge != null && (
-              <span>Q: {calloutTarget.discharge.toFixed(1)}m³/s</span>
+              <span>Q: {formatDischargeM3s(calloutTarget.discharge)}m³/s</span>
             )}
             {calloutTarget.fos != null && <span>FoS: {calloutTarget.fos.toFixed(2)}</span>}
           </div>

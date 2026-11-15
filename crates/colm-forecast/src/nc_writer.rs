@@ -52,6 +52,28 @@ pub fn iso_to_epoch_seconds(s: &str) -> Option<i64> {
     Some(days * 86400 + (h as i64) * 3600 + (min as i64) * 60)
 }
 
+fn has_valid_wind_direction(hourly: &HourlyData) -> bool {
+    hourly
+        .wind_direction_10m
+        .iter()
+        .any(|v| v.is_some_and(f64::is_finite))
+}
+
+/// Convert meteorological 10m speed + direction ("from", clockwise from N) into
+/// eastward (`Wind_E`) and northward (`Wind_N`) wind components in m/s.
+#[inline]
+pub(crate) fn decompose_vector_wind(speed_ms: f32, dir_from_deg: Option<f64>) -> (f32, f32) {
+    match dir_from_deg.filter(|d| d.is_finite()) {
+        Some(deg) => {
+            let rad = deg.to_radians();
+            let u = -(speed_ms as f64) * rad.sin();
+            let v = -(speed_ms as f64) * rad.cos();
+            (u as f32, v as f32)
+        }
+        None => (speed_ms, 0.0),
+    }
+}
+
 /// Write HourlyData into a CoLM standard Point Forcing NetCDF file with source attribution.
 pub fn write_point_forcing_nc(
     data: &HourlyData,
@@ -90,12 +112,15 @@ pub fn write_point_forcing_nc_with_meta(
 
     let time_unit = format!("seconds since {y0:04}-{m0:02}-{d0:02} {h0:02}:{min0:02}:00");
 
+    let use_vector_wind = has_valid_wind_direction(data);
     let mut time_secs = Vec::with_capacity(n);
     let mut tair = Vec::with_capacity(n);
     let mut qair = Vec::with_capacity(n);
     let mut psurf = Vec::with_capacity(n);
     let mut precip = Vec::with_capacity(n);
-    let mut wind = Vec::with_capacity(n);
+    let mut wind = Vec::with_capacity(if use_vector_wind { 0 } else { n });
+    let mut wind_e = Vec::with_capacity(if use_vector_wind { n } else { 0 });
+    let mut wind_n = Vec::with_capacity(if use_vector_wind { n } else { 0 });
     let mut swdown = Vec::with_capacity(n);
     let mut lwdown = Vec::with_capacity(n);
 
@@ -144,7 +169,14 @@ pub fn write_point_forcing_nc_with_meta(
         qair.push(step.q_air);
         psurf.push(step.p_surf);
         precip.push(step.precip);
-        wind.push(step.wind);
+        if use_vector_wind {
+            let dir = data.wind_direction_10m.get(i).copied().flatten();
+            let (u, v) = decompose_vector_wind(step.wind, dir);
+            wind_e.push(u);
+            wind_n.push(v);
+        } else {
+            wind.push(step.wind);
+        }
         swdown.push(step.sw_down);
         lwdown.push(direct_lw.unwrap_or(step.lw_down));
     }
@@ -201,7 +233,12 @@ pub fn write_point_forcing_nc_with_meta(
         write_3d_var!("Qair", "kg/kg", "Near surface specific humidity", qair);
         write_3d_var!("Psurf", "Pa", "Surface air pressure", psurf);
         write_3d_var!("Precip", "kg/m2/s", "Precipitation rate", precip);
-        write_3d_var!("Wind", "m/s", "Scalar windspeed", wind);
+        if use_vector_wind {
+            write_3d_var!("Wind_E", "m/s", "10m eastward wind component", wind_e);
+            write_3d_var!("Wind_N", "m/s", "10m northward wind component", wind_n);
+        } else {
+            write_3d_var!("Wind", "m/s", "Scalar windspeed", wind);
+        }
         write_3d_var!(
             "SWdown",
             "W/m2",
@@ -268,12 +305,32 @@ pub fn write_regional_forcing_nc_with_meta(
         }
     }
 
+    let use_vector_wind = grid
+        .cell_data
+        .iter()
+        .flatten()
+        .any(has_valid_wind_direction);
+
     let fill = -9999.0f32;
     let mut tair = vec![fill; total_elements];
     let mut qair = vec![fill; total_elements];
     let mut psurf = vec![fill; total_elements];
     let mut precip = vec![fill; total_elements];
-    let mut wind = vec![fill; total_elements];
+    let mut wind = if use_vector_wind {
+        Vec::new()
+    } else {
+        vec![fill; total_elements]
+    };
+    let mut wind_e = if use_vector_wind {
+        vec![fill; total_elements]
+    } else {
+        Vec::new()
+    };
+    let mut wind_n = if use_vector_wind {
+        vec![fill; total_elements]
+    } else {
+        Vec::new()
+    };
     let mut swdown = vec![fill; total_elements];
     let mut lwdown = vec![fill; total_elements];
 
@@ -336,7 +393,14 @@ pub fn write_regional_forcing_nc_with_meta(
                 qair[out_idx] = step.q_air;
                 psurf[out_idx] = step.p_surf;
                 precip[out_idx] = step.precip;
-                wind[out_idx] = step.wind;
+                if use_vector_wind {
+                    let dir = hourly.wind_direction_10m.get(t).copied().flatten();
+                    let (u, v) = decompose_vector_wind(step.wind, dir);
+                    wind_e[out_idx] = u;
+                    wind_n[out_idx] = v;
+                } else {
+                    wind[out_idx] = step.wind;
+                }
                 swdown[out_idx] = step.sw_down;
                 lwdown[out_idx] = direct_lw.unwrap_or(step.lw_down);
             }
@@ -394,7 +458,12 @@ pub fn write_regional_forcing_nc_with_meta(
         write_3d_reg_var!("Qair", "kg/kg", "Near surface specific humidity", qair);
         write_3d_reg_var!("Psurf", "Pa", "Surface air pressure", psurf);
         write_3d_reg_var!("Precip", "kg/m2/s", "Precipitation rate", precip);
-        write_3d_reg_var!("Wind", "m/s", "Scalar windspeed", wind);
+        if use_vector_wind {
+            write_3d_reg_var!("Wind_E", "m/s", "10m eastward wind component", wind_e);
+            write_3d_reg_var!("Wind_N", "m/s", "10m northward wind component", wind_n);
+        } else {
+            write_3d_reg_var!("Wind", "m/s", "Scalar windspeed", wind);
+        }
         write_3d_reg_var!(
             "SWdown",
             "W/m2",
@@ -528,6 +597,41 @@ mod tests {
         let tair: Vec<f32> = nc.variable("Tair").unwrap().get_values(..).unwrap();
         assert_eq!(tair.len(), 2 * 3 * 3);
         assert!(tair[0] > 280.0);
+        assert!(nc.variable("Wind").is_some());
+        assert!(nc.variable("Wind_E").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_write_point_forcing_nc_uses_vector_wind_when_direction_present() {
+        let dir = std::env::temp_dir().join(format!("colm_forecast_nc_vecw_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let nc_path = dir.join("test_vector_wind.nc");
+        let data = HourlyData {
+            time: vec![
+                "2026-11-12T00:00".to_string(),
+                "2026-11-12T01:00".to_string(),
+            ],
+            temperature_2m: vec![Some(15.0), Some(15.5)],
+            dew_point_2m: vec![Some(10.0), Some(10.0)],
+            surface_pressure: vec![Some(1013.25), Some(1013.25)],
+            precipitation: vec![Some(0.0), Some(0.0)],
+            wind_speed_10m: vec![Some(4.0), Some(5.0)],
+            wind_direction_10m: vec![Some(90.0), Some(180.0)],
+            shortwave_radiation: vec![Some(100.0), Some(120.0)],
+            cloud_cover: vec![Some(20.0), Some(20.0)],
+            ..Default::default()
+        };
+        write_point_forcing_nc(&data, 23.13, 113.26, &nc_path).unwrap();
+
+        let nc = netcdf::open(&nc_path).unwrap();
+        assert!(nc.variable("Wind").is_none());
+        let u: Vec<f32> = nc.variable("Wind_E").unwrap().get_values(..).unwrap();
+        let v: Vec<f32> = nc.variable("Wind_N").unwrap().get_values(..).unwrap();
+        assert!((u[0] + 4.0).abs() < 1e-4, "90 deg from E => u=-4");
+        assert!(v[0].abs() < 1e-4, "90 deg from E => v=0");
+        assert!(u[1].abs() < 1e-4, "180 deg from S => u=0");
+        assert!((v[1] - 5.0).abs() < 1e-4, "180 deg from S => v=+5");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

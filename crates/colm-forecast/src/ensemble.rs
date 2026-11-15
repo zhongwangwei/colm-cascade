@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{bail, Result};
 
-use crate::client::HourlyData;
+use crate::client::{EnsembleMemberForcing, HourlyData};
 use crate::ecmwf_open_data::{fetch_ecmwf_aifs_025_grid, fetch_ecmwf_open_data_ifs_grid};
 use crate::ifs_ens::compute_member_probabilistic_stats;
 use crate::noaa_gfs::fetch_noaa_gfs_025_grid;
-use crate::region::{RegionalGridSpec, RegionalHourlyGrid};
+use crate::region::{RegionalEnsembleMemberGrid, RegionalGridSpec, RegionalHourlyGrid};
 use crate::{fetch_ecmwf_aifs_025, fetch_ecmwf_open_data_ifs, fetch_noaa_gfs_025};
 
 const ENSEMBLE_WEIGHTS: [(&str, f64); 3] = [
@@ -164,13 +164,35 @@ pub fn fetch_multi_model_ensemble_grid(
         );
     }
 
+    let active_refs: Vec<(&str, f64, &RegionalHourlyGrid)> = active_grids
+        .iter()
+        .map(|(id, w, g)| (*id, *w, g))
+        .collect();
+    assemble_multi_model_ensemble_grid(spec, &active_refs, past_days)
+}
+
+fn assemble_multi_model_ensemble_grid(
+    spec: &RegionalGridSpec,
+    active_grids: &[(&str, f64, &RegionalHourlyGrid)],
+    past_days: u32,
+) -> Result<RegionalHourlyGrid> {
     let active_cells = spec.active_cells();
+    let ny = spec.ny();
+    let nx = spec.nx();
     let mut blended_series = Vec::with_capacity(active_cells.len());
+    let mut member_grids: Vec<RegionalEnsembleMemberGrid> = active_grids
+        .iter()
+        .map(|(id, weight, _)| RegionalEnsembleMemberGrid {
+            member_id: (*id).to_string(),
+            weight: *weight,
+            cell_data: vec![None; ny * nx],
+        })
+        .collect();
 
     for (iy, ix, _, _) in &active_cells {
-        let cell_idx = iy * spec.nx() + ix;
+        let cell_idx = iy * nx + ix;
         let mut member_refs = Vec::new();
-        for (id, weight, grid) in &active_grids {
+        for (id, weight, grid) in active_grids {
             if let Some(hourly) = grid.cell_data.get(cell_idx).and_then(|opt| opt.as_ref()) {
                 member_refs.push((*id, *weight, hourly));
             }
@@ -178,10 +200,36 @@ pub fn fetch_multi_model_ensemble_grid(
         if member_refs.len() < 2 {
             bail!("Cell at ({iy}, {ix}) has fewer than 2 active members in multi_model grid");
         }
-        blended_series.push(blend_hourly_members_with_past(&member_refs, past_days)?);
+        let mut blended_cell = blend_hourly_members_with_past(&member_refs, past_days)?;
+        let cell_members = std::mem::take(&mut blended_cell.ensemble_members);
+        for mem in cell_members {
+            if let Some(mg) = member_grids
+                .iter_mut()
+                .find(|g| g.member_id == mem.member_id)
+            {
+                mg.cell_data[cell_idx] = Some(mem.hourly);
+            }
+        }
+        blended_series.push(blended_cell);
     }
 
-    RegionalHourlyGrid::from_active_series(spec.clone(), blended_series)
+    let mut grid = RegionalHourlyGrid::from_active_series(spec.clone(), blended_series)?;
+    let w_sum: f64 = member_grids
+        .iter()
+        .filter(|mg| mg.cell_data.iter().any(Option::is_some))
+        .map(|mg| mg.weight)
+        .sum();
+    grid.ensemble_members = member_grids
+        .into_iter()
+        .filter(|mg| mg.cell_data.iter().any(Option::is_some))
+        .map(|mut mg| {
+            if w_sum > 0.0 {
+                mg.weight /= w_sum;
+            }
+            mg
+        })
+        .collect();
+    Ok(grid)
 }
 
 fn weighted_opt(
@@ -462,6 +510,62 @@ pub(crate) fn blend_hourly_members_with_past(
     let temp_slices: Vec<&[Option<f64>]> = temp_aligned.iter().map(Vec::as_slice).collect();
     let stats = compute_member_probabilistic_stats(&precip_slices, &temp_slices, n, t0_idx);
 
+    let slice_field = |src: &[Option<f64>], tmap: &HashMap<&str, usize>, clamp_non_neg: bool| {
+        common_times
+            .iter()
+            .map(|ts| {
+                tmap.get(ts.as_str())
+                    .and_then(|&idx| src.get(idx).copied().flatten())
+                    .filter(|v| v.is_finite())
+                    .map(|v| if clamp_non_neg { v.max(0.0) } else { v })
+            })
+            .collect::<Vec<Option<f64>>>()
+    };
+    let total_weight: f64 = members
+        .iter()
+        .map(|(_, w, _)| (*w).max(0.0))
+        .sum();
+    let ensemble_members: Vec<EnsembleMemberForcing> = members
+        .iter()
+        .enumerate()
+        .map(|(mi, (id, w, data))| {
+            let tmap = &time_maps[mi];
+            let norm_w = if total_weight > 0.0 {
+                (*w).max(0.0) / total_weight
+            } else {
+                1.0 / (members.len() as f64)
+            };
+            EnsembleMemberForcing {
+                member_id: (*id).to_string(),
+                weight: norm_w,
+                hourly: HourlyData {
+                    time: common_times.clone(),
+                    temperature_2m: slice_field(&data.temperature_2m, tmap, false),
+                    dew_point_2m: slice_field(&data.dew_point_2m, tmap, false),
+                    surface_pressure: slice_field(&data.surface_pressure, tmap, true),
+                    precipitation: slice_field(&data.precipitation, tmap, true),
+                    wind_speed_10m: slice_field(&data.wind_speed_10m, tmap, true),
+                    wind_direction_10m: slice_field(&data.wind_direction_10m, tmap, false),
+                    shortwave_radiation: slice_field(&data.shortwave_radiation, tmap, true),
+                    cloud_cover: slice_field(&data.cloud_cover, tmap, true),
+                    soil_temperature_0_to_7cm: slice_field(&data.soil_temperature_0_to_7cm, tmap, false),
+                    soil_temperature_7_to_28cm: slice_field(&data.soil_temperature_7_to_28cm, tmap, false),
+                    soil_temperature_28_to_100cm: slice_field(&data.soil_temperature_28_to_100cm, tmap, false),
+                    soil_temperature_100_to_289cm: slice_field(&data.soil_temperature_100_to_289cm, tmap, false),
+                    soil_moisture_0_to_7cm: slice_field(&data.soil_moisture_0_to_7cm, tmap, true),
+                    soil_moisture_7_to_28cm: slice_field(&data.soil_moisture_7_to_28cm, tmap, true),
+                    soil_moisture_28_to_100cm: slice_field(&data.soil_moisture_28_to_100cm, tmap, true),
+                    soil_moisture_100_to_289cm: slice_field(&data.soil_moisture_100_to_289cm, tmap, true),
+                    snow_depth: slice_field(&data.snow_depth, tmap, true),
+                    longwave_radiation: slice_field(&data.longwave_radiation, tmap, true),
+                    elevation_m: data.elevation_m,
+                    t0_index_hint: Some(t0_idx),
+                    ..Default::default()
+                },
+            }
+        })
+        .collect();
+
     Ok(HourlyData {
         time: common_times,
         temperature_2m,
@@ -495,6 +599,7 @@ pub(crate) fn blend_hourly_members_with_past(
         total_precip_quantiles_mm: stats.total_precip_quantiles_mm,
         prob_24h_ge25_pct: stats.prob_24h_ge25_pct,
         prob_24h_ge50_pct: stats.prob_24h_ge50_pct,
+        ensemble_members,
     })
 }
 
@@ -641,5 +746,63 @@ mod tests {
         assert_eq!(blended.prob_24h_ge50_pct, Some(33.3));
         // Totals: gfs=6.0, aifs=30.0, ifs=56.0 => P10=10.8, P50=30.0, P90=50.8
         assert_eq!(blended.total_precip_quantiles_mm, Some((10.8, 30.0, 50.8)));
+
+        // Coherent aligned members are preserved with normalized weights
+        assert_eq!(blended.ensemble_members.len(), 3);
+        let w_tot: f64 = blended.ensemble_members.iter().map(|m| m.weight).sum();
+        assert!((w_tot - 1.0).abs() < 1e-9);
+        assert_eq!(blended.ensemble_members[0].member_id, "ecmwf_ifs_official");
+        assert_eq!(
+            blended.ensemble_members[0].hourly.precipitation[25],
+            Some(11.0)
+        );
+    }
+
+    #[test]
+    fn assembles_multi_model_grid_with_coherent_member_grids() {
+        let spec = RegionalGridSpec {
+            mode: crate::region::SpatialDomainKind::Bbox,
+            bbox: crate::region::BoundingBox {
+                south: 30.0,
+                west: 103.0,
+                north: 30.25,
+                east: 103.0,
+            },
+            step_deg: 0.25,
+            lats: vec![30.0, 30.25],
+            lons: vec![103.0],
+            active_mask: vec![true, true],
+            polygon: Vec::new(),
+        };
+        let times = ["2026-11-12T00:00", "2026-11-12T01:00"];
+        let g_ifs = RegionalHourlyGrid::from_active_series(
+            spec.clone(),
+            vec![
+                mk_member(&times, &[10.0, 12.0], &[1.0, 5.0], None, 500.0),
+                mk_member(&times, &[9.0, 11.0], &[2.0, 6.0], None, 600.0),
+            ],
+        )
+        .unwrap();
+        let g_gfs = RegionalHourlyGrid::from_active_series(
+            spec.clone(),
+            vec![
+                mk_member(&times, &[14.0, 16.0], &[0.0, 1.0], None, 500.0),
+                mk_member(&times, &[13.0, 15.0], &[0.5, 1.5], None, 600.0),
+            ],
+        )
+        .unwrap();
+        let assembled = assemble_multi_model_ensemble_grid(
+            &spec,
+            &[("ecmwf_ifs_official", 0.45, &g_ifs), ("noaa_gfs", 0.25, &g_gfs)],
+            0,
+        )
+        .unwrap();
+        assert_eq!(assembled.ensemble_members.len(), 2);
+        assert_eq!(assembled.ensemble_members[0].member_id, "ecmwf_ifs_official");
+        assert_eq!(assembled.ensemble_members[1].member_id, "noaa_gfs");
+        let ifs_c0 = assembled.ensemble_members[0].cell_data[0].as_ref().unwrap();
+        let ifs_c1 = assembled.ensemble_members[0].cell_data[1].as_ref().unwrap();
+        assert_eq!(ifs_c0.precipitation[1], Some(5.0));
+        assert_eq!(ifs_c1.precipitation[1], Some(6.0));
     }
 }

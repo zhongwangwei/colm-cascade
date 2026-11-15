@@ -80,6 +80,18 @@ pub struct HourlyData {
     /// Probability (%) across ensemble members that forecast max 24h precipitation >= 50 mm.
     #[serde(skip)]
     pub prob_24h_ge50_pct: Option<f64>,
+    /// Physically coherent ensemble member forcing trajectories when available
+    /// (`ifs_ens_p10`/`p50`/`p90` or `ecmwf_ifs_official`/`ecmwf_aifs025`/`noaa_gfs`).
+    #[serde(skip)]
+    pub ensemble_members: Vec<EnsembleMemberForcing>,
+}
+
+/// Single physically coherent ensemble member atmospheric forcing trajectory.
+#[derive(Debug, Clone)]
+pub struct EnsembleMemberForcing {
+    pub member_id: String,
+    pub weight: f64,
+    pub hourly: HourlyData,
 }
 
 #[derive(Debug, Deserialize)]

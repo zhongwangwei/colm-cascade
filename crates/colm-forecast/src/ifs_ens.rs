@@ -9,8 +9,8 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 
-use crate::client::{vector_mean_wind_dir_deg, HourlyData};
-use crate::region::{RegionalGridSpec, RegionalHourlyGrid};
+use crate::client::{vector_mean_wind_dir_deg, EnsembleMemberForcing, HourlyData};
+use crate::region::{RegionalEnsembleMemberGrid, RegionalGridSpec, RegionalHourlyGrid};
 
 const ENSEMBLE_VARIABLES: &str = concat!(
     "temperature_2m,dew_point_2m,surface_pressure,precipitation,wind_speed_10m,wind_direction_10m,",
@@ -196,6 +196,148 @@ fn member_mean_at(members: &[Vec<Option<f64>>], t: usize) -> Option<f64> {
     }
 }
 
+fn member_or_mean_at(members: &[Vec<Option<f64>>], m_idx: Option<usize>, t: usize) -> Option<f64> {
+    if let Some(mi) = m_idx {
+        if let Some(v) = members.get(mi).and_then(|m| m.get(t).copied().flatten()) {
+            return Some(v);
+        }
+    }
+    member_mean_at(members, t)
+}
+
+fn member_forecast_precip_total(
+    loc: &ParsedEnsLocation,
+    m_idx: usize,
+    trim_start: usize,
+    trim_end: usize,
+    t0_idx: usize,
+) -> f64 {
+    let abs_start = (trim_start + t0_idx).min(trim_end);
+    loc.precip_members
+        .get(m_idx)
+        .map(|series| {
+            series[abs_start..trim_end]
+                .iter()
+                .filter_map(|&v| v.filter(|x| x.is_finite()).map(|x| x.max(0.0)))
+                .sum()
+        })
+        .unwrap_or(0.0)
+}
+
+fn pick_quantile_member_indices(ranked: &[usize]) -> [(&'static str, f64, usize); 3] {
+    let pick = |q: f64| -> usize {
+        let pos = ((ranked.len() - 1) as f64 * q).round() as usize;
+        ranked[pos.min(ranked.len() - 1)]
+    };
+    [
+        ("ifs_ens_p10", 0.25, pick(0.10)),
+        ("ifs_ens_p50", 0.50, pick(0.50)),
+        ("ifs_ens_p90", 0.25, pick(0.90)),
+    ]
+}
+
+fn extract_coherent_series(
+    loc: &ParsedEnsLocation,
+    trim_start: usize,
+    trim_end: usize,
+    t0_idx: usize,
+    stats: Option<MemberProbStats>,
+    member_idx: Option<usize>,
+) -> HourlyData {
+    let mut out = if let Some(stats) = stats {
+        HourlyData {
+            time: loc.time[trim_start..trim_end].to_vec(),
+            elevation_m: loc.elevation_m,
+            ensemble_member_count: Some(stats.ensemble_member_count),
+            t0_index_hint: Some(t0_idx),
+            precip_p10: stats.precip_p10,
+            precip_p50: stats.precip_p50,
+            precip_p90: stats.precip_p90,
+            temp_p10: stats.temp_p10,
+            temp_p90: stats.temp_p90,
+            precip_prob_ge3_pct: stats.precip_prob_ge3_pct,
+            precip_prob_ge10_pct: stats.precip_prob_ge10_pct,
+            total_precip_quantiles_mm: stats.total_precip_quantiles_mm,
+            prob_24h_ge25_pct: stats.prob_24h_ge25_pct,
+            prob_24h_ge50_pct: stats.prob_24h_ge50_pct,
+            ..Default::default()
+        }
+    } else {
+        HourlyData {
+            time: loc.time[trim_start..trim_end].to_vec(),
+            elevation_m: loc.elevation_m,
+            t0_index_hint: Some(t0_idx),
+            ..Default::default()
+        }
+    };
+
+    for t in trim_start..trim_end {
+        out.temperature_2m
+            .push(member_or_mean_at(&loc.temp_members, member_idx, t));
+        out.dew_point_2m
+            .push(member_or_mean_at(&loc.dew_members, member_idx, t));
+        out.surface_pressure
+            .push(member_or_mean_at(&loc.psurf_members, member_idx, t));
+        out.precipitation
+            .push(member_or_mean_at(&loc.precip_members, member_idx, t).map(|v| v.max(0.0)));
+        out.wind_speed_10m
+            .push(member_or_mean_at(&loc.wind_members, member_idx, t).map(|v| v.max(0.0)));
+        let wind_dir = if let Some(mi) = member_idx {
+            loc.wind_dir_members
+                .get(mi)
+                .and_then(|m| m.get(t).copied().flatten())
+                .map(|d| d.rem_euclid(360.0))
+                .or_else(|| mean_wind_dir_at(loc, t))
+        } else {
+            mean_wind_dir_at(loc, t)
+        };
+        out.wind_direction_10m.push(wind_dir);
+        out.shortwave_radiation
+            .push(member_or_mean_at(&loc.sw_members, member_idx, t).map(|v| v.max(0.0)));
+        out.cloud_cover.push(
+            member_or_mean_at(&loc.cloud_members, member_idx, t).map(|v| v.clamp(0.0, 100.0)),
+        );
+        out.soil_temperature_0_to_7cm
+            .push(member_or_mean_at(&loc.soil_t0_7, member_idx, t));
+        out.soil_temperature_7_to_28cm
+            .push(member_or_mean_at(&loc.soil_t7_28, member_idx, t));
+        out.soil_temperature_28_to_100cm
+            .push(member_or_mean_at(&loc.soil_t28_100, member_idx, t));
+        out.soil_temperature_100_to_289cm
+            .push(member_or_mean_at(&loc.soil_t100_289, member_idx, t));
+        out.soil_moisture_0_to_7cm
+            .push(member_or_mean_at(&loc.soil_m0_7, member_idx, t));
+        out.soil_moisture_7_to_28cm
+            .push(member_or_mean_at(&loc.soil_m7_28, member_idx, t));
+        out.soil_moisture_28_to_100cm
+            .push(member_or_mean_at(&loc.soil_m28_100, member_idx, t));
+        out.soil_moisture_100_to_289cm
+            .push(member_or_mean_at(&loc.soil_m100_289, member_idx, t));
+        out.snow_depth
+            .push(member_or_mean_at(&loc.snow_depth, member_idx, t).map(|v| v.max(0.0)));
+    }
+
+    out
+}
+
+fn mean_wind_dir_at(loc: &ParsedEnsLocation, t: usize) -> Option<f64> {
+    let dir_samples: Vec<(f64, f64, f64)> = loc
+        .wind_dir_members
+        .iter()
+        .enumerate()
+        .filter_map(|(mi, m)| {
+            let dir = m.get(t).copied().flatten()?;
+            let spd = loc
+                .wind_members
+                .get(mi)
+                .and_then(|wm| wm.get(t).copied().flatten())
+                .unwrap_or(2.0);
+            Some((spd, dir, 1.0))
+        })
+        .collect();
+    vector_mean_wind_dir_deg(&dir_samples)
+}
+
 /// Aggregated pointwise quantiles, exceedance probabilities, and event totals across ensemble members.
 pub(crate) struct MemberProbStats {
     pub ensemble_member_count: u32,
@@ -350,72 +492,26 @@ fn finalize_location(
         .collect();
     let stats = compute_member_probabilistic_stats(&precip_slices, &temp_slices, n, t0_idx);
 
-    let mut out = HourlyData {
-        time: loc.time[trim_start..trim_end].to_vec(),
-        elevation_m: loc.elevation_m,
-        ensemble_member_count: Some(stats.ensemble_member_count),
-        t0_index_hint: Some(t0_idx),
-        precip_p10: stats.precip_p10,
-        precip_p50: stats.precip_p50,
-        precip_p90: stats.precip_p90,
-        temp_p10: stats.temp_p10,
-        temp_p90: stats.temp_p90,
-        precip_prob_ge3_pct: stats.precip_prob_ge3_pct,
-        precip_prob_ge10_pct: stats.precip_prob_ge10_pct,
-        total_precip_quantiles_mm: stats.total_precip_quantiles_mm,
-        prob_24h_ge25_pct: stats.prob_24h_ge25_pct,
-        prob_24h_ge50_pct: stats.prob_24h_ge50_pct,
-        ..Default::default()
-    };
-
-    for t in trim_start..trim_end {
-        out.temperature_2m
-            .push(member_mean_at(&loc.temp_members, t));
-        out.dew_point_2m.push(member_mean_at(&loc.dew_members, t));
-        out.surface_pressure
-            .push(member_mean_at(&loc.psurf_members, t));
-        out.precipitation
-            .push(member_mean_at(&loc.precip_members, t).map(|v| v.max(0.0)));
-        out.wind_speed_10m
-            .push(member_mean_at(&loc.wind_members, t).map(|v| v.max(0.0)));
-        let dir_samples: Vec<(f64, f64, f64)> = loc
-            .wind_dir_members
-            .iter()
-            .enumerate()
-            .filter_map(|(mi, m)| {
-                let dir = m.get(t).copied().flatten()?;
-                let spd = loc
-                    .wind_members
-                    .get(mi)
-                    .and_then(|wm| wm.get(t).copied().flatten())
-                    .unwrap_or(2.0);
-                Some((spd, dir, 1.0))
+    let mut out = extract_coherent_series(loc, trim_start, trim_end, t0_idx, Some(stats), None);
+    let n_members = loc.precip_members.len();
+    if n_members >= 2 {
+        let mut ranked_totals: Vec<(usize, f64)> = (0..n_members)
+            .map(|mi| {
+                (
+                    mi,
+                    member_forecast_precip_total(loc, mi, trim_start, trim_end, t0_idx),
+                )
             })
             .collect();
-        out.wind_direction_10m
-            .push(vector_mean_wind_dir_deg(&dir_samples));
-        out.shortwave_radiation
-            .push(member_mean_at(&loc.sw_members, t).map(|v| v.max(0.0)));
-        out.cloud_cover
-            .push(member_mean_at(&loc.cloud_members, t).map(|v| v.clamp(0.0, 100.0)));
-        out.soil_temperature_0_to_7cm
-            .push(member_mean_at(&loc.soil_t0_7, t));
-        out.soil_temperature_7_to_28cm
-            .push(member_mean_at(&loc.soil_t7_28, t));
-        out.soil_temperature_28_to_100cm
-            .push(member_mean_at(&loc.soil_t28_100, t));
-        out.soil_temperature_100_to_289cm
-            .push(member_mean_at(&loc.soil_t100_289, t));
-        out.soil_moisture_0_to_7cm
-            .push(member_mean_at(&loc.soil_m0_7, t));
-        out.soil_moisture_7_to_28cm
-            .push(member_mean_at(&loc.soil_m7_28, t));
-        out.soil_moisture_28_to_100cm
-            .push(member_mean_at(&loc.soil_m28_100, t));
-        out.soil_moisture_100_to_289cm
-            .push(member_mean_at(&loc.soil_m100_289, t));
-        out.snow_depth
-            .push(member_mean_at(&loc.snow_depth, t).map(|v| v.max(0.0)));
+        ranked_totals.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let ranked_indices: Vec<usize> = ranked_totals.into_iter().map(|(mi, _)| mi).collect();
+        for (member_id, weight, mi) in pick_quantile_member_indices(&ranked_indices) {
+            out.ensemble_members.push(EnsembleMemberForcing {
+                member_id: member_id.to_string(),
+                weight,
+                hourly: extract_coherent_series(loc, trim_start, trim_end, t0_idx, None, Some(mi)),
+            });
+        }
     }
 
     Ok(out)
@@ -466,10 +562,7 @@ pub fn parse_ifs_ens_batch_response(
     finalize_aligned_locations(&locs, past_days)
 }
 
-fn finalize_aligned_locations(
-    locs: &[ParsedEnsLocation],
-    past_days: u32,
-) -> Result<Vec<HourlyData>> {
+fn common_valid_bounds(locs: &[ParsedEnsLocation]) -> Result<(usize, usize)> {
     if locs.is_empty() {
         bail!("No ensemble locations to finalize");
     }
@@ -483,9 +576,80 @@ fn finalize_aligned_locations(
     if start >= end {
         bail!("No overlapping valid ensemble timesteps across regional cells");
     }
+    Ok((start, end))
+}
+
+fn finalize_aligned_locations(
+    locs: &[ParsedEnsLocation],
+    past_days: u32,
+) -> Result<Vec<HourlyData>> {
+    let (start, end) = common_valid_bounds(locs)?;
     locs.iter()
         .map(|loc| finalize_location(loc, start, end, past_days))
         .collect()
+}
+
+fn build_ifs_ens_grid_from_raw(
+    spec: &RegionalGridSpec,
+    all_raw: &[ParsedEnsLocation],
+    past_days: u32,
+) -> Result<RegionalHourlyGrid> {
+    let active = spec.active_cells();
+    if all_raw.len() != active.len() {
+        bail!(
+            "IFS-ENS regional response count ({}) does not match active cells ({})",
+            all_raw.len(),
+            active.len()
+        );
+    }
+    let (start, end) = common_valid_bounds(all_raw)?;
+    let aligned: Vec<HourlyData> = all_raw
+        .iter()
+        .map(|loc| finalize_location(loc, start, end, past_days))
+        .collect::<Result<Vec<_>>>()?;
+    let mut grid = RegionalHourlyGrid::from_active_series(spec.clone(), aligned)?;
+
+    let n = end - start;
+    let t0_idx = ((past_days as usize) * 24)
+        .saturating_sub(start)
+        .min(n.saturating_sub(1));
+    let n_members = all_raw
+        .iter()
+        .map(|loc| loc.precip_members.len())
+        .min()
+        .unwrap_or(0);
+    if n_members >= 2 {
+        let mut ranked_totals: Vec<(usize, f64)> = (0..n_members)
+            .map(|mi| {
+                let mut w_sum = 0.0;
+                let mut p_sum = 0.0;
+                for (loc, &(_, _, lat, _)) in all_raw.iter().zip(active.iter()) {
+                    let w = lat.to_radians().cos().abs().max(0.1);
+                    w_sum += w;
+                    p_sum += w * member_forecast_precip_total(loc, mi, start, end, t0_idx);
+                }
+                (mi, if w_sum > 0.0 { p_sum / w_sum } else { 0.0 })
+            })
+            .collect();
+        ranked_totals.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let ranked_indices: Vec<usize> = ranked_totals.into_iter().map(|(mi, _)| mi).collect();
+        let ny = spec.ny();
+        let nx = spec.nx();
+        for (member_id, weight, selected_mi) in pick_quantile_member_indices(&ranked_indices) {
+            let mut cell_data = vec![None; ny * nx];
+            for (loc, &(iy, ix, _, _)) in all_raw.iter().zip(active.iter()) {
+                let series = extract_coherent_series(loc, start, end, t0_idx, None, Some(selected_mi));
+                cell_data[iy * nx + ix] = Some(series);
+            }
+            grid.ensemble_members.push(RegionalEnsembleMemberGrid {
+                member_id: member_id.to_string(),
+                weight,
+                cell_data,
+            });
+        }
+    }
+
+    Ok(grid)
 }
 
 fn build_ensemble_url(
@@ -566,8 +730,7 @@ pub fn fetch_ecmwf_ifs_ens_grid(
         all_raw.extend(parse_raw_locations(&resp_str, chunk.len())?);
     }
 
-    let aligned = finalize_aligned_locations(&all_raw, past_days)?;
-    RegionalHourlyGrid::from_active_series(spec.clone(), aligned)
+    build_ifs_ens_grid_from_raw(spec, &all_raw, past_days)
 }
 
 #[cfg(test)]
@@ -638,6 +801,74 @@ mod tests {
         // 2 of 5 members >= 25 mm/24h -> 40.0%, 1 of 5 >= 50 mm/24h -> 20.0%
         assert!((hourly.prob_24h_ge25_pct.unwrap() - 40.0).abs() < 1e-6);
         assert!((hourly.prob_24h_ge50_pct.unwrap() - 20.0).abs() < 1e-6);
+
+        // Coherent quantile trajectories should track member00 (0 mm), member02 (10 mm), member04 (55 mm)
+        assert_eq!(hourly.ensemble_members.len(), 3);
+        assert_eq!(hourly.ensemble_members[0].member_id, "ifs_ens_p10");
+        assert_eq!(hourly.ensemble_members[1].member_id, "ifs_ens_p50");
+        assert_eq!(hourly.ensemble_members[2].member_id, "ifs_ens_p90");
+        assert!((hourly.ensemble_members[0].hourly.temperature_2m[1].unwrap() - 6.0).abs() < 1e-6);
+        assert!((hourly.ensemble_members[0].hourly.precipitation[1].unwrap() - 0.0).abs() < 1e-6);
+        assert!((hourly.ensemble_members[1].hourly.temperature_2m[1].unwrap() - 8.0).abs() < 1e-6);
+        assert!((hourly.ensemble_members[1].hourly.precipitation[1].unwrap() - 5.0).abs() < 1e-6);
+        assert!((hourly.ensemble_members[2].hourly.temperature_2m[1].unwrap() - 10.0).abs() < 1e-6);
+        assert!((hourly.ensemble_members[2].hourly.precipitation[1].unwrap() - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn regional_ifs_ens_selects_spatially_coherent_domain_members() {
+        let spec = RegionalGridSpec {
+            mode: crate::region::SpatialDomainKind::Bbox,
+            bbox: crate::region::BoundingBox {
+                south: 30.0,
+                west: 103.0,
+                north: 30.25,
+                east: 103.0,
+            },
+            step_deg: 0.25,
+            lats: vec![30.0, 30.25],
+            lons: vec![103.0],
+            active_mask: vec![true, true],
+            polygon: Vec::new(),
+        };
+        let batch_json = r#"[
+            {
+                "elevation": 500.0,
+                "hourly": {
+                    "time": ["2026-11-12T00:00", "2026-11-12T01:00"],
+                    "temperature_2m": [15.0, 14.0],
+                    "temperature_2m_member01": [12.0, 11.0],
+                    "temperature_2m_member02": [9.0, 8.0],
+                    "precipitation": [1.0, 1.0],
+                    "precipitation_member01": [5.0, 5.0],
+                    "precipitation_member02": [20.0, 20.0]
+                }
+            },
+            {
+                "elevation": 800.0,
+                "hourly": {
+                    "time": ["2026-11-12T00:00", "2026-11-12T01:00"],
+                    "temperature_2m": [13.0, 12.0],
+                    "temperature_2m_member01": [10.0, 9.0],
+                    "temperature_2m_member02": [7.0, 6.0],
+                    "precipitation": [2.0, 2.0],
+                    "precipitation_member01": [6.0, 6.0],
+                    "precipitation_member02": [22.0, 22.0]
+                }
+            }
+        ]"#;
+        let raw = parse_raw_locations(batch_json, 2).unwrap();
+        let grid = build_ifs_ens_grid_from_raw(&spec, &raw, 0).unwrap();
+        assert_eq!(grid.ensemble_members.len(), 3);
+        let p90 = &grid.ensemble_members[2];
+        assert_eq!(p90.member_id, "ifs_ens_p90");
+        // Both cells in ifs_ens_p90 come consistently from member02
+        let c0 = p90.cell_data[0].as_ref().unwrap();
+        let c1 = p90.cell_data[1].as_ref().unwrap();
+        assert!((c0.precipitation[1].unwrap() - 20.0).abs() < 1e-6);
+        assert!((c0.temperature_2m[1].unwrap() - 8.0).abs() < 1e-6);
+        assert!((c1.precipitation[1].unwrap() - 22.0).abs() < 1e-6);
+        assert!((c1.temperature_2m[1].unwrap() - 6.0).abs() < 1e-6);
     }
 
     #[test]

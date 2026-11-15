@@ -9,7 +9,7 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
-use crate::client::HourlyData;
+use crate::client::{EnsembleMemberForcing, HourlyData};
 use crate::hazard::HazardAssessment;
 
 const EARTH_RADIUS_KM: f64 = 6371.0088;
@@ -441,11 +441,22 @@ impl RegionalGridSpec {
 }
 
 /// Complete NWP forcing grid across all `(iy, ix)` cells (`Some` iff `active_mask[iy*nx + ix]`).
+/// Single physically coherent ensemble member gridded atmospheric forcing.
+#[derive(Debug, Clone)]
+pub struct RegionalEnsembleMemberGrid {
+    pub member_id: String,
+    pub weight: f64,
+    /// Row-major `ny * nx` aligned to `RegionalHourlyGrid::spec`.
+    pub cell_data: Vec<Option<HourlyData>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RegionalHourlyGrid {
     pub spec: RegionalGridSpec,
     /// Row-major `ny * nx`.
     pub cell_data: Vec<Option<HourlyData>>,
+    /// Coherent ensemble member grids aligned to `spec` for nonlinear ensemble propagation.
+    pub ensemble_members: Vec<RegionalEnsembleMemberGrid>,
 }
 
 fn mean_opt_slice(
@@ -510,23 +521,59 @@ impl RegionalHourlyGrid {
                 cell_data.push(None);
             }
         }
-        Ok(Self { spec, cell_data })
+        Ok(Self {
+            spec,
+            cell_data,
+            ensemble_members: Vec::new(),
+        })
     }
 
-    /// Area (`cos(lat)`) weighted mean hourly series across all active cells.
+    /// Build a standalone `RegionalHourlyGrid` from one coherent ensemble member without nesting.
+    pub fn member_as_grid(&self, member: &RegionalEnsembleMemberGrid) -> Self {
+        Self {
+            spec: self.spec.clone(),
+            cell_data: member.cell_data.clone(),
+            ensemble_members: Vec::new(),
+        }
+    }
+
+    /// Area (`cos(lat)`) weighted mean hourly series across all active cells, propagating
+    /// coherent ensemble member grids through the same spatial area weighting.
     pub fn domain_mean_hourly(&self) -> Result<HourlyData> {
-        let nx = self.nx();
-        let mut weighted: Vec<(&HourlyData, f64)> = Vec::new();
-        for (idx, cell) in self.cell_data.iter().enumerate() {
-            if let Some(h) = cell.as_ref() {
-                let iy = idx / nx;
-                let w = self.spec.lats[iy].to_radians().cos().abs().max(0.1);
-                weighted.push((h, w));
+        let mut out = domain_mean_cells(&self.spec, &self.cell_data)?;
+        if !self.ensemble_members.is_empty() {
+            let mut propagated = Vec::with_capacity(self.ensemble_members.len());
+            for member in &self.ensemble_members {
+                if let Ok(member_mean) = domain_mean_cells(&self.spec, &member.cell_data) {
+                    propagated.push(EnsembleMemberForcing {
+                        member_id: member.member_id.clone(),
+                        weight: member.weight,
+                        hourly: member_mean,
+                    });
+                }
             }
+            out.ensemble_members = propagated;
         }
-        if weighted.is_empty() {
-            bail!("Cannot compute domain mean from empty active grid");
+        Ok(out)
+    }
+}
+
+fn domain_mean_cells(
+    spec: &RegionalGridSpec,
+    cell_data: &[Option<HourlyData>],
+) -> Result<HourlyData> {
+    let nx = spec.nx();
+    let mut weighted: Vec<(&HourlyData, f64)> = Vec::new();
+    for (idx, cell) in cell_data.iter().enumerate() {
+        if let Some(h) = cell.as_ref() {
+            let iy = idx / nx;
+            let w = spec.lats[iy].to_radians().cos().abs().max(0.1);
+            weighted.push((h, w));
         }
+    }
+    if weighted.is_empty() {
+        bail!("Cannot compute domain mean from empty active grid");
+    }
         let template = weighted[0].0;
         let n_t = template.time.len();
         let mut out = HourlyData {
@@ -656,8 +703,9 @@ impl RegionalHourlyGrid {
         out.prob_24h_ge50_pct = mean_opt_scalar(&weighted, |h| h.prob_24h_ge50_pct);
 
         Ok(out)
-    }
+}
 
+impl RegionalHourlyGrid {
     pub fn ny(&self) -> usize {
         self.spec.ny()
     }

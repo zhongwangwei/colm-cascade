@@ -12,6 +12,7 @@ anyhow.workspace = true
 colm-case = { path = "../colm-case" }
 colm-core = { path = "../colm-core" }
 colm-forcing = { path = "../colm-forcing" }
+colm-model = { path = "../colm-model" }
 colm-namelist = { path = "../colm-namelist" }
 colm-runtime = { path = "../colm-runtime" }
 serde = { workspace = true }

@@ -437,6 +437,14 @@ pub struct ForecastScheduleJobSpec {
     pub init_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1068,6 +1076,10 @@ mod tests {
                 rawdata_path: None,
                 init_mode: None,
                 physics_json: None,
+                model_id: None,
+                model_revision: None,
+                overlay_json: None,
+                runtime_path: None,
             }),
             ..Default::default()
         };

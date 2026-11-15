@@ -18,8 +18,8 @@
 //! and CoLM-rs 10-layer soil moisture.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
-use std::path::Path;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use colm_runtime::river::network::{
@@ -116,7 +116,62 @@ pub type RegionalHydroSolution = RegionalRiverLakeSolution;
 
 /// Load an official CoLM `DEF_UnitCatchment_file` NetCDF topology directly into `RiverNetwork`.
 pub fn load_official_unitcatchment_network(path: &Path) -> Result<RiverNetwork> {
-    RiverNetwork::read(path)
+    crate::nc_writer::with_netcdf_lock(|| RiverNetwork::read(path))
+}
+
+/// Discover an official CoLM `DEF_UnitCatchment_file` (`grid_routing_data_*.nc` /
+/// `unitcatchment.nc`) from `COLM_UNITCATCHMENT_FILE` or a CoLM runtime directory.
+pub fn resolve_unitcatchment_file(runtime_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(env_val) = std::env::var_os("COLM_UNITCATCHMENT_FILE") {
+        let s = env_val.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    let mut search_roots = Vec::new();
+    if let Some(rt) = runtime_dir {
+        search_roots.push(rt.to_path_buf());
+    }
+    if let Some(rt) = crate::model_run::resolve_runtime_dir(runtime_dir) {
+        if !search_roots.contains(&rt) {
+            search_roots.push(rt);
+        }
+    }
+
+    for root in search_roots {
+        let uc_dir = root.join("unitcatchment");
+        for candidate in [
+            uc_dir.join("grid_routing_data_15min.nc"),
+            uc_dir.join("unitcatchment.nc"),
+            root.join("grid_routing_data_15min.nc"),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&uc_dir) {
+            let mut nc_files: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|ent| ent.path()))
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("nc"))
+                })
+                .collect();
+            nc_files.sort();
+            if let Some(first) = nc_files.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+
+    None
 }
 
 fn fill_missing_elevations(grid: &RegionalHourlyGrid) -> Vec<f64> {
@@ -410,24 +465,72 @@ fn build_one_to_one_routing(
     }
 }
 
+const GLOBAL_OUTLET_BOXES: &[(f64, f64, f64, f64, &str)] = &[
+    // South & East China coastal outlets
+    (21.8, 23.2, 112.9, 114.2, "Pearl River Estuary (珠江口)"),
+    (23.35, 24.0, 116.4, 117.3, "Hanjiang Estuary (韩江口)"),
+    (22.9, 23.35, 116.1, 116.9, "Rongjiang Estuary (榕江口)"),
+    (21.4, 22.2, 111.5, 112.6, "Moyangjiang Estuary (漠阳江口)"),
+    (20.8, 21.6, 110.1, 111.4, "Jianjiang Estuary (鉴江口)"),
+    (20.1, 20.95, 109.6, 110.6, "Leizhou Coast (雷州湾岸)"),
+    (22.4, 23.1, 114.3, 116.1, "Eastern Guangdong Coast (粤东海岸)"),
+    (25.7, 26.4, 119.3, 120.1, "Minjiang Estuary (闽江口)"),
+    (29.8, 30.8, 120.5, 122.2, "Qiantang / Hangzhou Bay (钱塘江口)"),
+    (30.8, 32.1, 121.0, 122.4, "Yangtze River Estuary (长江口)"),
+    (33.6, 34.8, 119.4, 120.8, "Huaihe / Subei Coast (淮河入海水道)"),
+    (37.3, 38.3, 118.4, 119.7, "Yellow River Delta (黄河口)"),
+    (38.6, 39.4, 117.4, 118.2, "Haihe Estuary (海河口)"),
+    (40.5, 41.2, 121.5, 122.4, "Liaohe Estuary (辽河口)"),
+    (52.2, 53.6, 140.4, 141.8, "Amur / Heilongjiang Estuary (黑龙江口)"),
+    // Southeast, South & West Asia
+    (20.0, 21.1, 106.0, 107.0, "Red River Delta (红河口)"),
+    (9.2, 10.6, 105.6, 107.0, "Mekong Delta (湄公河口)"),
+    (15.5, 16.9, 94.5, 96.8, "Irrawaddy Delta (伊洛瓦底江口)"),
+    (21.4, 23.2, 88.8, 91.8, "Ganges-Brahmaputra Delta (恒河—布拉马普特拉河口)"),
+    (23.6, 24.9, 67.2, 68.5, "Indus Delta (印度河口)"),
+    (29.7, 30.6, 48.0, 49.0, "Shatt al-Arab Estuary (阿拉伯河口)"),
+    // Africa
+    (30.8, 31.7, 29.8, 32.3, "Nile Delta (尼罗河口)"),
+    (4.1, 5.8, 5.0, 7.6, "Niger Delta (尼日尔河口)"),
+    (-6.5, -5.5, 11.8, 13.0, "Congo River Estuary (刚果河口)"),
+    (-19.2, -18.2, 35.8, 36.8, "Zambezi Delta (赞比西河口)"),
+    // Europe & Eurasia
+    (44.7, 45.6, 28.8, 30.0, "Danube Delta (多瑙河口)"),
+    (51.5, 52.2, 3.8, 4.9, "Rhine-Meuse Delta (莱茵—默兹河口)"),
+    (53.6, 54.1, 8.4, 9.5, "Elbe Estuary (易北河口)"),
+    (43.2, 43.7, 4.3, 5.1, "Rhone Delta (罗讷河口)"),
+    (44.7, 45.2, 12.1, 12.7, "Po Delta (波河口)"),
+    (51.3, 51.7, 0.4, 1.4, "Thames Estuary (泰晤士河口)"),
+    (38.5, 38.9, -9.4, -8.8, "Tagus Estuary (塔霍河口)"),
+    (45.3, 46.5, 47.4, 49.5, "Volga Delta (伏尔加河口)"),
+    (66.2, 67.5, 71.0, 74.5, "Ob Gulf / Estuary (鄂毕河口)"),
+    (70.8, 72.5, 81.5, 84.5, "Yenisei Estuary (叶尼塞河口)"),
+    (71.8, 73.9, 123.0, 129.5, "Lena Delta (勒拿河口)"),
+    // Americas & Oceania
+    (28.8, 29.7, -90.0, -88.8, "Mississippi River Delta (密西西比河口)"),
+    (47.2, 49.3, -69.5, -66.0, "St. Lawrence Estuary (圣劳伦斯河口)"),
+    (46.0, 46.5, -124.2, -123.5, "Columbia River Estuary (哥伦比亚河口)"),
+    (68.4, 69.6, -137.0, -133.5, "Mackenzie Delta (马更些河口)"),
+    (8.4, 9.9, -62.2, -60.5, "Orinoco Delta (奥里诺科河口)"),
+    (-1.6, 1.2, -51.2, -48.2, "Amazon River Estuary (亚马孙河口)"),
+    (-36.0, -34.0, -58.5, -55.0, "Rio de la Plata Estuary (拉普拉塔河口)"),
+    (-10.7, -10.2, -36.6, -36.1, "Sao Francisco Estuary (圣弗朗西斯科河口)"),
+    (-35.8, -35.2, 138.6, 139.2, "Murray-Darling Mouth (墨累—达令河口)"),
+];
+
 fn classify_outlet_basin_name(lat: f64, lon: f64, rank: usize) -> String {
-    if (21.8..=23.2).contains(&lat) && (112.9..=114.2).contains(&lon) {
-        "Pearl River Estuary (珠江口)".to_string()
-    } else if (23.35..=24.0).contains(&lat) && (116.4..=117.3).contains(&lon) {
-        "Hanjiang Estuary (韩江口)".to_string()
-    } else if (22.9..=23.35).contains(&lat) && (116.1..=116.9).contains(&lon) {
-        "Rongjiang Estuary (榕江口)".to_string()
-    } else if (21.4..=22.2).contains(&lat) && (111.5..=112.6).contains(&lon) {
-        "Moyangjiang Estuary (漠阳江口)".to_string()
-    } else if (20.8..=21.6).contains(&lat) && (110.1..=111.4).contains(&lon) {
-        "Jianjiang Estuary (鉴江口)".to_string()
-    } else if (20.1..=20.95).contains(&lat) && (109.6..=110.6).contains(&lon) {
-        "Leizhou Coast (雷州湾岸)".to_string()
-    } else if (22.4..=23.1).contains(&lat) && (114.3..=116.1).contains(&lon) {
-        "Eastern Guangdong Coast (粤东海岸)".to_string()
-    } else {
-        format!("Basin Outlet #{rank} ({lat:.2}°N, {lon:.2}°E)")
+    for &(lat_min, lat_max, lon_min, lon_max, label) in GLOBAL_OUTLET_BOXES {
+        if (lat_min..=lat_max).contains(&lat) && (lon_min..=lon_max).contains(&lon) {
+            return label.to_string();
+        }
     }
+    let ns = if lat >= 0.0 { "N" } else { "S" };
+    let ew = if lon >= 0.0 { "E" } else { "W" };
+    format!(
+        "Basin Outlet #{rank} ({:.2}°{ns}, {:.2}°{ew})",
+        lat.abs(),
+        lon.abs()
+    )
 }
 
 /// Solve single-point 1-unit-catchment river routing via native CoLM `GridRiverLakeFlow`
@@ -570,14 +673,106 @@ pub fn solve_regional_hydro_coupling_with_warm(
     solve_regional_grid_riverlake_with_warm(grid, regional_colm, t0_index, warm_channel_storage_m3)
 }
 
-/// Solve native CoLM `GridRiverLakeFlow` shallow-water river-lake routing and 10-layer
-/// `FloodplainCurve` inundation across all active cells in `grid`, with optional
-/// antecedent warm-restarted channel storage hydration (`m^3`) at `T0`.
-pub fn solve_regional_grid_riverlake_with_warm(
+fn empty_regional_solution(n: usize, n_steps: usize) -> RegionalRiverLakeSolution {
+    RegionalRiverLakeSolution {
+        slopes_deg: vec![0.0; n],
+        drainage_area_km2: vec![0.0; n],
+        routed_discharge_peak_m3s: vec![0.0; n],
+        flow_to_iy: vec![None; n],
+        flow_to_ix: vec![None; n],
+        cell_routed_discharge_m3s: vec![Vec::new(); n],
+        outlet_cell_idx: 0,
+        outlet_lat: 0.0,
+        outlet_lon: 0.0,
+        outlet_discharge_m3s: vec![0.0; n_steps],
+        outlet_discharge_peak_m3s: 0.0,
+        outlet_discharge_peak_time_idx: None,
+        basin_outlet_idx: vec![None; n],
+        outlets: Vec::new(),
+        domain_total_outflow_m3s: vec![0.0; n_steps],
+        bankfull_discharge_m3s: vec![0.0; n],
+        peak_stage_ratio: vec![0.0; n],
+        cell_flood_depth_m: vec![Vec::new(); n],
+        peak_flood_depth_m: vec![0.0; n],
+        storage_at_t0_m3: vec![0.0; n],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_cell_max_raw_slope_deg(
+    iy: usize,
+    ix: usize,
+    ny: usize,
+    nx: usize,
+    active_mask: &[bool],
+    raw_elev: &[f64],
+    dy_m: f64,
+    cell_dx_m: f64,
+) -> f64 {
+    let idx = iy * nx + ix;
+    let mut max_raw_grad = 0.0_f64;
+    for dy in -1_isize..=1 {
+        for dx in -1_isize..=1 {
+            if dy == 0 && dx == 0 {
+                continue;
+            }
+            let ny_i = iy as isize + dy;
+            let nx_i = ix as isize + dx;
+            if ny_i < 0 || nx_i < 0 || ny_i >= ny as isize || nx_i >= nx as isize {
+                continue;
+            }
+            let nbr = (ny_i as usize) * nx + (nx_i as usize);
+            if !active_mask[nbr] {
+                continue;
+            }
+            let d_y = (dy.unsigned_abs() as f64) * dy_m;
+            let d_x = (dx.unsigned_abs() as f64) * cell_dx_m;
+            let dist_m = (d_y * d_y + d_x * d_x).sqrt().max(500.0);
+            let raw_grad = (raw_elev[idx] - raw_elev[nbr]).abs() / dist_m;
+            if raw_grad > max_raw_grad {
+                max_raw_grad = raw_grad;
+            }
+        }
+    }
+    max_raw_grad.atan().to_degrees()
+}
+
+fn compute_bankfull_discharge(
+    rivwth: f64,
+    rivhgt: f64,
+    rivman: f64,
+    rivlen: f64,
+    rivelv_u: f64,
+    dn_rivelv: Option<f64>,
+    slope_deg: f64,
+) -> f64 {
+    let slope_eff = match dn_rivelv {
+        Some(elv_dn) => ((rivelv_u - elv_dn) / rivlen.max(1.0)).clamp(1.5e-4, 0.08),
+        None => slope_deg.to_radians().tan().clamp(1.5e-4, 0.05),
+    };
+    ((1.0 / rivman.max(0.01))
+        * rivwth.max(1.0)
+        * rivhgt.max(0.2).powf(5.0 / 3.0)
+        * slope_eff.sqrt())
+    .max(1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_and_summarize_regional_river_model(
     grid: &RegionalHourlyGrid,
     regional_colm: Option<&RegionalColmOutputs>,
     t0_index: usize,
     warm_channel_storage_m3: Option<&[f64]>,
+    active_flat: &[usize],
+    topo_uc: &[usize],
+    seq_next: &[i32],
+    slopes_deg: Vec<f64>,
+    drainage_area_km2: Vec<f64>,
+    flow_to_iy: Vec<Option<usize>>,
+    flow_to_ix: Vec<Option<usize>>,
+    bankfull_discharge_m3s: Vec<f64>,
+    network: RiverNetwork,
+    routing: RunoffRouting,
 ) -> RegionalRiverLakeSolution {
     let ny = grid.ny();
     let nx = grid.nx();
@@ -590,32 +785,707 @@ pub fn solve_regional_grid_riverlake_with_warm(
         .map(|h| h.time.len())
         .unwrap_or(0);
     let eval_start = t0_index.min(n_steps);
+    let n_uc = active_flat.len();
+    if n_uc == 0 {
+        return empty_regional_solution(n, n_steps);
+    }
+
+    // Pre-extract hourly local runoff (mm/h) for all active unit catchments
+    let mut uc_rnof_mm_h: Vec<Vec<f64>> = Vec::with_capacity(n_uc);
+    for &flat_idx in active_flat {
+        let hourly = grid.cell_data[flat_idx].as_ref();
+        let colm_cell = regional_colm.and_then(|rc| rc.cell_outputs[flat_idx].as_ref());
+        let mut rnof_vec = Vec::with_capacity(n_steps);
+        let mut api_proxy = 18.0_f64;
+        for t in 0..n_steps {
+            let precip_mm_h = hourly
+                .and_then(|h| h.precipitation.get(t).copied().flatten())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+                .max(0.0);
+            api_proxy = api_proxy * 0.96 + precip_mm_h;
+            let rnof = if let Some(colm) = colm_cell {
+                colm.rnof_mm_h.get(t).copied().unwrap_or(0.0).max(0.0)
+            } else {
+                let frac = (api_proxy / 110.0).clamp(0.06, 0.72);
+                precip_mm_h * frac
+            };
+            rnof_vec.push(rnof);
+        }
+        uc_rnof_mm_h.push(rnof_vec);
+    }
+
+    // Antecedent equilibrium initialization before t = 0
+    let spin_end_idx = eval_start.min(n_steps.saturating_sub(1));
+    let spin_count = (spin_end_idx + 1).max(1) as f64;
+    let mut spin_acc_m3s = vec![0.0_f64; n_uc];
+    let mut wdsrf_init = vec![0.0_f64; n_uc];
+    let mut vol_init = vec![0.0_f64; n_uc];
+
+    for &u in topo_uc {
+        let spin_local_m3s = if n_steps == 0 {
+            0.0
+        } else {
+            uc_rnof_mm_h[u][..=spin_end_idx].iter().sum::<f64>() * 1.0e-3 * network.area[u]
+                / DT_SECS
+                / spin_count
+        };
+        let spin_total = spin_acc_m3s[u] + spin_local_m3s;
+        if seq_next[u] >= 0 {
+            spin_acc_m3s[seq_next[u] as usize] += spin_total;
+        }
+        let eq_vol =
+            (spin_total * network.rivlen[u] / 1.6).clamp(0.0, network.rivstomax[u] * 0.85);
+        let init_vol = if eval_start == 0 {
+            warm_channel_storage_m3
+                .and_then(|arr| arr.get(active_flat[u]).copied())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(eq_vol)
+        } else {
+            eq_vol
+        };
+        vol_init[u] = init_vol;
+        wdsrf_init[u] = network.curves[u].depth(init_vol);
+    }
+
+    let state = RiverState {
+        wdsrf: wdsrf_init,
+        veloc: vec![0.0; n_uc],
+        volwater: vol_init,
+        acc_rnof: vec![0.0; n_uc],
+        acctime_rnof: 0.0,
+        levsto: None,
+        levdph: None,
+        bifurcation: None,
+        volresv: None,
+        qresv_ups_prev: None,
+    };
+
+    let mut river_model = RiverModel::new(network, routing, state, DT_SECS, None, None, None)
+        .expect("regional GridRiverLakeFlow model must construct cleanly");
+
+    let mut cell_routed: Vec<Vec<f64>> = vec![Vec::new(); n];
+    let mut cell_flood_depth_m: Vec<Vec<f64>> = vec![Vec::new(); n];
+    for &flat_idx in active_flat {
+        cell_routed[flat_idx] = vec![0.0; n_steps];
+        cell_flood_depth_m[flat_idx] = vec![0.0; n_steps];
+    }
+
+    let mut storage_at_t0_m3 = vec![0.0_f64; n];
+    let t0_record_idx = t0_index.min(n_steps.saturating_sub(1));
+    let included = vec![true; n_uc];
+    let mut runoff_mm_s = vec![0.0_f64; n_uc];
+
+    for t in 0..n_steps {
+        if t == eval_start && eval_start > 0 {
+            if let Some(warm_arr) = warm_channel_storage_m3 {
+                for (u, &flat_idx) in active_flat.iter().enumerate() {
+                    if let Some(warm_vol) = warm_arr
+                        .get(flat_idx)
+                        .copied()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    {
+                        river_model.state.volwater[u] = warm_vol;
+                        river_model.state.wdsrf[u] = river_model.network.curves[u].depth(warm_vol);
+                        river_model.state.veloc[u] = river_model.state.veloc[u].clamp(-5.0, 5.0);
+                    }
+                }
+            }
+        }
+
+        for u in 0..n_uc {
+            runoff_mm_s[u] = uc_rnof_mm_h[u][t].max(0.0) / DT_SECS;
+        }
+        river_model
+            .step(&runoff_mm_s, None, None, &included, DT_SECS, 2026)
+            .expect("regional GridRiverLakeFlow hourly step must succeed");
+
+        for (u, &flat_idx) in active_flat.iter().enumerate() {
+            let dt_acc = river_model.history.acctime[u].max(1.0);
+            let q = (river_model.history.discharge[u] / dt_acc).max(0.0);
+            let fd = (river_model.history.flddph[u] / dt_acc).max(0.0);
+
+            cell_routed[flat_idx][t] = q;
+            cell_flood_depth_m[flat_idx][t] = fd;
+        }
+        if t == t0_record_idx {
+            for (u, &flat_idx) in active_flat.iter().enumerate() {
+                storage_at_t0_m3[flat_idx] = river_model.state.volwater[u].max(0.0);
+            }
+        }
+        river_model.history.reset();
+    }
+
+    let mut routed_discharge_peak_m3s = vec![0.0_f64; n];
+    let mut peak_stage_ratio = vec![0.0_f64; n];
+    let mut peak_flood_depth_m = vec![0.0_f64; n];
+
+    for (u, &flat_idx) in active_flat.iter().enumerate() {
+        let q_bf = bankfull_discharge_m3s[flat_idx].max(1.0);
+        let h_bf = river_model.network.rivhgt[u].max(0.1);
+        let mut q_pk = 0.0_f64;
+        let mut fd_pk = 0.0_f64;
+        let mut sr_pk = 0.0_f64;
+        for t in eval_start..n_steps {
+            let q = cell_routed[flat_idx][t];
+            let fd = cell_flood_depth_m[flat_idx][t];
+            if q > q_pk {
+                q_pk = q;
+            }
+            if fd > fd_pk {
+                fd_pk = fd;
+            }
+            let sr = if fd > 0.0 {
+                1.0 + (fd / h_bf)
+            } else {
+                (q / q_bf).powf(0.60)
+            };
+            if sr > sr_pk {
+                sr_pk = sr;
+            }
+        }
+        routed_discharge_peak_m3s[flat_idx] = q_pk;
+        peak_flood_depth_m[flat_idx] = fd_pk;
+        peak_stage_ratio[flat_idx] = sr_pk;
+    }
+
+    // Propagate terminal outlet mapping (outlet -> upstream)
+    let mut basin_outlet_idx = vec![None; n];
+    for &u in topo_uc.iter().rev() {
+        let flat_idx = active_flat[u];
+        basin_outlet_idx[flat_idx] = if seq_next[u] < 0 {
+            Some(flat_idx)
+        } else {
+            let dn_flat = active_flat[seq_next[u] as usize];
+            basin_outlet_idx[dn_flat].or(Some(dn_flat))
+        };
+    }
+
+    let mut terminal_sinks: Vec<usize> = topo_uc
+        .iter()
+        .copied()
+        .filter(|&u| seq_next[u] < 0)
+        .map(|u| active_flat[u])
+        .collect();
+    terminal_sinks.sort_by(|&a, &b| {
+        drainage_area_km2[b]
+            .total_cmp(&drainage_area_km2[a])
+            .then_with(|| routed_discharge_peak_m3s[b].total_cmp(&routed_discharge_peak_m3s[a]))
+    });
+
+    let mut domain_total_outflow_m3s = vec![0.0_f64; n_steps];
+    for &sink in &terminal_sinks {
+        if sink < cell_routed.len() && !cell_routed[sink].is_empty() {
+            for (t, dst) in domain_total_outflow_m3s.iter_mut().enumerate() {
+                *dst += cell_routed[sink][t];
+            }
+        }
+    }
+
+    let mapped_area_km2: f64 = active_flat.iter().map(|&idx| drainage_area_km2[idx]).sum();
+    let domain_area_ref = grid.spec.active_area_km2().max(mapped_area_km2).max(1.0);
+    let mean_cell_area = grid.spec.active_area_km2().max(1.0) / (n_uc as f64);
+    let min_major_area = (mean_cell_area * 1.5).min(domain_area_ref * 0.2);
+    let mut major_sinks: Vec<usize> = terminal_sinks
+        .iter()
+        .copied()
+        .filter(|&idx| drainage_area_km2[idx] >= min_major_area)
+        .take(8)
+        .collect();
+    if major_sinks.is_empty() {
+        if let Some(&primary) = terminal_sinks.first() {
+            major_sinks.push(primary);
+        }
+    }
+
+    let outlets: Vec<RiverOutletSummary> = major_sinks
+        .iter()
+        .enumerate()
+        .map(|(i, &sink_idx)| {
+            let rank = i + 1;
+            let iy = sink_idx / nx;
+            let ix = sink_idx % nx;
+            let lat = grid.spec.lats.get(iy).copied().unwrap_or(0.0);
+            let lon = grid.spec.lons.get(ix).copied().unwrap_or(0.0);
+            let q_vec = if sink_idx < cell_routed.len() && !cell_routed[sink_idx].is_empty() {
+                cell_routed[sink_idx].clone()
+            } else {
+                vec![0.0; n_steps]
+            };
+            let mut peak_q = 0.0_f64;
+            let mut peak_idx = eval_start.min(n_steps.saturating_sub(1));
+            for (t, &qv) in q_vec.iter().enumerate().skip(eval_start) {
+                if qv > peak_q {
+                    peak_q = qv;
+                    peak_idx = t;
+                }
+            }
+            RiverOutletSummary {
+                rank,
+                cell_idx: sink_idx,
+                iy,
+                ix,
+                lat,
+                lon,
+                basin_name: classify_outlet_basin_name(lat, lon, rank),
+                drainage_area_km2: drainage_area_km2[sink_idx],
+                peak_discharge_m3s: peak_q,
+                peak_time_idx: peak_idx,
+                bankfull_discharge_m3s: bankfull_discharge_m3s[sink_idx],
+                peak_stage_ratio: peak_stage_ratio[sink_idx],
+                peak_flood_depth_m: peak_flood_depth_m[sink_idx],
+                discharge_m3s: q_vec,
+            }
+        })
+        .collect();
+
+    let outlet_cell_idx = terminal_sinks
+        .first()
+        .copied()
+        .unwrap_or_else(|| active_flat[topo_uc[topo_uc.len() - 1]]);
+    let outlet_iy = outlet_cell_idx / nx;
+    let outlet_ix = outlet_cell_idx % nx;
+    let outlet_lat = grid.spec.lats.get(outlet_iy).copied().unwrap_or(0.0);
+    let outlet_lon = grid.spec.lons.get(outlet_ix).copied().unwrap_or(0.0);
+    let outlet_discharge_m3s =
+        if outlet_cell_idx < cell_routed.len() && !cell_routed[outlet_cell_idx].is_empty() {
+            cell_routed[outlet_cell_idx].clone()
+        } else {
+            vec![0.0; n_steps]
+        };
+
+    let mut outlet_discharge_peak_m3s = 0.0_f64;
+    let mut outlet_discharge_peak_time_idx = None;
+    for (t, &q) in outlet_discharge_m3s
+        .iter()
+        .enumerate()
+        .take(n_steps)
+        .skip(eval_start)
+    {
+        if q > outlet_discharge_peak_m3s {
+            outlet_discharge_peak_m3s = q;
+            outlet_discharge_peak_time_idx = Some(t);
+        }
+    }
+
+    RegionalRiverLakeSolution {
+        slopes_deg,
+        drainage_area_km2,
+        routed_discharge_peak_m3s,
+        flow_to_iy,
+        flow_to_ix,
+        cell_routed_discharge_m3s: cell_routed,
+        outlet_cell_idx,
+        outlet_lat,
+        outlet_lon,
+        outlet_discharge_m3s,
+        outlet_discharge_peak_m3s,
+        outlet_discharge_peak_time_idx,
+        basin_outlet_idx,
+        outlets,
+        domain_total_outflow_m3s,
+        bankfull_discharge_m3s,
+        peak_stage_ratio,
+        cell_flood_depth_m,
+        peak_flood_depth_m,
+        storage_at_t0_m3,
+    }
+}
+
+/// Slice a genuine global/regional `DEF_UnitCatchment_file` (`RiverNetwork::read`) onto
+/// `grid`'s active domain and execute `GridRiverLakeFlow` (`RiverModel`) when at least
+/// 50% of active grid cells are covered by official unit-catchment reaches.
+pub fn try_solve_regional_with_unitcatchment_file(
+    unitcatchment_nc: &Path,
+    grid: &RegionalHourlyGrid,
+    regional_colm: Option<&RegionalColmOutputs>,
+    t0_index: usize,
+    warm_channel_storage_m3: Option<&[f64]>,
+) -> Result<Option<RegionalRiverLakeSolution>> {
+    let ny = grid.ny();
+    let nx = grid.nx();
+    let n = ny * nx;
+    let n_steps = grid
+        .spec
+        .active_cells()
+        .first()
+        .and_then(|&(iy, ix, _, _)| grid.cell_data[iy * nx + ix].as_ref())
+        .map(|h| h.time.len())
+        .unwrap_or(0);
+    let active_total = grid.spec.active_count();
+    if active_total == 0 {
+        return Ok(Some(empty_regional_solution(n, n_steps)));
+    }
+
+    let full = load_official_unitcatchment_network(unitcatchment_nc)?;
+    if full.is_empty() || full.nlon == 0 || full.nlat == 0 {
+        return Ok(None);
+    }
+
+    let dlat_uc = 180.0 / (full.nlat as f64);
+    let dlon_uc = 360.0 / (full.nlon as f64);
+    let grid_dlat = if ny > 1 {
+        (grid.spec.lats[ny - 1] - grid.spec.lats[0]).abs() / ((ny - 1) as f64)
+    } else {
+        grid.spec.step_deg.max(0.05)
+    };
+    let grid_dlon = if nx > 1 {
+        (grid.spec.lons[nx - 1] - grid.spec.lons[0]).abs() / ((nx - 1) as f64)
+    } else {
+        grid.spec.step_deg.max(0.05)
+    };
+    let lat_tol = grid_dlat.max(dlat_uc) * 0.75;
+    let lon_tol = grid_dlon.max(dlon_uc) * 0.75;
+
+    let min_lat = grid.spec.lats.iter().copied().fold(f64::INFINITY, f64::min) - lat_tol;
+    let max_lat = grid
+        .spec
+        .lats
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max)
+        + lat_tol;
+
+    let active_cells: Vec<(usize, f64, f64)> = (0..n)
+        .filter(|&idx| grid.spec.active_mask[idx])
+        .map(|idx| (idx, grid.spec.lats[idx / nx], grid.spec.lons[idx % nx]))
+        .collect();
+
+    let lon_delta = |a: f64, b: f64| -> f64 {
+        let mut d = (a - b).abs() % 360.0;
+        if d > 180.0 {
+            d = 360.0 - d;
+        }
+        d
+    };
+
+    let mut best_for_flat: HashMap<usize, usize> = HashMap::new();
+    let mut all_matched_uc: Vec<(usize, usize)> = Vec::new();
+
+    for u_full in 0..full.len() {
+        let lat_uc = 90.0 - (f64::from(full.y[u_full]) - 0.5) * dlat_uc;
+        if lat_uc < min_lat || lat_uc > max_lat {
+            continue;
+        }
+        let lon_uc = -180.0 + (f64::from(full.x[u_full]) - 0.5) * dlon_uc;
+
+        let mut best_cell: Option<(f64, usize)> = None;
+        for &(flat_idx, cell_lat, cell_lon) in &active_cells {
+            let dlat = (lat_uc - cell_lat).abs();
+            if dlat > lat_tol {
+                continue;
+            }
+            let dlon = lon_delta(lon_uc, cell_lon);
+            if dlon > lon_tol {
+                continue;
+            }
+            let dist2 = dlat * dlat + dlon * dlon;
+            if best_cell.is_none_or(|(bd2, _)| dist2 < bd2) {
+                best_cell = Some((dist2, flat_idx));
+            }
+        }
+        let Some((_, flat_idx)) = best_cell else {
+            continue;
+        };
+        all_matched_uc.push((u_full, flat_idx));
+        best_for_flat
+            .entry(flat_idx)
+            .and_modify(|prev_u| {
+                let better = full.rivstomax[u_full]
+                    .total_cmp(&full.rivstomax[*prev_u])
+                    .then_with(|| full.area[u_full].total_cmp(&full.area[*prev_u]))
+                    .is_gt();
+                if better {
+                    *prev_u = u_full;
+                }
+            })
+            .or_insert(u_full);
+    }
+
+    if best_for_flat.is_empty() || best_for_flat.len() * 2 < active_total {
+        return Ok(None);
+    }
+
+    let mut matched_pairs: Vec<(usize, usize)> = best_for_flat.into_iter().collect();
+    matched_pairs.sort_by_key(|&(flat_idx, _)| flat_idx);
+    let m = matched_pairs.len();
+
+    let mut active_sub_flat = Vec::with_capacity(m);
+    let mut sub_of_flat = vec![None; n];
+    for (u_sub, &(flat_idx, _)) in matched_pairs.iter().enumerate() {
+        active_sub_flat.push(flat_idx);
+        sub_of_flat[flat_idx] = Some(u_sub);
+    }
+
+    let mut full_to_sub: HashMap<usize, usize> = HashMap::with_capacity(all_matched_uc.len());
+    for &(u_full, flat_idx) in &all_matched_uc {
+        if let Some(u_sub) = sub_of_flat[flat_idx] {
+            full_to_sub.insert(u_full, u_sub);
+        }
+    }
+
+    let mut seq_next = vec![RIVER_MOUTH; m];
+    for (u_sub, &(_, u_full)) in matched_pairs.iter().enumerate() {
+        let raw_next = full.next[u_full];
+        if raw_next < 0 {
+            seq_next[u_sub] = if raw_next == INLAND_DEPRESSION {
+                INLAND_DEPRESSION
+            } else {
+                RIVER_MOUTH
+            };
+            continue;
+        }
+        let mut curr = raw_next as usize;
+        let mut resolved = RIVER_MOUTH;
+        for _ in 0..8 {
+            if let Some(&dn_sub) = full_to_sub.get(&curr) {
+                if dn_sub != u_sub {
+                    resolved = dn_sub as i32;
+                    break;
+                }
+            }
+            let nxt = full.next.get(curr).copied().unwrap_or(RIVER_MOUTH);
+            if nxt < 0 {
+                resolved = RIVER_MOUTH;
+                break;
+            }
+            curr = nxt as usize;
+        }
+        seq_next[u_sub] = resolved;
+    }
+
+    // Break any cycle created by grid aggregation
+    let mut state_dfs = vec![0u8; m];
+    for start in 0..m {
+        if state_dfs[start] != 0 {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut curr = start;
+        loop {
+            state_dfs[curr] = 1;
+            path.push(curr);
+            let nxt = seq_next[curr];
+            if nxt < 0 {
+                break;
+            }
+            let dn = nxt as usize;
+            if state_dfs[dn] == 1 {
+                seq_next[curr] = RIVER_MOUTH;
+                break;
+            }
+            if state_dfs[dn] == 2 {
+                break;
+            }
+            curr = dn;
+        }
+        for node in path {
+            state_dfs[node] = 2;
+        }
+    }
+
+    // Kahn's topological ordering (headwaters -> downstream sinks)
+    let mut in_deg = vec![0usize; m];
+    for &nxt in &seq_next {
+        if nxt >= 0 {
+            in_deg[nxt as usize] += 1;
+        }
+    }
+    let mut queue: VecDeque<usize> = (0..m).filter(|&u| in_deg[u] == 0).collect();
+    let mut topo_uc = Vec::with_capacity(m);
+    while let Some(u) = queue.pop_front() {
+        topo_uc.push(u);
+        if seq_next[u] >= 0 {
+            let dn = seq_next[u] as usize;
+            in_deg[dn] -= 1;
+            if in_deg[dn] == 0 {
+                queue.push_back(dn);
+            }
+        }
+    }
+    if topo_uc.len() < m {
+        for u in 0..m {
+            if !topo_uc.contains(&u) {
+                topo_uc.push(u);
+            }
+        }
+    }
+
+    let (dy_m, dx_m) = cell_spacing_m(grid);
+    let raw_elev = fill_missing_elevations(grid);
+    let mut slopes_deg = vec![0.0_f64; n];
+    let mut flow_to_iy = vec![None; n];
+    let mut flow_to_ix = vec![None; n];
+    let mut drainage_area_km2 = vec![0.0_f64; n];
+
+    let mut x_coord = Vec::with_capacity(m);
+    let mut y_coord = Vec::with_capacity(m);
+    let mut rivelv = Vec::with_capacity(m);
+    let mut rivhgt = Vec::with_capacity(m);
+    let mut rivlen = Vec::with_capacity(m);
+    let mut rivman = Vec::with_capacity(m);
+    let mut rivwth = Vec::with_capacity(m);
+    let mut rivstomax = Vec::with_capacity(m);
+    let mut uc_area_m2 = Vec::with_capacity(m);
+    let mut curves = Vec::with_capacity(m);
+
+    for (u_sub, &(flat_idx, u_full)) in matched_pairs.iter().enumerate() {
+        let iy = flat_idx / nx;
+        let ix = flat_idx % nx;
+        x_coord.push((ix + 1) as i32);
+        y_coord.push((iy + 1) as i32);
+        slopes_deg[flat_idx] = compute_cell_max_raw_slope_deg(
+            iy,
+            ix,
+            ny,
+            nx,
+            &grid.spec.active_mask,
+            &raw_elev,
+            dy_m,
+            dx_m[iy],
+        );
+        if seq_next[u_sub] >= 0 {
+            let dn_flat = active_sub_flat[seq_next[u_sub] as usize];
+            flow_to_iy[flat_idx] = Some(dn_flat / nx);
+            flow_to_ix[flat_idx] = Some(dn_flat % nx);
+        }
+
+        let area_val = full.area[u_full].max(1.0e5);
+        rivelv.push(full.rivelv[u_full]);
+        rivhgt.push(full.rivhgt[u_full].max(0.2));
+        rivlen.push(full.rivlen[u_full].max(250.0));
+        rivman.push(full.rivman[u_full].max(0.01));
+        rivwth.push(full.rivwth[u_full].max(1.0));
+        rivstomax.push(full.rivstomax[u_full].max(1.0));
+        uc_area_m2.push(area_val);
+        curves.push(full.curves[u_full].clone());
+    }
+
+    for &u in &topo_uc {
+        let flat_idx = active_sub_flat[u];
+        drainage_area_km2[flat_idx] += uc_area_m2[u] / 1_000_000.0;
+        if seq_next[u] >= 0 {
+            let dn_flat = active_sub_flat[seq_next[u] as usize];
+            drainage_area_km2[dn_flat] += drainage_area_km2[flat_idx];
+        }
+    }
+
+    let mut bankfull_discharge_m3s = vec![0.0_f64; n];
+    for (u, &flat_idx) in active_sub_flat.iter().enumerate() {
+        let dn_elv = (seq_next[u] >= 0).then(|| rivelv[seq_next[u] as usize]);
+        bankfull_discharge_m3s[flat_idx] = compute_bankfull_discharge(
+            rivwth[u],
+            rivhgt[u],
+            rivman[u],
+            rivlen[u],
+            rivelv[u],
+            dn_elv,
+            slopes_deg[flat_idx],
+        );
+    }
+
+    let bedelv_next: Vec<f64> = seq_next
+        .iter()
+        .map(|&j| {
+            if j >= 0 {
+                rivelv[j as usize]
+            } else {
+                colm_core::MISSING
+            }
+        })
+        .collect();
+    let outletwth = rivwth.clone();
+    let rivare: Vec<f64> = curves.iter().map(|c| c.rivare).collect();
+    let (upstream, river_system, river_systems, systems) = assemble_river_systems(&seq_next);
+    let inpmat: Vec<Vec<(i64, f64)>> = (0..m)
+        .map(|u| {
+            let gid = (i64::from(y_coord[u]) - 1) * nx as i64 + i64::from(x_coord[u]);
+            vec![(gid, uc_area_m2[u])]
+        })
+        .collect();
+
+    let network = RiverNetwork {
+        x: x_coord,
+        y: y_coord,
+        next: seq_next.clone(),
+        upstream,
+        river_system,
+        river_systems,
+        systems,
+        rivelv,
+        rivhgt,
+        rivlen,
+        rivman,
+        rivwth,
+        rivare,
+        rivstomax,
+        area: uc_area_m2,
+        curves,
+        bedelv_next,
+        outletwth,
+        nlon: nx,
+        nlat: ny,
+        inpmat,
+    };
+    let routing = build_one_to_one_routing(&network.x, &network.y, nx, &network.area);
+
+    Ok(Some(step_and_summarize_regional_river_model(
+        grid,
+        regional_colm,
+        t0_index,
+        warm_channel_storage_m3,
+        &active_sub_flat,
+        &topo_uc,
+        &seq_next,
+        slopes_deg,
+        drainage_area_km2,
+        flow_to_iy,
+        flow_to_ix,
+        bankfull_discharge_m3s,
+        network,
+        routing,
+    )))
+}
+
+/// Solve native CoLM `GridRiverLakeFlow` shallow-water river-lake routing and 10-layer
+/// `FloodplainCurve` inundation across all active cells in `grid`, with optional
+/// antecedent warm-restarted channel storage hydration (`m^3`) at `T0`.
+///
+/// Prefers an external official `DEF_UnitCatchment_file` when discovered via
+/// `resolve_unitcatchment_file`, and otherwise derives a Priority-Flood D8 network.
+pub fn solve_regional_grid_riverlake_with_warm(
+    grid: &RegionalHourlyGrid,
+    regional_colm: Option<&RegionalColmOutputs>,
+    t0_index: usize,
+    warm_channel_storage_m3: Option<&[f64]>,
+) -> RegionalRiverLakeSolution {
+    if let Some(uc_path) = resolve_unitcatchment_file(None) {
+        if let Ok(Some(solution)) = try_solve_regional_with_unitcatchment_file(
+            &uc_path,
+            grid,
+            regional_colm,
+            t0_index,
+            warm_channel_storage_m3,
+        ) {
+            return solution;
+        }
+    }
+
+    let ny = grid.ny();
+    let nx = grid.nx();
+    let n = ny * nx;
+    let n_steps = grid
+        .spec
+        .active_cells()
+        .first()
+        .and_then(|&(iy, ix, _, _)| grid.cell_data[iy * nx + ix].as_ref())
+        .map(|h| h.time.len())
+        .unwrap_or(0);
 
     let active_flat: Vec<usize> = (0..n).filter(|&idx| grid.spec.active_mask[idx]).collect();
     let n_uc = active_flat.len();
     if n_uc == 0 {
-        return RegionalRiverLakeSolution {
-            slopes_deg: vec![0.0; n],
-            drainage_area_km2: vec![0.0; n],
-            routed_discharge_peak_m3s: vec![0.0; n],
-            flow_to_iy: vec![None; n],
-            flow_to_ix: vec![None; n],
-            cell_routed_discharge_m3s: vec![Vec::new(); n],
-            outlet_cell_idx: 0,
-            outlet_lat: 0.0,
-            outlet_lon: 0.0,
-            outlet_discharge_m3s: vec![0.0; n_steps],
-            outlet_discharge_peak_m3s: 0.0,
-            outlet_discharge_peak_time_idx: None,
-            basin_outlet_idx: vec![None; n],
-            outlets: Vec::new(),
-            domain_total_outflow_m3s: vec![0.0; n_steps],
-            bankfull_discharge_m3s: vec![0.0; n],
-            peak_stage_ratio: vec![0.0; n],
-            cell_flood_depth_m: vec![Vec::new(); n],
-            peak_flood_depth_m: vec![0.0; n],
-            storage_at_t0_m3: vec![0.0; n],
-        };
+        return empty_regional_solution(n, n_steps);
     }
 
     let mut ucat_of_flat = vec![None; n];
@@ -803,20 +1673,16 @@ pub fn solve_regional_grid_riverlake_with_warm(
 
     let mut bankfull_discharge_m3s = vec![0.0_f64; n];
     for (u, &flat_idx) in active_flat.iter().enumerate() {
-        let slope_eff = if seq_next[u] >= 0 {
-            ((rivelv[u] - rivelv[seq_next[u] as usize]) / rivlen[u]).clamp(1.5e-4, 0.08)
-        } else {
-            slopes_deg[flat_idx]
-                .to_radians()
-                .tan()
-                .clamp(1.5e-4, 0.05)
-        };
-        let q_bf = ((1.0 / rivman[u])
-            * rivwth[u]
-            * rivhgt[u].powf(5.0 / 3.0)
-            * slope_eff.sqrt())
-        .max(1.0);
-        bankfull_discharge_m3s[flat_idx] = q_bf;
+        let dn_elv = (seq_next[u] >= 0).then(|| rivelv[seq_next[u] as usize]);
+        bankfull_discharge_m3s[flat_idx] = compute_bankfull_discharge(
+            rivwth[u],
+            rivhgt[u],
+            rivman[u],
+            rivlen[u],
+            rivelv[u],
+            dn_elv,
+            slopes_deg[flat_idx],
+        );
     }
 
     let (upstream, river_system, river_systems, systems) = assemble_river_systems(&seq_next);
@@ -836,13 +1702,13 @@ pub fn solve_regional_grid_riverlake_with_warm(
         river_systems,
         systems,
         rivelv,
-        rivhgt: rivhgt.clone(),
-        rivlen: rivlen.clone(),
+        rivhgt,
+        rivlen,
         rivman,
         rivwth,
         rivare,
-        rivstomax: rivstomax.clone(),
-        area: uc_area_m2.clone(),
+        rivstomax,
+        area: uc_area_m2,
         curves,
         bedelv_next,
         outletwth,
@@ -852,305 +1718,22 @@ pub fn solve_regional_grid_riverlake_with_warm(
     };
     let routing = build_one_to_one_routing(&network.x, &network.y, nx, &network.area);
 
-    // Pre-extract hourly local runoff (mm/h) for all active unit catchments
-    let mut uc_rnof_mm_h: Vec<Vec<f64>> = Vec::with_capacity(n_uc);
-    for &flat_idx in &active_flat {
-        let hourly = grid.cell_data[flat_idx].as_ref();
-        let colm_cell = regional_colm.and_then(|rc| rc.cell_outputs[flat_idx].as_ref());
-        let mut rnof_vec = Vec::with_capacity(n_steps);
-        let mut api_proxy = 18.0_f64;
-        for t in 0..n_steps {
-            let precip_mm_h = hourly
-                .and_then(|h| h.precipitation.get(t).copied().flatten())
-                .filter(|v| v.is_finite())
-                .unwrap_or(0.0)
-                .max(0.0);
-            api_proxy = api_proxy * 0.96 + precip_mm_h;
-            let rnof = if let Some(colm) = colm_cell {
-                colm.rnof_mm_h.get(t).copied().unwrap_or(0.0).max(0.0)
-            } else {
-                let frac = (api_proxy / 110.0).clamp(0.06, 0.72);
-                precip_mm_h * frac
-            };
-            rnof_vec.push(rnof);
-        }
-        uc_rnof_mm_h.push(rnof_vec);
-    }
-
-    // Antecedent equilibrium initialization before t = 0
-    let spin_end_idx = eval_start.min(n_steps.saturating_sub(1));
-    let spin_count = (spin_end_idx + 1).max(1) as f64;
-    let mut spin_acc_m3s = vec![0.0_f64; n_uc];
-    let mut wdsrf_init = vec![0.0_f64; n_uc];
-    let mut vol_init = vec![0.0_f64; n_uc];
-
-    for &u in &topo_uc {
-        let spin_local_m3s = if n_steps == 0 {
-            0.0
-        } else {
-            uc_rnof_mm_h[u][..=spin_end_idx].iter().sum::<f64>() * 1.0e-3 * uc_area_m2[u]
-                / DT_SECS
-                / spin_count
-        };
-        let spin_total = spin_acc_m3s[u] + spin_local_m3s;
-        if seq_next[u] >= 0 {
-            spin_acc_m3s[seq_next[u] as usize] += spin_total;
-        }
-        let eq_vol = (spin_total * rivlen[u] / 1.6).clamp(0.0, rivstomax[u] * 0.85);
-        let init_vol = if eval_start == 0 {
-            warm_channel_storage_m3
-                .and_then(|arr| arr.get(active_flat[u]).copied())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(eq_vol)
-        } else {
-            eq_vol
-        };
-        vol_init[u] = init_vol;
-        wdsrf_init[u] = network.curves[u].depth(init_vol);
-    }
-
-    let state = RiverState {
-        wdsrf: wdsrf_init,
-        veloc: vec![0.0; n_uc],
-        volwater: vol_init,
-        acc_rnof: vec![0.0; n_uc],
-        acctime_rnof: 0.0,
-        levsto: None,
-        levdph: None,
-        bifurcation: None,
-        volresv: None,
-        qresv_ups_prev: None,
-    };
-
-    let mut river_model = RiverModel::new(network, routing, state, DT_SECS, None, None, None)
-        .expect("regional GridRiverLakeFlow model must construct cleanly");
-
-    let mut cell_routed: Vec<Vec<f64>> = vec![Vec::new(); n];
-    let mut cell_flood_depth_m: Vec<Vec<f64>> = vec![Vec::new(); n];
-    for &flat_idx in &active_flat {
-        cell_routed[flat_idx] = vec![0.0; n_steps];
-        cell_flood_depth_m[flat_idx] = vec![0.0; n_steps];
-    }
-
-    let mut storage_at_t0_m3 = vec![0.0_f64; n];
-    let t0_record_idx = t0_index.min(n_steps.saturating_sub(1));
-    let included = vec![true; n_uc];
-    let mut runoff_mm_s = vec![0.0_f64; n_uc];
-
-    for t in 0..n_steps {
-        if t == eval_start && eval_start > 0 {
-            if let Some(warm_arr) = warm_channel_storage_m3 {
-                for (u, &flat_idx) in active_flat.iter().enumerate() {
-                    if let Some(warm_vol) = warm_arr
-                        .get(flat_idx)
-                        .copied()
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                    {
-                        river_model.state.volwater[u] = warm_vol;
-                        river_model.state.wdsrf[u] = river_model.network.curves[u].depth(warm_vol);
-                        river_model.state.veloc[u] = river_model.state.veloc[u].clamp(-5.0, 5.0);
-                    }
-                }
-            }
-        }
-
-        for u in 0..n_uc {
-            runoff_mm_s[u] = uc_rnof_mm_h[u][t].max(0.0) / DT_SECS;
-        }
-        river_model
-            .step(&runoff_mm_s, None, None, &included, DT_SECS, 2026)
-            .expect("regional GridRiverLakeFlow hourly step must succeed");
-
-        for (u, &flat_idx) in active_flat.iter().enumerate() {
-            let dt_acc = river_model.history.acctime[u].max(1.0);
-            let q = (river_model.history.discharge[u] / dt_acc).max(0.0);
-            let fd = (river_model.history.flddph[u] / dt_acc).max(0.0);
-
-            cell_routed[flat_idx][t] = q;
-            cell_flood_depth_m[flat_idx][t] = fd;
-        }
-        if t == t0_record_idx {
-            for (u, &flat_idx) in active_flat.iter().enumerate() {
-                storage_at_t0_m3[flat_idx] = river_model.state.volwater[u].max(0.0);
-            }
-        }
-        river_model.history.reset();
-    }
-
-    // Recompute peak discharge, peak stage ratio (using Q/Q_bf fallback at near-bankfull and
-    // wdsrf/rivhgt overbank proxy via flood depth), and peak flood depth over eval_start..n_steps
-    let mut routed_discharge_peak_m3s = vec![0.0_f64; n];
-    let mut peak_stage_ratio = vec![0.0_f64; n];
-    let mut peak_flood_depth_m = vec![0.0_f64; n];
-
-    for (u, &flat_idx) in active_flat.iter().enumerate() {
-        let q_bf = bankfull_discharge_m3s[flat_idx].max(1.0);
-        let h_bf = river_model.network.rivhgt[u].max(0.1);
-        let mut q_pk = 0.0_f64;
-        let mut fd_pk = 0.0_f64;
-        let mut sr_pk = 0.0_f64;
-        for t in eval_start..n_steps {
-            let q = cell_routed[flat_idx][t];
-            let fd = cell_flood_depth_m[flat_idx][t];
-            if q > q_pk {
-                q_pk = q;
-            }
-            if fd > fd_pk {
-                fd_pk = fd;
-            }
-            let sr = if fd > 0.0 {
-                1.0 + (fd / h_bf)
-            } else {
-                (q / q_bf).powf(0.60)
-            };
-            if sr > sr_pk {
-                sr_pk = sr;
-            }
-        }
-        routed_discharge_peak_m3s[flat_idx] = q_pk;
-        peak_flood_depth_m[flat_idx] = fd_pk;
-        peak_stage_ratio[flat_idx] = sr_pk;
-    }
-
-    // Propagate terminal outlet mapping (outlet -> upstream)
-    let mut basin_outlet_idx = vec![None; n];
-    for &u in topo_uc.iter().rev() {
-        let flat_idx = active_flat[u];
-        basin_outlet_idx[flat_idx] = if seq_next[u] < 0 {
-            Some(flat_idx)
-        } else {
-            let dn_flat = active_flat[seq_next[u] as usize];
-            basin_outlet_idx[dn_flat].or(Some(dn_flat))
-        };
-    }
-
-    let mut terminal_sinks: Vec<usize> = topo_uc
-        .iter()
-        .copied()
-        .filter(|&u| seq_next[u] < 0)
-        .map(|u| active_flat[u])
-        .collect();
-    terminal_sinks.sort_by(|&a, &b| {
-        drainage_area_km2[b]
-            .total_cmp(&drainage_area_km2[a])
-            .then_with(|| routed_discharge_peak_m3s[b].total_cmp(&routed_discharge_peak_m3s[a]))
-    });
-
-    let mut domain_total_outflow_m3s = vec![0.0_f64; n_steps];
-    for &sink in &terminal_sinks {
-        if sink < cell_routed.len() && !cell_routed[sink].is_empty() {
-            for (t, dst) in domain_total_outflow_m3s.iter_mut().enumerate() {
-                *dst += cell_routed[sink][t];
-            }
-        }
-    }
-
-    let mean_cell_area = grid.spec.active_area_km2() / (n_uc as f64);
-    let min_major_area = (mean_cell_area * 1.5).min(grid.spec.active_area_km2() * 0.2);
-    let mut major_sinks: Vec<usize> = terminal_sinks
-        .iter()
-        .copied()
-        .filter(|&idx| drainage_area_km2[idx] >= min_major_area)
-        .take(8)
-        .collect();
-    if major_sinks.is_empty() {
-        if let Some(&primary) = terminal_sinks.first() {
-            major_sinks.push(primary);
-        }
-    }
-
-    let outlets: Vec<RiverOutletSummary> = major_sinks
-        .iter()
-        .enumerate()
-        .map(|(i, &sink_idx)| {
-            let rank = i + 1;
-            let iy = sink_idx / nx;
-            let ix = sink_idx % nx;
-            let lat = grid.spec.lats.get(iy).copied().unwrap_or(0.0);
-            let lon = grid.spec.lons.get(ix).copied().unwrap_or(0.0);
-            let q_vec = if sink_idx < cell_routed.len() && !cell_routed[sink_idx].is_empty() {
-                cell_routed[sink_idx].clone()
-            } else {
-                vec![0.0; n_steps]
-            };
-            let mut peak_q = 0.0_f64;
-            let mut peak_idx = eval_start.min(n_steps.saturating_sub(1));
-            for (t, &qv) in q_vec.iter().enumerate().skip(eval_start) {
-                if qv > peak_q {
-                    peak_q = qv;
-                    peak_idx = t;
-                }
-            }
-            RiverOutletSummary {
-                rank,
-                cell_idx: sink_idx,
-                iy,
-                ix,
-                lat,
-                lon,
-                basin_name: classify_outlet_basin_name(lat, lon, rank),
-                drainage_area_km2: drainage_area_km2[sink_idx],
-                peak_discharge_m3s: peak_q,
-                peak_time_idx: peak_idx,
-                bankfull_discharge_m3s: bankfull_discharge_m3s[sink_idx],
-                peak_stage_ratio: peak_stage_ratio[sink_idx],
-                peak_flood_depth_m: peak_flood_depth_m[sink_idx],
-                discharge_m3s: q_vec,
-            }
-        })
-        .collect();
-
-    let outlet_cell_idx = terminal_sinks
-        .first()
-        .copied()
-        .unwrap_or_else(|| active_flat[topo_uc[topo_uc.len() - 1]]);
-    let outlet_iy = outlet_cell_idx / nx;
-    let outlet_ix = outlet_cell_idx % nx;
-    let outlet_lat = grid.spec.lats.get(outlet_iy).copied().unwrap_or(0.0);
-    let outlet_lon = grid.spec.lons.get(outlet_ix).copied().unwrap_or(0.0);
-    let outlet_discharge_m3s =
-        if outlet_cell_idx < cell_routed.len() && !cell_routed[outlet_cell_idx].is_empty() {
-            cell_routed[outlet_cell_idx].clone()
-        } else {
-            vec![0.0; n_steps]
-        };
-
-    let mut outlet_discharge_peak_m3s = 0.0_f64;
-    let mut outlet_discharge_peak_time_idx = None;
-    for (t, &q) in outlet_discharge_m3s
-        .iter()
-        .enumerate()
-        .take(n_steps)
-        .skip(eval_start)
-    {
-        if q > outlet_discharge_peak_m3s {
-            outlet_discharge_peak_m3s = q;
-            outlet_discharge_peak_time_idx = Some(t);
-        }
-    }
-
-    RegionalRiverLakeSolution {
+    step_and_summarize_regional_river_model(
+        grid,
+        regional_colm,
+        t0_index,
+        warm_channel_storage_m3,
+        &active_flat,
+        &topo_uc,
+        &seq_next,
         slopes_deg,
         drainage_area_km2,
-        routed_discharge_peak_m3s,
         flow_to_iy,
         flow_to_ix,
-        cell_routed_discharge_m3s: cell_routed,
-        outlet_cell_idx,
-        outlet_lat,
-        outlet_lon,
-        outlet_discharge_m3s,
-        outlet_discharge_peak_m3s,
-        outlet_discharge_peak_time_idx,
-        basin_outlet_idx,
-        outlets,
-        domain_total_outflow_m3s,
         bankfull_discharge_m3s,
-        peak_stage_ratio,
-        cell_flood_depth_m,
-        peak_flood_depth_m,
-        storage_at_t0_m3,
-    }
+        network,
+        routing,
+    )
 }
 
 #[cfg(test)]
@@ -1313,5 +1896,137 @@ mod tests {
         assert_eq!(out.stage_ratio.len(), 24);
         assert!(out.discharge_m3s.iter().copied().fold(0.0, f64::max) > 10.0);
         assert!(out.bankfull_discharge_m3s >= 1.0);
+    }
+
+    #[test]
+    fn classify_outlet_basin_name_handles_global_mouths_and_southern_western_hemispheres() {
+        assert_eq!(
+            classify_outlet_basin_name(22.5, 113.6, 1),
+            "Pearl River Estuary (珠江口)"
+        );
+        assert_eq!(
+            classify_outlet_basin_name(31.4, 121.8, 1),
+            "Yangtze River Estuary (长江口)"
+        );
+        assert_eq!(
+            classify_outlet_basin_name(-0.5, -49.5, 1),
+            "Amazon River Estuary (亚马孙河口)"
+        );
+        assert_eq!(
+            classify_outlet_basin_name(29.1, -89.2, 1),
+            "Mississippi River Delta (密西西比河口)"
+        );
+        let sh = classify_outlet_basin_name(-42.35, -73.80, 2);
+        assert!(sh.contains("42.35°S") && sh.contains("73.80°W"), "got {sh}");
+    }
+
+    #[test]
+    fn unitcatchment_nc_subgraph_routes_upland_to_mouth_via_real_river_network_read() {
+        let elevs = [
+            900.0, 1200.0, 1500.0, 1400.0, 1750.0, 2100.0, 2000.0, 2400.0, 2800.0,
+        ];
+        let grid = synthetic_catchment_grid(&elevs, 18.0, 48);
+        let nx_global = 3600usize;
+        let ny_global = 1800usize;
+        let dlat_uc = 180.0 / (ny_global as f64);
+        let dlon_uc = 360.0 / (nx_global as f64);
+        let nlfp = 10usize;
+        let inpn = 1usize;
+        let nseq = elevs.len();
+
+        let mut seq_x = Vec::with_capacity(nseq);
+        let mut seq_y = Vec::with_capacity(nseq);
+        for iy in 0..3 {
+            for ix in 0..3 {
+                let lat = grid.spec.lats[iy];
+                let lon = grid.spec.lons[ix];
+                let y = (((90.0 - lat) / dlat_uc) + 0.5).round() as i32;
+                let x = (((lon + 180.0) / dlon_uc) + 0.5).round() as i32;
+                seq_x.push(x);
+                seq_y.push(y);
+            }
+        }
+        // 1-based downstream chain converging to outlet 0 (`-9`):
+        // 8 -> 5 -> 2 -> 1 -> 0, 7 -> 4 -> 1, 6 -> 3 -> 0
+        let seq_next = vec![RIVER_MOUTH, 1, 2, 1, 2, 3, 4, 5, 6];
+        let rivelv: Vec<f64> = elevs.iter().map(|&e| e - 3.0).collect();
+        let rivhgt = vec![3.0_f64; nseq];
+        let rivlen = vec![15_000.0_f64; nseq];
+        let rivman = vec![0.032_f64; nseq];
+        let rivwth = vec![65.0_f64; nseq];
+        let rivstomax: Vec<f64> = (0..nseq).map(|i| rivlen[i] * rivwth[i] * rivhgt[i]).collect();
+        let area = vec![6.25e8_f64; nseq];
+        let mut fldhgt = Vec::with_capacity(nseq * nlfp);
+        for _ in 0..nseq {
+            for k in 1..=nlfp {
+                fldhgt.push(5.0 * (k as f64) / (nlfp as f64));
+            }
+        }
+        let inp_area = area.clone();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "colm_uc_subgraph_test_{}.nc",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        crate::nc_writer::with_netcdf_lock(|| {
+            let mut file = netcdf::create(&tmp)?;
+            file.add_dimension("nseqmax", nseq)?;
+            file.add_dimension("nx", nx_global)?;
+            file.add_dimension("ny", ny_global)?;
+            file.add_dimension("nlfp", nlfp)?;
+            file.add_dimension("inpn", inpn)?;
+
+            file.add_variable::<i32>("seq_x", &["nseqmax"])?
+                .put_values(&seq_x, ..)?;
+            file.add_variable::<i32>("seq_y", &["nseqmax"])?
+                .put_values(&seq_y, ..)?;
+            file.add_variable::<i32>("seq_next", &["nseqmax"])?
+                .put_values(&seq_next, ..)?;
+            for (name, vals) in [
+                ("topo_rivelv", &rivelv),
+                ("topo_rivhgt", &rivhgt),
+                ("topo_rivlen", &rivlen),
+                ("topo_rivman", &rivman),
+                ("topo_rivwth", &rivwth),
+                ("topo_rivstomax", &rivstomax),
+                ("topo_area", &area),
+            ] {
+                file.add_variable::<f64>(name, &["nseqmax"])?
+                    .put_values(vals, ..)?;
+            }
+            file.add_variable::<f64>("topo_fldhgt", &["nseqmax", "nlfp"])?
+                .put_values(&fldhgt, ..)?;
+            file.add_variable::<i32>("inpmat_x", &["nseqmax", "inpn"])?
+                .put_values(&seq_x, ..)?;
+            file.add_variable::<i32>("inpmat_y", &["nseqmax", "inpn"])?
+                .put_values(&seq_y, ..)?;
+            file.add_variable::<f64>("inpmat_area", &["nseqmax", "inpn"])?
+                .put_values(&inp_area, ..)?;
+            Ok::<_, netcdf::Error>(())
+        })
+        .expect("write synthetic unitcatchment NetCDF");
+
+        let sol_opt = try_solve_regional_with_unitcatchment_file(&tmp, &grid, None, 24, None)
+            .expect("unitcatchment solve should succeed");
+        let _ = std::fs::remove_file(&tmp);
+
+        let sol = sol_opt.expect("unitcatchment file should match 100% of synthetic cells");
+        assert_eq!(sol.outlet_cell_idx, 0);
+        assert_eq!(sol.flow_to_iy[0], None);
+        assert!(sol.flow_to_iy[8].is_some() && sol.flow_to_ix[8].is_some());
+        assert!(!sol.outlets.is_empty());
+        assert!(
+            sol.drainage_area_km2[0] > sol.drainage_area_km2[8] * 3.0,
+            "outlet drainage area ({}) should accumulate upstream catchments (> 3x headwater {})",
+            sol.drainage_area_km2[0],
+            sol.drainage_area_km2[8]
+        );
+        assert!(
+            sol.outlet_discharge_peak_m3s > sol.routed_discharge_peak_m3s[8],
+            "outlet discharge ({}) should exceed headwater ({})",
+            sol.outlet_discharge_peak_m3s,
+            sol.routed_discharge_peak_m3s[8]
+        );
     }
 }

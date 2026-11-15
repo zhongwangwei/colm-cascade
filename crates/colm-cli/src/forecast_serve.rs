@@ -966,6 +966,14 @@ struct StartForecastJobRequest {
     #[serde(default)]
     restart_path: Option<String>,
     physics_json: Option<String>,
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    model_revision: Option<u64>,
+    #[serde(default)]
+    overlay_json: Option<String>,
+    #[serde(default)]
+    runtime_path: Option<String>,
 }
 
 impl From<&forecast_store::ForecastScheduleJobSpec> for StartForecastJobRequest {
@@ -989,6 +997,10 @@ impl From<&forecast_store::ForecastScheduleJobSpec> for StartForecastJobRequest 
             init_mode: spec.init_mode.clone(),
             restart_path: None,
             physics_json: spec.physics_json.clone(),
+            model_id: spec.model_id.clone(),
+            model_revision: spec.model_revision,
+            overlay_json: spec.overlay_json.clone(),
+            runtime_path: spec.runtime_path.clone(),
         }
     }
 }
@@ -1202,6 +1214,31 @@ fn start_forecast_job_with_kind(
             if !phys.trim().is_empty() {
                 cmd.arg("--physics-json").arg(phys.trim());
             }
+        }
+        if state.model_root.is_dir() {
+            cmd.arg("--model-root").arg(&state.model_root);
+        }
+        if let Some(mid) = req.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("--model-id").arg(mid);
+        }
+        if let Some(mrev) = req.model_revision.filter(|&r| r > 0) {
+            cmd.arg("--model-revision").arg(mrev.to_string());
+        }
+        if let Some(ov) = req
+            .overlay_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.arg("--overlay-json").arg(ov);
+        }
+        if let Some(rt) = req
+            .runtime_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.arg("--runtime").arg(rt);
         }
     }
     cmd.arg("--hydro-coupled")

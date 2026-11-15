@@ -294,6 +294,7 @@ dependencies = [
  "colm-case",
  "colm-core",
  "colm-forcing",
+ "colm-model",
  "colm-namelist",
  "colm-runtime",
  "grib",

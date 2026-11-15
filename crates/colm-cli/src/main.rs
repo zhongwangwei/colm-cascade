@@ -1202,6 +1202,37 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 })
                 .transpose()?
                 .unwrap_or_default();
+            let runtime_dir = opts
+                .get("--runtime")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let model_root = opts
+                .get("--model-root")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let model_id = opts
+                .get("--model-id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let model_revision = opts
+                .get("--model-revision")
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    s.trim()
+                        .parse::<u64>()
+                        .context("--model-revision must be a positive integer")
+                })
+                .transpose()?;
+            let explicit_overlay: Option<colm_model::Overlay> = opts
+                .get("--overlay-json")
+                .filter(|s| !s.trim().is_empty())
+                .map(|raw| {
+                    serde_json::from_str(&raw).context("Invalid JSON passed to --overlay-json")
+                })
+                .transpose()?;
+            let workspace_root_opt = opts.get("--workspace-root");
             let shp_path = opts.get("--shp").map(PathBuf::from);
             let geojson_path = opts.get("--geojson").map(PathBuf::from);
             let poly_json = opts.get("--polygon-json");
@@ -1293,6 +1324,12 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 &init_mode,
                 restart_path.as_deref(),
                 &physics_overrides,
+                runtime_dir.as_deref(),
+                model_root.as_deref(),
+                model_id.as_deref(),
+                model_revision,
+                explicit_overlay.as_ref(),
+                workspace_root_opt,
                 &spatial_mode,
                 bbox,
                 grid_step_deg,
@@ -9083,6 +9120,73 @@ fn emit_forecast_stage(enabled: bool, stage: u8, progress: u8, message: &str) {
     }
 }
 
+struct ResolvedForecastModelExec {
+    overlay: Option<colm_model::Overlay>,
+    hybrid_assets_root: Option<PathBuf>,
+    custom_sidecar_dir: Option<PathBuf>,
+}
+
+fn resolve_forecast_model_exec(
+    model_root_explicit: Option<&Path>,
+    model_id: Option<&str>,
+    model_revision: Option<u64>,
+    explicit_overlay: Option<&colm_model::Overlay>,
+    workspace_root_opt: Option<String>,
+) -> Result<ResolvedForecastModelExec> {
+    let mut overlay = explicit_overlay.cloned();
+    let mut hybrid_assets_root = None;
+    let mut custom_sidecar_dir = None;
+
+    if let (Some(id), Some(rev)) = (model_id, model_revision) {
+        if rev > 0 {
+            let root = model_root_explicit.map(Path::to_path_buf).or_else(|| {
+                colm_history::default_db_path()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("models")))
+            });
+            if let Some(root_path) = root {
+                if model_root_explicit.is_some() || root_path.join("versions").is_dir() {
+                    let reg = colm_model::Registry::open(&root_path)?;
+                    let frozen = reg.get(&colm_model::VersionRef {
+                        id: id.to_string(),
+                        revision: rev,
+                    })?;
+                    let rev_dir = reg
+                        .root()
+                        .join("versions")
+                        .join(&frozen.version.id)
+                        .join(frozen.version.revision.to_string());
+                    if rev_dir.is_dir() {
+                        hybrid_assets_root = Some(rev_dir);
+                    }
+                    if overlay.is_none() {
+                        overlay = Some(frozen.overlay.clone());
+                    }
+                    if frozen.code.kind == colm_model::CodeKind::Workspace {
+                        if let Some(ws_name) = frozen.code.workspace.as_deref() {
+                            let ws_base = crate::provenance::workspace_root(workspace_root_opt);
+                            if let Ok(ws) = colm_workspace::Workspace::open(&ws_base, ws_name) {
+                                let bin_dir = ws.bin();
+                                let colm_exe =
+                                    bin_dir.join(format!("colm-rs{}", std::env::consts::EXE_SUFFIX));
+                                if colm_exe.is_file() {
+                                    custom_sidecar_dir = Some(bin_dir);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ResolvedForecastModelExec {
+        overlay,
+        hybrid_assets_root,
+        custom_sidecar_dir,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_forecast_fetch(
     destination: &Path,
@@ -9100,6 +9204,12 @@ fn cmd_forecast_fetch(
     init_mode: &str,
     restart_path: Option<&Path>,
     physics_overrides: &std::collections::BTreeMap<String, String>,
+    runtime_dir: Option<&Path>,
+    model_root: Option<&Path>,
+    model_id: Option<&str>,
+    model_revision: Option<u64>,
+    explicit_overlay: Option<&colm_model::Overlay>,
+    workspace_root_opt: Option<String>,
     spatial_mode: &str,
     bbox_opt: Option<[f64; 4]>,
     grid_step_deg: Option<f64>,
@@ -9108,6 +9218,20 @@ fn cmd_forecast_fetch(
     progress_stderr: bool,
     json_mode: bool,
 ) -> Result<()> {
+    let model_exec_resolved = resolve_forecast_model_exec(
+        model_root,
+        model_id,
+        model_revision,
+        explicit_overlay,
+        workspace_root_opt,
+    )?;
+    let model_exec_opts = colm_forecast::ColmModelExecOpts {
+        runtime_dir,
+        model_overlay: model_exec_resolved.overlay.as_ref(),
+        hybrid_assets_root: model_exec_resolved.hybrid_assets_root.as_deref(),
+        model_id,
+        model_revision,
+    };
     let domain_kind = colm_forecast::SpatialDomainKind::parse(spatial_mode)?;
     if domain_kind != colm_forecast::SpatialDomainKind::Point {
         let bbox = match (bbox_opt, polygon_opt.as_ref()) {
@@ -9204,12 +9328,18 @@ fn cmd_forecast_fetch(
             None
         };
 
+        let default_case = destination
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("colm_regional_case");
+        let resolved_case = case_dir.unwrap_or(&default_case);
+        let sidecar_dir = model_exec_resolved.custom_sidecar_dir.clone().or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(PathBuf::from))
+        });
+
         let regional_colm = if run_model {
-            let default_case = destination
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("colm_regional_case");
-            let resolved_case = case_dir.unwrap_or(&default_case);
             let surface_desc = landtype
                 .map(|lt| format!("IGBP={lt}"))
                 .unwrap_or_else(|| "rawdata/auto".to_string());
@@ -9228,9 +9358,6 @@ fn cmd_forecast_fetch(
                     grid.spec.active_count(),
                 );
             }
-            let sidecar_dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(PathBuf::from));
             Some(colm_forecast::run_regional_colm(
                 resolved_case,
                 &site_name,
@@ -9243,6 +9370,7 @@ fn cmd_forecast_fetch(
                 restart_path,
                 sidecar_dir.as_deref(),
                 rawdata_dir,
+                model_exec_opts,
                 source_attr,
                 history_attr,
             )?)
@@ -9262,7 +9390,7 @@ fn cmd_forecast_fetch(
             84,
             "Solving CoLM GridRiverLakeFlow routing, slope FoS & multi-hazard chain...",
         );
-        let report = colm_forecast::build_regional_forecast_report_with_chain(
+        let mut report = colm_forecast::build_regional_forecast_report_with_chain(
             &grid,
             &site_name,
             &source_id,
@@ -9275,6 +9403,61 @@ fn cmd_forecast_fetch(
             warm_channel_storage.as_deref(),
             init_mode,
         )?;
+        if run_model && grid.ensemble_members.len() >= 2 && grid.spec.active_count() <= 36 {
+            let ens_res: Result<Vec<(String, f64, colm_forecast::ForecastReport)>> = (|| {
+                let mut member_reports = Vec::with_capacity(grid.ensemble_members.len());
+                for mem_grid in &grid.ensemble_members {
+                    let mem_case = resolved_case.join("ens_members").join(&mem_grid.member_id);
+                    let child_grid = grid.member_as_grid(mem_grid);
+                    let mem_colm = colm_forecast::run_regional_colm(
+                        &mem_case,
+                        &site_name,
+                        &child_grid,
+                        landtype,
+                        &expected_epochs,
+                        expected_t0_epoch,
+                        init_mode,
+                        physics_overrides,
+                        restart_path,
+                        sidecar_dir.as_deref(),
+                        rawdata_dir,
+                        model_exec_opts,
+                        source_attr,
+                        history_attr,
+                    )?;
+                    let mem_rep = colm_forecast::build_regional_forecast_report_with_chain(
+                        &child_grid,
+                        &site_name,
+                        &mem_grid.member_id,
+                        &mem_grid.member_id,
+                        past_days,
+                        forecast_days,
+                        &destination.display().to_string(),
+                        Some(&mem_colm),
+                        hydro_coupled,
+                        warm_channel_storage.as_deref(),
+                        init_mode,
+                    )?;
+                    member_reports.push((mem_grid.member_id.clone(), mem_grid.weight, mem_rep));
+                }
+                Ok(member_reports)
+            })();
+            match ens_res {
+                Ok(member_reports) => {
+                    if let Some(spread) = colm_forecast::build_hydro_ensemble_spread(
+                        "colm_full_nonlinear",
+                        &member_reports,
+                    ) {
+                        report.hydro_ensemble = Some(spread);
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[!] Warning: regional full CoLM ensemble propagation failed ({err}); retaining GridRiverLakeFlow spread"
+                    );
+                }
+            }
+        }
         if run_model {
             let save_dir = destination.parent().unwrap_or_else(|| Path::new("."));
             let ch_stor = report
@@ -9348,12 +9531,18 @@ fn cmd_forecast_fetch(
         history_attr,
     )?;
 
+    let default_case = destination
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("colm_case");
+    let resolved_case = case_dir.unwrap_or(&default_case);
+    let sidecar_dir = model_exec_resolved.custom_sidecar_dir.clone().or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from))
+    });
+
     let colm_outputs = if run_model {
-        let default_case = destination
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("colm_case");
-        let resolved_case = case_dir.unwrap_or(&default_case);
         let surface_desc = landtype
             .map(|lt| format!("IGBP={lt}"))
             .unwrap_or_else(|| "rawdata/auto".to_string());
@@ -9376,9 +9565,6 @@ fn cmd_forecast_fetch(
             .min(expected_epochs.len().saturating_sub(1));
         let expected_t0_epoch = expected_epochs.get(t0_idx_est).copied();
         let initial_soil = colm_forecast::initial_soil_profile(&hourly);
-        let sidecar_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(PathBuf::from));
         Some(colm_forecast::run_single_point_colm(
             &colm_forecast::ColmRunRequest {
                 case_dir: resolved_case,
@@ -9396,6 +9582,7 @@ fn cmd_forecast_fetch(
                 restart_path,
                 sidecar_dir: sidecar_dir.as_deref(),
                 rawdata_dir,
+                model_exec: model_exec_opts,
             },
         )?)
     } else {
@@ -9428,6 +9615,84 @@ fn cmd_forecast_fetch(
     )?;
     if hydro_coupled {
         colm_forecast::apply_point_hydro_coupling(&mut report);
+    }
+    if run_model && hourly.ensemble_members.len() >= 2 {
+        let ens_res: Result<Vec<(String, f64, colm_forecast::ForecastReport)>> = (|| {
+            let mut member_reports = Vec::with_capacity(hourly.ensemble_members.len());
+            for mem in &hourly.ensemble_members {
+                let mut mh = mem.hourly.clone();
+                mh.ensemble_members.clear();
+                let mem_case = resolved_case.join("ens_members").join(&mem.member_id);
+                std::fs::create_dir_all(&mem_case)?;
+                let mem_nc = mem_case.join("forcing.nc");
+                colm_forecast::write_point_forcing_nc_with_meta(
+                    &mh,
+                    latitude as f32,
+                    longitude as f32,
+                    &mem_nc,
+                    source_attr,
+                    history_attr,
+                )?;
+                let mem_epochs = colm_forecast::epochs_from_hourly(&mh);
+                let mem_t0_idx = mh
+                    .t0_index_hint
+                    .unwrap_or_else(|| (past_days as usize) * 24)
+                    .min(mem_epochs.len().saturating_sub(1));
+                let mem_t0_epoch = mem_epochs.get(mem_t0_idx).copied();
+                let mem_soil = colm_forecast::initial_soil_profile(&mh);
+                let mem_colm =
+                    colm_forecast::run_single_point_colm(&colm_forecast::ColmRunRequest {
+                        case_dir: &mem_case,
+                        site_name: &site_name,
+                        latitude,
+                        longitude,
+                        elevation_m: mh.elevation_m,
+                        landtype,
+                        forcing_nc: &mem_nc,
+                        expected_epochs_s: &mem_epochs,
+                        target_t0_epoch_s: mem_t0_epoch,
+                        init_mode,
+                        physics_overrides,
+                        initial_soil: Some(mem_soil),
+                        restart_path,
+                        sidecar_dir: sidecar_dir.as_deref(),
+                        rawdata_dir,
+                        model_exec: model_exec_opts,
+                    })?;
+                let mut mem_rep = colm_forecast::build_forecast_report_with_model(
+                    &mh,
+                    &site_name,
+                    &mem.member_id,
+                    &mem.member_id,
+                    latitude,
+                    longitude,
+                    past_days,
+                    forecast_days,
+                    &mem_nc.display().to_string(),
+                    Some(&mem_colm),
+                )?;
+                if hydro_coupled {
+                    colm_forecast::apply_point_hydro_coupling(&mut mem_rep);
+                }
+                member_reports.push((mem.member_id.clone(), mem.weight, mem_rep));
+            }
+            Ok(member_reports)
+        })();
+        match ens_res {
+            Ok(member_reports) => {
+                if let Some(spread) = colm_forecast::build_hydro_ensemble_spread(
+                    "colm_full_nonlinear",
+                    &member_reports,
+                ) {
+                    report.hydro_ensemble = Some(spread);
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "[!] Warning: full CoLM ensemble member propagation failed ({err}); retaining GridRiverLakeFlow spread"
+                );
+            }
+        }
     }
     if run_model {
         let save_dir = destination.parent().unwrap_or_else(|| Path::new("."));

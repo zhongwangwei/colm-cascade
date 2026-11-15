@@ -221,6 +221,10 @@ pub struct ForecastSummary {
     pub prob_24h_ge25_pct: Option<f64>,
     #[serde(default)]
     pub prob_24h_ge50_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rawdata_path: Option<String>,
 }
 
 /// Complete serializable forecast payload consumed by the desktop GUI.
@@ -875,6 +879,7 @@ fn compute_point_disaster_chain(
     summary: &ForecastSummary,
     hazards: &[HazardAssessment],
     lat: f64,
+    lon: f64,
     elev_m: f64,
     init_mode: &str,
     q_peak_m3s: f64,
@@ -884,7 +889,15 @@ fn compute_point_disaster_chain(
 ) -> (Vec<f64>, f64, DisasterChainSummary) {
     let n = series.time_iso.len();
     let t0 = summary.t0_index.min(n);
-    let soil_class = classify_soil_physiographic(lat, elev_m);
+    let soil_class = crate::model_run::derive_point_surface_spec(
+        lat,
+        lon,
+        Some(elev_m),
+        None,
+        None,
+        summary.colm_landtype,
+    )
+    .soil_class;
     let sat_arr = if summary.colm_executed && !series.colm_soil_sat_pct.is_empty() {
         &series.colm_soil_sat_pct
     } else {
@@ -987,6 +1000,14 @@ fn compute_point_disaster_chain(
         hydrated_hydraulic_equilibrium: summary.colm_executed,
         heterogeneous_soil_classes: vec![soil_class.label().to_string()],
         warm_snapshot_path: None,
+        surface_source: summary.surface_source.clone().or_else(|| {
+            Some(if summary.colm_executed {
+                "terrain_climate_fallback".to_string()
+            } else {
+                "nwp_fast_proxy".to_string()
+            })
+        }),
+        rawdata_path: summary.rawdata_path.clone(),
     };
 
     let cell_ref = Some(site_name.to_string());
@@ -1737,6 +1758,8 @@ pub fn build_forecast_report_with_model(
         forecast_precip_p90_mm: data.total_precip_quantiles_mm.map(|v| round1(v.2)),
         prob_24h_ge25_pct: data.prob_24h_ge25_pct.map(round1),
         prob_24h_ge50_pct: data.prob_24h_ge50_pct.map(round1),
+        surface_source: meta.map(|m| m.surface_source.clone()),
+        rawdata_path: meta.and_then(|m| m.rawdata_path.clone()),
     };
 
     let init_mode_hint = colm_outputs
@@ -1753,6 +1776,7 @@ pub fn build_forecast_report_with_model(
             drought_hazard.clone(),
         ],
         latitude,
+        longitude,
         data.elevation_m.unwrap_or(50.0),
         init_mode_hint,
         0.0,
@@ -1869,6 +1893,7 @@ pub fn apply_point_hydro_coupling(report: &mut ForecastReport) {
         &report.summary,
         &report.hazards,
         report.latitude,
+        report.longitude,
         50.0,
         &init_mode_hint,
         q_peak,
@@ -2658,6 +2683,8 @@ pub fn build_regional_forecast_report_with_chain(
                 .into_iter()
                 .collect(),
             warm_snapshot_path: None,
+            surface_source: Some("nwp_fast_proxy".to_string()),
+            rawdata_path: None,
         }
     };
 
@@ -2819,6 +2846,8 @@ mod tests {
                 init_mode: "warm_spinup".into(),
                 history_files: vec!["hist.nc".into()],
                 matched_steps: n,
+                surface_source: "terrain_climate_fallback".into(),
+                rawdata_path: None,
             },
             rsur_mm_h: rnof.clone(),
             rsub_mm_h: vec![0.01; n],
@@ -3092,6 +3121,8 @@ mod tests {
                 init_mode: "warm_spinup".into(),
                 history_files: vec!["hist.nc".into()],
                 matched_steps: n,
+                surface_source: "terrain_climate_fallback".into(),
+                rawdata_path: None,
             },
             rsur_mm_h: vec![0.1; n],
             rsub_mm_h: vec![0.05; n],
@@ -3224,6 +3255,8 @@ mod tests {
                     init_mode: "warm_restart".into(),
                     history_files: vec![],
                     matched_steps: n_hours,
+                    surface_source: "terrain_climate_fallback".into(),
+                    rawdata_path: None,
                 },
                 rsur_mm_h: vec![if idx == 40 { 8.5 } else { 1.2 }; n_hours],
                 rsub_mm_h: vec![0.35; n_hours],
@@ -3273,6 +3306,8 @@ mod tests {
                     "SubtropicalRedClayLoam".into(),
                 ],
                 warm_snapshot_path: Some("/tmp/t0_state_snapshot.json".into()),
+                surface_source: Some("terrain_climate_fallback".into()),
+                rawdata_path: None,
             },
         };
 

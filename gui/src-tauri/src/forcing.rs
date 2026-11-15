@@ -936,6 +936,30 @@ fn forecast_source_spatial_slug(source_id: &str) -> &str {
     }
 }
 
+fn resolve_forecast_rawdata_dir(app: &tauri::AppHandle) -> Option<String> {
+    use tauri::Manager;
+    if let Ok(env_val) = std::env::var("COLM_RAWDATA_DIR") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let config_dir = app.path().app_config_dir().ok()?;
+    let bytes = std::fs::read(config_dir.join("remote.json")).ok()?;
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let raw = parsed
+        .get("local")
+        .and_then(|v| v.get("rawdata_dir"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if std::path::Path::new(raw).is_dir() {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_forecast_analysis(
@@ -1076,8 +1100,6 @@ pub async fn run_forecast_analysis(
         source_label.unwrap_or_else(|| "ECMWF IFS 0.25° (Open-Meteo)".to_string()),
         "--case-dir".into(),
         case_dir.display().to_string(),
-        "--landtype".into(),
-        landtype.unwrap_or(10).clamp(1, 17).to_string(),
         "--init-mode".into(),
         resolved_init_mode.clone(),
         "--spatial-mode".into(),
@@ -1100,6 +1122,14 @@ pub async fn run_forecast_analysis(
     if let Some(step) = grid_step_deg {
         args.push("--grid-step".into());
         args.push(step.to_string());
+    }
+    if let Some(lt) = landtype {
+        args.push("--landtype".into());
+        args.push(lt.clamp(1, 17).to_string());
+    }
+    if let Some(raw) = resolve_forecast_rawdata_dir(&app) {
+        args.push("--rawdata".into());
+        args.push(raw);
     }
     if let Some(poly) = polygon {
         if !poly.is_empty() {

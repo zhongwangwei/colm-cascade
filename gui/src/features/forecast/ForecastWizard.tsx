@@ -6,14 +6,12 @@ import { pickAndImportWatershedDesktop, uploadWatershedBoundaryFile } from './fo
 import GeoPreviewMap from './GeoPreviewMap';
 import {
   FORECAST_SOURCES,
-  IGBP_LANDTYPE_OPTIONS,
   SITE_PRESETS,
   appendWatershedVertexPatch,
   buildForecastModelCatalog,
   estimateRegionalMesh,
   expectedForcingFilename,
   hazardTitle,
-  igbpLandtypeLabel,
   polygonBboxPatch,
   recenterRegionalPatch,
   resolvedForcingHostDir,
@@ -51,6 +49,8 @@ export default function ForecastWizard({
   docked = false,
   watershedClickMode: watershedClickModeProp,
   onWatershedClickModeChange,
+  rawdataAvailable,
+  rawdataDir,
 }: {
   en: boolean;
   step: WizardStep;
@@ -69,6 +69,8 @@ export default function ForecastWizard({
   docked?: boolean;
   watershedClickMode?: 'recenter' | 'append';
   onWatershedClickModeChange?: (next: 'recenter' | 'append') => void;
+  rawdataAvailable?: boolean;
+  rawdataDir?: string | null;
 }) {
   const [inspectParamKey, setInspectParamKey] = useState<string | null>(null);
   const [polyDraft, setPolyDraft] = useState<string | null>(null);
@@ -617,7 +619,6 @@ export default function ForecastWizard({
                             bboxNorth: preset.defaultBbox[2].toFixed(2),
                             bboxEast: preset.defaultBbox[3].toFixed(2),
                             watershedPolygon: preset.defaultPolygon,
-                            landtype: preset.defaultLandtype,
                             ...(preset.defaultSpatialMode
                               ? { spatialMode: preset.defaultSpatialMode }
                               : {}),
@@ -906,26 +907,48 @@ export default function ForecastWizard({
                   )}
 
                   <Field
-                    label={en ? 'IGBP Land Cover Class' : '下垫面 IGBP 地表植被分类'}
+                    label={
+                      en
+                        ? 'Surface Parameterization (CoLM rawdata → mksrfdata-rs)'
+                        : '下垫面参数制备（CoLM rawdata → mksrfdata-rs）'
+                    }
                     hint={
                       en
-                        ? 'Used for synthetic site.nc canopy height, LAI/SAI curve & roughness in CoLM-rs'
-                        : '用于生成站点/像元 site.nc 的冠层高度、季节叶面积曲线与地表粗糙度参数'
+                        ? rawdataDir
+                          ? `Auto-extracting IGBP land cover, 15″ LAI/SAI & canopy height (plant_15s), 8-layer soil texture/organic matter (soil/), topography & lake depth via mksrfdata-rs from: ${rawdataDir}`
+                          : 'Automatically extracts IGBP land cover, 15″ LAI/SAI & canopy height (plant_15s), 8-layer soil properties (soil/), topography & lake depth via mksrfdata-rs when DEF_dir_rawdata is mounted; falls back to terrain-climate derivation when offline.'
+                        : rawdataDir
+                          ? `已检测到 CoLM rawdata（${rawdataDir}），运行时将调用 mksrfdata-rs 自动提取 IGBP 地类、15″ LAI/SAI 与冠层高度（plant_15s）、8 层土壤质地与有机质（soil/）、地形高程与湖深。`
+                          : '挂载 DEF_dir_rawdata 后将调用 mksrfdata-rs 自动从 rawdata（landtypes / plant_15s / soil / topography / lake_depth）制备下垫面；未挂载时自动回退到基于 DEM 与气候态的地形-水热推演。'
                     }
                   >
-                    <Select
-                      aria-label={en ? 'IGBP Land Cover Class' : '下垫面 IGBP 地表植被分类'}
-                      value={String(config.landtype)}
-                      onChange={(e) =>
-                        onConfigChange({ landtype: Number(e.currentTarget.value) || 10 })
+                    <Input
+                      aria-label={
+                        en
+                          ? 'Optional CoLM DEF_dir_rawdata override path'
+                          : '可选 CoLM DEF_dir_rawdata 目录路径'
                       }
-                    >
-                      {IGBP_LANDTYPE_OPTIONS.map((opt) => (
-                        <option key={opt.code} value={opt.code}>
-                          {en ? opt.labelEn : opt.labelZh}
-                        </option>
-                      ))}
-                    </Select>
+                      value={config.rawdataPath ?? ''}
+                      placeholder={
+                        rawdataDir
+                          ? `${en ? 'Detected' : '已检测到'}: ${rawdataDir}`
+                          : en
+                            ? 'Auto-detect COLM_RAWDATA_DIR / DEF_dir_rawdata (optional override)'
+                            : '自动探测 COLM_RAWDATA_DIR / DEF_dir_rawdata（可选手动指定路径）'
+                      }
+                      onChange={(e) => onConfigChange({ rawdataPath: e.currentTarget.value })}
+                    />
+                    <div style={{ marginTop: 6 }}>
+                      <Notice tone={rawdataAvailable ? 'success' : 'info'}>
+                        {rawdataAvailable
+                          ? en
+                            ? `mksrfdata-rs ready · rawdata detected${rawdataDir ? `: ${rawdataDir}` : ''}`
+                            : `mksrfdata-rs 就绪 · 已挂载 rawdata${rawdataDir ? `（${rawdataDir}）` : ''}`
+                          : en
+                            ? 'Auto-detecting CoLM rawdata at runtime; falls back to terrain-climate surface derivation when rawdata tiles are absent.'
+                            : '运行时自动探测 CoLM rawdata；若当前环境未挂载 rawdata 瓦片，将自动回退到地形-水热推演。'}
+                      </Notice>
+                    </div>
                   </Field>
                   {docked && (
                     <Notice tone="info">
@@ -1264,8 +1287,18 @@ export default function ForecastWizard({
                     </strong>
                   </div>
                   <div>
-                    <span className="muted">{en ? 'Land Cover: ' : '地表植被：'}</span>
-                    <strong>{igbpLandtypeLabel(config.landtype, en)}</strong>
+                    <span className="muted">{en ? 'Surface Source: ' : '下垫面制备：'}</span>
+                    <strong
+                      className={
+                        config.rawdataPath?.trim() || rawdataDir ? 'forecast-mono' : undefined
+                      }
+                    >
+                      {config.rawdataPath?.trim() ||
+                        rawdataDir ||
+                        (en
+                          ? 'Auto (CoLM rawdata → mksrfdata-rs)'
+                          : '自动（CoLM rawdata → mksrfdata-rs）')}
+                    </strong>
                   </div>
                   <div>
                     <span className="muted">{en ? 'Window: ' : '时间跨度：'}</span>

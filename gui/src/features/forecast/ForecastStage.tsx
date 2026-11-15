@@ -9,7 +9,6 @@ import {
   estimateRegionalMesh,
   expectedForcingFilename,
   hazardTitle,
-  igbpLandtypeLabel,
   overallRiskLevel,
   polygonBboxPatch,
   recenterRegionalPatch,
@@ -176,7 +175,9 @@ export default function ForecastStage({
               ? config.spatialMode === 'watershed'
                 ? `${en ? 'Watershed' : '流域边界'} ${meshEst.ny}×${meshEst.nx} (${meshEst.activeCells}/${meshEst.totalCells} ${en ? 'active' : '有效'}, ${meshEst.stepDeg}°, ~${meshEst.activeAreaKm2.toLocaleString()} km²)`
                 : `${en ? 'Regional Grid' : '区域网格'} ${meshEst.ny}×${meshEst.nx} (${meshEst.stepDeg}°, ~${meshEst.areaKm2.toLocaleString()} km²)`
-              : igbpLandtypeLabel(config.landtype, en)}
+              : en
+                ? 'Surface: Auto (rawdata → mksrfdata-rs)'
+                : '下垫面：rawdata → mksrfdata-rs 自动制备'}
           </p>
         </div>
 
@@ -293,7 +294,6 @@ export default function ForecastStage({
                 bboxNorth: preset.defaultBbox[2].toFixed(2),
                 bboxEast: preset.defaultBbox[3].toFixed(2),
                 watershedPolygon: preset.defaultPolygon,
-                landtype: preset.defaultLandtype,
               });
             }}
           />
@@ -355,7 +355,6 @@ export default function ForecastStage({
                       bboxNorth: preset.defaultBbox[2].toFixed(2),
                       bboxEast: preset.defaultBbox[3].toFixed(2),
                       watershedPolygon: preset.defaultPolygon,
-                      landtype: preset.defaultLandtype,
                     })
                   }
                 >

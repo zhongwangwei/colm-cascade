@@ -239,6 +239,18 @@ impl SoilPhysiographicClass {
         (theta_s, wp)
     }
 
+    /// Map a CoLM 12-class USDA soil texture index (`soil_texture` in `srfdata.nc`)
+    /// to the closest physiographic soil class used for runoff & slope stability.
+    pub fn from_usda_texture(code: i32) -> Option<Self> {
+        match code {
+            1..=3 => Some(Self::MountainGravellySandyLoam),
+            4..=7 => Some(Self::TemperateSiltyLoam),
+            8..=10 => Some(Self::SubtropicalRedClayLoam),
+            11..=12 => Some(Self::AlluvialDeltaClayLoam),
+            _ => None,
+        }
+    }
+
     fn soil_texture_code(self) -> i32 {
         match self {
             Self::TemperateSiltyLoam => 8,
@@ -482,17 +494,149 @@ pub struct RegionalCellSurfaceSpec {
     pub impervious_frac: f64,
 }
 
+fn classify_terrain_climate_surface(
+    lat: f64,
+    lon: f64,
+    elev: f64,
+    macro_slope: f64,
+    elvstd_m: f64,
+    initial_soil: Option<InitialSoilProfile>,
+    override_landtype: Option<i32>,
+) -> (i32, f64, SoilPhysiographicClass) {
+    let clamped_override = override_landtype.map(|lt| lt.clamp(1, 17));
+    let sloperatio = (macro_slope * 1.4).clamp(0.002, 0.25);
+
+    // Urban agglomeration delta footprints (Pearl River Delta core, Chaoshan, Zhanjiang)
+    let in_prd_core = (22.45..=23.35).contains(&lat) && (112.90..=114.35).contains(&lon);
+    let in_chaoshan_core = (23.20..=23.65).contains(&lat) && (116.40..=116.90).contains(&lon);
+    let in_zhanjiang_core = (21.05..=21.40).contains(&lat) && (110.20..=110.55).contains(&lon);
+    let is_urban_core = elev < 65.0 && (in_prd_core || in_chaoshan_core || in_zhanjiang_core);
+
+    let (landtype, impervious_frac) = if let Some(ov) = clamped_override {
+        if is_urban_core || (ov == 13 && elev < 120.0) {
+            (13, if in_prd_core && elev < 45.0 { 0.68 } else { 0.52 })
+        } else if elev >= 220.0 || macro_slope >= 0.014 {
+            let forest_lt = if lat < 26.5 {
+                if matches!(ov, 1..=5) { ov } else { 2 }
+            } else if matches!(ov, 1..=8) {
+                ov
+            } else {
+                5
+            };
+            (forest_lt, 0.03)
+        } else if elev < 55.0 && macro_slope < 0.008 {
+            let delta_lt = if ov == 13 || (matches!(ov, 1..=5) && elev < 25.0) {
+                12
+            } else {
+                ov
+            };
+            (delta_lt, 0.10)
+        } else {
+            let imp = match ov {
+                13 => 0.60,
+                12 | 14 => 0.08,
+                _ => 0.04,
+            };
+            (ov, imp)
+        }
+    } else if is_urban_core {
+        (13, if in_prd_core && elev < 45.0 { 0.68 } else { 0.52 })
+    } else if elev >= 4500.0 || (lat.abs() >= 70.0 && elev >= 1200.0) {
+        (15, 0.0)
+    } else if elev >= 3200.0 {
+        (16, 0.01)
+    } else if elev >= 220.0 || macro_slope >= 0.014 {
+        let forest_lt = if lat.abs() < 26.5 {
+            2 // Evergreen Broadleaf Forest
+        } else if lat.abs() >= 52.0 {
+            1 // Evergreen Needleleaf Forest
+        } else {
+            5 // Mixed Forest
+        };
+        (forest_lt, 0.03)
+    } else if elev < 55.0 && macro_slope < 0.008 {
+        if lat.abs() < 40.0 {
+            (12, 0.10) // Croplands in fertile lowland / delta
+        } else {
+            (10, 0.06) // Temperate / boreal grasslands
+        }
+    } else {
+        let moist_hint = initial_soil
+            .and_then(|s| s.theta_0_7cm.or(s.theta_7_28cm))
+            .unwrap_or(0.24);
+        if lat.abs() < 32.0 && moist_hint >= 0.20 {
+            (14, 0.08) // Cropland / Natural Vegetation Mosaic
+        } else {
+            (10, 0.04) // Grasslands
+        }
+    };
+
+    let _ = sloperatio;
+    let soil_class = if elev >= 1800.0 || (lat.abs() >= 36.0 && elev >= 900.0) {
+        SoilPhysiographicClass::AlpineCoarseLoam
+    } else if macro_slope >= 0.025 || elev >= 420.0 || elvstd_m >= 120.0 {
+        SoilPhysiographicClass::MountainGravellySandyLoam
+    } else if elev < 45.0 && macro_slope < 0.009 {
+        SoilPhysiographicClass::AlluvialDeltaClayLoam
+    } else if lat.abs() < 27.5 {
+        SoilPhysiographicClass::SubtropicalRedClayLoam
+    } else {
+        SoilPhysiographicClass::TemperateSiltyLoam
+    };
+
+    (landtype, impervious_frac, soil_class)
+}
+
+/// Derive a fallback single-point land-surface, terrain, and soil specification purely from
+/// location, elevation/slope, and optional antecedent soil moisture (or explicit override).
+pub fn derive_point_surface_spec(
+    lat: f64,
+    lon: f64,
+    elevation_m: Option<f64>,
+    slope: Option<f64>,
+    initial_soil: Option<InitialSoilProfile>,
+    override_landtype: Option<i32>,
+) -> RegionalCellSurfaceSpec {
+    let elev = elevation_m.filter(|v| v.is_finite()).unwrap_or(50.0).max(0.0);
+    let macro_slope = slope
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(if elev >= 600.0 {
+            0.035
+        } else if elev >= 200.0 {
+            0.016
+        } else {
+            0.004
+        });
+    let sloperatio = (macro_slope * 1.4).clamp(0.002, 0.25);
+    let elvstd_m = (1.0 + 0.04 * elev.min(800.0)).clamp(0.8, 450.0);
+    let (landtype, impervious_frac, soil_class) = classify_terrain_climate_surface(
+        lat,
+        lon,
+        elev,
+        macro_slope,
+        elvstd_m,
+        initial_soil,
+        override_landtype,
+    );
+    RegionalCellSurfaceSpec {
+        landtype,
+        sloperatio,
+        elvstd_m,
+        soil_class,
+        impervious_frac,
+    }
+}
+
 /// Derive heterogeneous per-cell `IGBP` landtype, `sloperatio`, `elvstd`, and soil class
-/// from active grid topography, coordinates, and requested baseline land cover.
+/// from active grid topography, coordinates, and optional baseline land cover override.
 pub fn derive_regional_cell_surface_specs(
     grid: &crate::region::RegionalHourlyGrid,
-    base_landtype: i32,
+    base_landtype: Option<i32>,
 ) -> Vec<Option<RegionalCellSurfaceSpec>> {
     let ny = grid.ny();
     let nx = grid.nx();
     let step_deg = grid.spec.step_deg.max(0.05);
     let dy_m = step_deg * 111_320.0;
-    let clamped_base = base_landtype.clamp(1, 17);
 
     let elev_at = |iy: usize, ix: usize| -> Option<f64> {
         let idx = iy * nx + ix;
@@ -571,66 +715,16 @@ pub fn derive_regional_cell_surface_specs(
                 (1.0 + 0.04 * elev.min(800.0)).clamp(0.8, 450.0)
             };
 
-            // Urban agglomeration delta footprints (Pearl River Delta core, Chaoshan, Zhanjiang)
-            let in_prd_core = (22.45..=23.35).contains(&lat) && (112.90..=114.35).contains(&lon);
-            let in_chaoshan_core =
-                (23.20..=23.65).contains(&lat) && (116.40..=116.90).contains(&lon);
-            let in_zhanjiang_core =
-                (21.05..=21.40).contains(&lat) && (110.20..=110.55).contains(&lon);
-            let is_urban_core =
-                elev < 65.0 && (in_prd_core || in_chaoshan_core || in_zhanjiang_core);
-
-            let (landtype, impervious_frac) = if is_urban_core
-                || (clamped_base == 13 && elev < 120.0)
-            {
-                (
-                    13,
-                    if in_prd_core && elev < 45.0 {
-                        0.68
-                    } else {
-                        0.52
-                    },
-                )
-            } else if elev >= 220.0 || macro_slope >= 0.014 {
-                let forest_lt = if lat < 26.5 {
-                    if matches!(clamped_base, 1..=5) {
-                        clamped_base
-                    } else {
-                        2 // Evergreen Broadleaf Forest
-                    }
-                } else if matches!(clamped_base, 1..=8) {
-                    clamped_base
-                } else {
-                    5 // Mixed Forest
-                };
-                (forest_lt, 0.03)
-            } else if elev < 55.0 && macro_slope < 0.008 {
-                let delta_lt = if clamped_base == 13 || (matches!(clamped_base, 1..=5) && elev < 25.0) {
-                    12 // Croplands in fertile alluvial plain
-                } else {
-                    clamped_base
-                };
-                (delta_lt, 0.10)
-            } else {
-                let imp = match clamped_base {
-                    13 => 0.60,
-                    12 | 14 => 0.08,
-                    _ => 0.04,
-                };
-                (clamped_base, imp)
-            };
-
-            let soil_class = if elev >= 1800.0 || (lat >= 36.0 && elev >= 900.0) {
-                SoilPhysiographicClass::AlpineCoarseLoam
-            } else if macro_slope >= 0.025 || elev >= 420.0 || elvstd_m >= 120.0 {
-                SoilPhysiographicClass::MountainGravellySandyLoam
-            } else if elev < 45.0 && macro_slope < 0.009 {
-                SoilPhysiographicClass::AlluvialDeltaClayLoam
-            } else if lat < 27.5 {
-                SoilPhysiographicClass::SubtropicalRedClayLoam
-            } else {
-                SoilPhysiographicClass::TemperateSiltyLoam
-            };
+            let init_soil = grid.cell_data[idx].as_ref().map(initial_soil_profile);
+            let (landtype, impervious_frac, soil_class) = classify_terrain_climate_surface(
+                lat,
+                lon,
+                elev,
+                macro_slope,
+                elvstd_m,
+                init_soil,
+                base_landtype,
+            );
 
             out[idx] = Some(RegionalCellSurfaceSpec {
                 landtype,
@@ -685,6 +779,10 @@ pub struct ForecastInitDiagnostics {
     pub heterogeneous_soil_classes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_snapshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rawdata_path: Option<String>,
 }
 
 /// Initial soil, snow, and surface state for step-0 restart assimilation.
@@ -711,7 +809,7 @@ pub struct ColmRunRequest<'a> {
     pub latitude: f64,
     pub longitude: f64,
     pub elevation_m: Option<f64>,
-    pub landtype: i32,
+    pub landtype: Option<i32>,
     pub forcing_nc: &'a Path,
     pub expected_epochs_s: &'a [i64],
     pub target_t0_epoch_s: Option<i64>,
@@ -720,6 +818,7 @@ pub struct ColmRunRequest<'a> {
     pub initial_soil: Option<InitialSoilProfile>,
     pub restart_path: Option<&'a Path>,
     pub sidecar_dir: Option<&'a Path>,
+    pub rawdata_dir: Option<&'a Path>,
 }
 
 /// Execution metadata produced alongside simulated hourly variables.
@@ -733,6 +832,8 @@ pub struct ColmRunMetadata {
     pub init_mode: String,
     pub history_files: Vec<String>,
     pub matched_steps: usize,
+    pub surface_source: String,
+    pub rawdata_path: Option<String>,
 }
 
 /// Hourly simulated outputs aligned index-for-index to `HourlyData` / `ForecastSeries`.
@@ -1614,6 +1715,7 @@ fn is_forecast_runs_archive_dir(p: &Path) -> bool {
 fn patch_restart_soil_state(
     out_dir: &Path,
     safe_case_name: &str,
+    resolved_landtype: i32,
     profile: Option<InitialSoilProfile>,
     init_mode: &str,
     external_restart: Option<&Path>,
@@ -1621,6 +1723,9 @@ fn patch_restart_soil_state(
     warm_cell: Option<&CellWarmStateSnapshot>,
     lai_0: f64,
 ) -> Result<()> {
+    if matches!(resolved_landtype, 15 | 17) {
+        return Ok(());
+    }
     let soil_class = surface.map(|s| s.soil_class).unwrap_or_default();
     let sloperatio = surface.map(|s| s.sloperatio).unwrap_or(0.005);
     let tbl = soil_class.soil_table();
@@ -2220,24 +2325,572 @@ pub fn initial_soil_profile(hourly: &HourlyData) -> InitialSoilProfile {
     }
 }
 
+const SOIL_RAWDATA_FILENAMES: [&str; 24] = [
+    "vf_quartz_mineral_s.nc",
+    "vf_gravels_s.nc",
+    "vf_sand_s.nc",
+    "vf_clay_s.nc",
+    "vf_om_s.nc",
+    "wf_gravels_s.nc",
+    "wf_sand_s.nc",
+    "wf_clay_s.nc",
+    "wf_om_s.nc",
+    "OM_density_s.nc",
+    "BD_all_s.nc",
+    "theta_s.nc",
+    "k_s.nc",
+    "csol.nc",
+    "tksatu.nc",
+    "tksatf.nc",
+    "tkdry.nc",
+    "k_solids.nc",
+    "psi_s.nc",
+    "lambda.nc",
+    "VGM_theta_r.nc",
+    "VGM_alpha.nc",
+    "VGM_L.nc",
+    "VGM_n.nc",
+];
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn desktop_remote_json_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    const APP_ID: &str = "edu.sysu.colm.disaster";
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = PathBuf::from(home);
+        out.push(
+            h.join("Library")
+                .join("Application Support")
+                .join(APP_ID)
+                .join("remote.json"),
+        );
+        out.push(h.join(".config").join(APP_ID).join("remote.json"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        out.push(PathBuf::from(xdg).join(APP_ID).join("remote.json"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        out.push(PathBuf::from(appdata).join(APP_ID).join("remote.json"));
+    }
+    out
+}
+
+fn read_remote_json_rawdata_dir(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let raw = doc
+        .get("local")
+        .and_then(|l| l.get("rawdata_dir"))
+        .and_then(|v| v.as_str())?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = expand_tilde_path(raw);
+    expanded.is_dir().then_some(expanded)
+}
+
+/// Auto-discover an existing CoLM `rawdata` root directory across explicit overrides,
+/// `COLM_RAWDATA_DIR`, desktop Tauri `remote.json`, and standard local rawdata locations.
+pub fn resolve_rawdata_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if !p.as_os_str().is_empty() && p.is_dir() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Some(env_val) = std::env::var_os("COLM_RAWDATA_DIR") {
+        let s = env_val.to_string_lossy();
+        if !s.trim().is_empty() {
+            let candidate = expand_tilde_path(&s);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    for cfg_path in desktop_remote_json_candidates() {
+        if let Some(dir) = read_remote_json_rawdata_dir(&cfg_path) {
+            return Some(dir);
+        }
+    }
+    let mut std_dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let h = PathBuf::from(home);
+        std_dirs.push(h.join("CoLMrawdata"));
+        std_dirs.push(h.join("CoLM_rawdata"));
+        std_dirs.push(h.join("data").join("CoLMrawdata"));
+    }
+    std_dirs.push(PathBuf::from("/data/CoLMrawdata"));
+    std_dirs.into_iter().find(|d| d.is_dir())
+}
+
+/// Resolve the 5°×5° `COLM_500M` MODIS vegetation tile filename for `(lc_year, lat, lon)`.
+fn tile_5x5_mod_path(plant_15s_dir: &Path, lc_year: i32, lat: f64, lon: f64) -> PathBuf {
+    const NLON: usize = 86_400;
+    const NLAT: usize = 43_200;
+    const NXBOX: usize = 1_200;
+    const NYBOX: usize = 1_200;
+    let dlon = 360.0 / NLON as f64;
+    let dlat = 180.0 / NLAT as f64;
+    let lon_norm = if lon == 180.0 { -180.0 } else { lon.clamp(-180.0, 180.0) };
+    let lat_clamped = lat.clamp(-90.0, 90.0);
+
+    let lon_w = |i: usize| -> f64 { dlon * ((i - 1) as f64) - 180.0 };
+    let lat_s = |j: usize| -> f64 { 90.0 - dlat * (j as f64) };
+
+    let ilon = if lon_norm >= lon_w(NLON) {
+        NLON
+    } else if lon_norm < lon_w(1) {
+        1
+    } else {
+        let mut i = (((lon_norm + 180.0) / dlon).floor() as i64 + 1).clamp(1, NLON as i64) as usize;
+        while i < NLON && lon_w(i + 1) <= lon_norm {
+            i += 1;
+        }
+        while i > 1 && lon_w(i) > lon_norm {
+            i -= 1;
+        }
+        i
+    };
+
+    let ilat = if lat_clamped >= lat_s(1) {
+        1
+    } else if lat_clamped <= lat_s(NLAT) {
+        NLAT
+    } else {
+        let mut j = (((90.0 - lat_clamped) / dlat).ceil() as i64).clamp(1, NLAT as i64) as usize;
+        while j > 1 && lat_s(j - 1) <= lat_clamped {
+            j -= 1;
+        }
+        while j < NLAT && lat_s(j) > lat_clamped {
+            j += 1;
+        }
+        j
+    };
+
+    let ibox = (ilon - 1) / NXBOX + 1;
+    let jbox = (ilat - 1) / NYBOX + 1;
+    let north = (19 - jbox as i64) * 5;
+    let west = (ibox as i64 - 37) * 5;
+    let south = (18 - jbox as i64) * 5;
+    let east = (ibox as i64 - 36) * 5;
+    plant_15s_dir.join(format!("RG_{north}_{west}_{south}_{east}.MOD{lc_year:04}.nc"))
+}
+
+#[derive(Debug, Clone, Default)]
+struct RawdataCapabilities {
+    lc_year: Option<i32>,
+    has_landtype: bool,
+    has_plant_15s: bool,
+    has_soil: bool,
+    has_topography: bool,
+    has_lakedepth: bool,
+    has_soilreflectance: bool,
+}
+
+impl RawdataCapabilities {
+    fn is_usable(&self) -> bool {
+        self.has_landtype
+            || self.has_plant_15s
+            || self.has_soil
+            || self.has_topography
+            || self.has_lakedepth
+            || self.has_soilreflectance
+    }
+
+    fn use_flags_mask(&self, use_site_landtype: bool) -> u8 {
+        let use_lt = u8::from(use_site_landtype);
+        let use_lai = u8::from(!self.has_plant_15s);
+        let use_soil = u8::from(!self.has_soil);
+        let use_refl = u8::from(!self.has_soilreflectance);
+        let use_lake = u8::from(!self.has_lakedepth);
+        let use_topo = u8::from(!self.has_topography);
+        use_lt
+            | (use_lai << 1)
+            | (use_soil << 2)
+            | (use_refl << 3)
+            | (use_lake << 4)
+            | (use_topo << 5)
+    }
+}
+
+fn inspect_rawdata_capabilities(
+    rawdata: &Path,
+    sim_year: i32,
+    lat: f64,
+    lon: f64,
+    runoff_scheme: i32,
+) -> RawdataCapabilities {
+    let mut years = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(rawdata.join("landtypes")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if let Some(stem) = s
+                .strip_prefix("landtype-igbp-modis-")
+                .and_then(|rest| rest.strip_suffix(".nc"))
+            {
+                if let Ok(y) = stem.parse::<i32>() {
+                    if entry.path().is_file() {
+                        years.push(y);
+                    }
+                }
+            }
+        }
+    }
+    years.sort_unstable();
+    let lc_year = years
+        .iter()
+        .copied()
+        .filter(|&y| y <= sim_year)
+        .max()
+        .or_else(|| years.first().copied());
+    let has_landtype = lc_year.is_some();
+    let has_plant_15s = lc_year.is_some_and(|y| {
+        tile_5x5_mod_path(&rawdata.join("plant_15s"), y, lat, lon).is_file()
+    });
+    let soil_dir = rawdata.join("soil");
+    let has_soil = SOIL_RAWDATA_FILENAMES
+        .iter()
+        .all(|fname| soil_dir.join(fname).is_file())
+        && (runoff_scheme != 3 || soil_dir.join("soiltexture_0cm-60cm_mean.nc").is_file());
+    let has_topography = rawdata.join("topography.nc").is_file();
+    let has_lakedepth = rawdata.join("lake_depth.nc").is_file();
+    let has_soilreflectance = rawdata.join("soil_brightness.nc").is_file();
+
+    RawdataCapabilities {
+        lc_year,
+        has_landtype,
+        has_plant_15s,
+        has_soil,
+        has_topography,
+        has_lakedepth,
+        has_soilreflectance,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PreparedSurfaceContext {
+    lat: f64,
+    lon: f64,
+    elev_m: f64,
+    safe_case: String,
+    site_nc: PathBuf,
+    case_nml: PathBuf,
+    forcing_nml: PathBuf,
+    out_dir: PathBuf,
+    raw_unused: PathBuf,
+    run_unused: PathBuf,
+    start_year: i32,
+    start_month: u32,
+    start_day: u32,
+    start_sec: u32,
+    end_year: i32,
+    end_month: u32,
+    end_day: u32,
+    end_sec: u32,
+    step_seconds: f64,
+    greenwich: bool,
+    fallback_spec: RegionalCellSurfaceSpec,
+    explicit_landtype: Option<i32>,
+    rawdata_root: Option<PathBuf>,
+    caps: RawdataCapabilities,
+    physics_overrides: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedSurfaceRuntime {
+    landtype: i32,
+    lai_0: f64,
+    theta_s_root: f64,
+    surface_spec: RegionalCellSurfaceSpec,
+    surface_source: String,
+    rawdata_path: Option<String>,
+}
+
 struct PreparedColmCase {
     cell_idx: usize,
     lat: f64,
-    lai_0: f64,
     layout: Layout,
     safe_case: String,
-    clamped_lt: i32,
     runoff_scheme: i32,
     initial_soil: Option<InitialSoilProfile>,
     init_mode: String,
     restart_path: Option<PathBuf>,
-    surface_spec: Option<RegionalCellSurfaceSpec>,
     warm_cell: Option<CellWarmStateSnapshot>,
     mksrfdata_bin: PathBuf,
     mkinidata_bin: PathBuf,
     colm_bin: PathBuf,
     case_str: String,
+    surface_ctx: PreparedSurfaceContext,
+    rawdata_mode: bool,
+    srfdata_cache_path: Option<PathBuf>,
+    resolved: std::sync::Mutex<ResolvedSurfaceRuntime>,
     started: Instant,
+}
+
+fn cache_base_for_case_dir(case_dir: &Path) -> PathBuf {
+    if let Some(parent) = case_dir.parent() {
+        if let Some(grand) = parent.parent() {
+            if is_forecast_runs_archive_dir(grand) {
+                return grand.to_path_buf();
+            }
+        }
+        return parent.to_path_buf();
+    }
+    case_dir.to_path_buf()
+}
+
+fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[allow(clippy::too_many_arguments)]
+fn srfdata_cache_file_path(
+    cache_base: &Path,
+    rawdata_root: &Path,
+    caps: &RawdataCapabilities,
+    runoff_scheme: i32,
+    use_site_landtype: bool,
+    fallback_lt: i32,
+    lat: f64,
+    lon: f64,
+) -> PathBuf {
+    let canon = std::fs::canonicalize(rawdata_root).unwrap_or_else(|_| rawdata_root.to_path_buf());
+    let path_hash = fnv1a_64_bytes(canon.to_string_lossy().as_bytes());
+    let (lt_len, lt_mtime_ns) = caps
+        .lc_year
+        .and_then(|y| {
+            std::fs::metadata(
+                rawdata_root
+                    .join("landtypes")
+                    .join(format!("landtype-igbp-modis-{y:04}.nc")),
+            )
+            .ok()
+        })
+        .map(|m| {
+            let ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), ns)
+        })
+        .unwrap_or((0, 0));
+    let meta_hash = fnv1a_64_bytes(format!("{lt_len}:{lt_mtime_ns}").as_bytes());
+    let lc_y = caps.lc_year.unwrap_or(0);
+    let mask = caps.use_flags_mask(use_site_landtype);
+    let lt_key = if use_site_landtype { fallback_lt } else { 0 };
+    let lat_e4 = (lat * 10_000.0).round() as i64;
+    let lon_e4 = (lon * 10_000.0).round() as i64;
+    cache_base.join("srfdata_cache").join(format!(
+        "srf_{path_hash:016x}_{meta_hash:016x}_{lc_y}_r{runoff_scheme}_m{mask:02x}_lt{lt_key}_{lat_e4}_{lon_e4}.nc"
+    ))
+}
+
+fn write_case_surface_inputs(ctx: &PreparedSurfaceContext, use_rawdata: bool) -> Result<()> {
+    let active_caps = if use_rawdata {
+        &ctx.caps
+    } else {
+        &RawdataCapabilities::default()
+    };
+    let fallback_lt = ctx.explicit_landtype.unwrap_or(ctx.fallback_spec.landtype).clamp(1, 17);
+    let use_site_landtype = !use_rawdata || ctx.explicit_landtype.is_some() || !active_caps.has_landtype;
+    let case_landtype = if use_site_landtype {
+        Some(fallback_lt)
+    } else {
+        None
+    };
+
+    let lc_year = active_caps.lc_year.unwrap_or(ctx.start_year);
+    let lai_end_year = if active_caps.lc_year.is_some() {
+        lc_year
+    } else {
+        ctx.end_year
+    };
+    let lai_years: Vec<i32> = (lc_year..=lai_end_year).collect();
+
+    with_netcdf_lock(|| {
+        write_synthetic_site_nc(
+            &ctx.site_nc,
+            ctx.lat,
+            ctx.lon,
+            ctx.elev_m,
+            fallback_lt,
+            &lai_years,
+            Some(&ctx.fallback_spec),
+        )
+    })?;
+
+    let rawdata_str = match ctx.rawdata_root.as_ref().filter(|_| use_rawdata) {
+        Some(root) => format!("{}/", root.display()),
+        None => format!("{}/", ctx.raw_unused.display()),
+    };
+
+    let spec = CaseSpec {
+        name: ctx.safe_case.clone(),
+        site_file: ctx.site_nc.display().to_string(),
+        lon: ctx.lon,
+        lat: ctx.lat,
+        landtype: case_landtype,
+        window: Window {
+            start_year: ctx.start_year,
+            start_month: ctx.start_month,
+            start_day: ctx.start_day,
+            start_sec: ctx.start_sec,
+            end_year: ctx.end_year,
+            end_month: ctx.end_month,
+            end_day: ctx.end_day,
+            end_sec: ctx.end_sec,
+        },
+        timestep_seconds: ctx.step_seconds.max(1800.0),
+        greenwich: ctx.greenwich,
+        urban: false,
+        spinup: Spinup::OFF,
+        dirs: Dirs {
+            rawdata: rawdata_str,
+            runtime: format!("{}/", ctx.run_unused.display()),
+            output: format!("{}/", ctx.out_dir.display()),
+            forcing_namelist: ctx.forcing_nml.display().to_string(),
+        },
+    };
+    let mut fields = build_case_fields(&spec)?;
+    upsert_field(&mut fields, "DEF_USE_LCT", Value::Bool(true));
+    upsert_field(&mut fields, "DEF_USE_PFT", Value::Bool(false));
+    upsert_field(&mut fields, "DEF_USE_PC", Value::Bool(false));
+    upsert_field(&mut fields, "DEF_LAI_MONTHLY", Value::Bool(true));
+    upsert_field(&mut fields, "DEF_LAI_CHANGE_YEARLY", Value::Bool(false));
+    upsert_field(&mut fields, "DEF_LC_YEAR", Value::Int(i64::from(lc_year)));
+    upsert_field(&mut fields, "DEF_LAI_START_YEAR", Value::Int(i64::from(lc_year)));
+    upsert_field(&mut fields, "DEF_LAI_END_YEAR", Value::Int(i64::from(lai_end_year)));
+    upsert_field(&mut fields, "DEF_HIST_FREQ", Value::Str("HOURLY".to_owned()));
+    upsert_field(&mut fields, "DEF_HIST_groupby", Value::Str("YEAR".to_owned()));
+    upsert_field(&mut fields, "DEF_hist_vars_out_default", Value::Bool(true));
+    upsert_field(
+        &mut fields,
+        "USE_SITE_landtype",
+        Value::Bool(use_site_landtype),
+    );
+    upsert_field(
+        &mut fields,
+        "USE_SITE_LAI",
+        Value::Bool(!active_caps.has_plant_15s),
+    );
+    upsert_field(
+        &mut fields,
+        "USE_SITE_htop",
+        Value::Bool(!active_caps.has_plant_15s),
+    );
+    upsert_field(
+        &mut fields,
+        "USE_SITE_soilparameters",
+        Value::Bool(!active_caps.has_soil),
+    );
+    upsert_field(
+        &mut fields,
+        "USE_SITE_soilreflectance",
+        Value::Bool(!active_caps.has_soilreflectance),
+    );
+    upsert_field(
+        &mut fields,
+        "USE_SITE_lakedepth",
+        Value::Bool(!active_caps.has_lakedepth),
+    );
+    upsert_field(
+        &mut fields,
+        "USE_SITE_topography",
+        Value::Bool(!active_caps.has_topography),
+    );
+
+    for (k, v) in &ctx.physics_overrides {
+        if is_protected_field(k) {
+            continue;
+        }
+        upsert_field(&mut fields, k, parse_override_value(v));
+    }
+
+    let req_fields = required(&fields);
+    std::fs::write(&ctx.case_nml, render_case_nml(&req_fields))?;
+    Ok(())
+}
+
+struct MaterializedSurfaceInfo {
+    landtype: Option<i32>,
+    lai_0: Option<f64>,
+    theta_s_root: Option<f64>,
+    soil_class: Option<SoilPhysiographicClass>,
+}
+
+fn read_materialized_srfdata_info(
+    srfdata_nc: &Path,
+    start_month: u32,
+) -> Result<MaterializedSurfaceInfo> {
+    let file = netcdf::open(srfdata_nc)
+        .with_context(|| format!("cannot open materialized {}", srfdata_nc.display()))?;
+    let landtype = file
+        .variable("IGBP_classification")
+        .and_then(|v| v.get_values::<f64, _>(..).ok())
+        .and_then(|vals| vals.first().copied())
+        .filter(|v| v.is_finite())
+        .map(|v| (v.round() as i32).clamp(1, 17));
+    let m_idx = (start_month as usize).saturating_sub(1).min(11);
+    let lai_0 = file
+        .variable("LAI_monthly")
+        .and_then(|v| v.get_values::<f64, _>(..).ok())
+        .and_then(|vals| vals.get(m_idx).copied())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let theta_s_root = file
+        .variable("soil_theta_s")
+        .and_then(|v| v.get_values::<f64, _>(..).ok())
+        .filter(|vals| vals.len() >= 6 && vals.iter().all(|v| v.is_finite() && *v > 0.0))
+        .map(|vals| depth_weighted_mean(&vals, 0.60).max(0.1))
+        .filter(|v| v.is_finite() && *v > 0.1);
+    let soil_class = file
+        .variable("soil_texture")
+        .and_then(|v| v.get_values::<f64, _>(..).ok())
+        .and_then(|vals| vals.first().copied())
+        .filter(|v| v.is_finite())
+        .and_then(|v| SoilPhysiographicClass::from_usda_texture(v.round() as i32));
+    Ok(MaterializedSurfaceInfo {
+        landtype,
+        lai_0,
+        theta_s_root,
+        soil_class,
+    })
+}
+
+fn atomic_copy_to_cache(src: &Path, dst: &Path) {
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = dst.with_extension(format!(
+        "nc.tmp.{}.{:x}",
+        std::process::id(),
+        fnv1a_64_bytes(src.to_string_lossy().as_bytes())
+    ));
+    if std::fs::copy(src, &tmp).is_ok() && std::fs::rename(&tmp, dst).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 fn prepare_colm_case_with_surface(
@@ -2245,12 +2898,22 @@ fn prepare_colm_case_with_surface(
     req: &ColmRunRequest<'_>,
     surface_spec: Option<RegionalCellSurfaceSpec>,
     warm_cell: Option<CellWarmStateSnapshot>,
+    cache_base: Option<&Path>,
 ) -> Result<PreparedColmCase> {
     let started = Instant::now();
-    let effective_lt = surface_spec.map(|s| s.landtype).unwrap_or(req.landtype);
-    let clamped_lt = effective_lt.clamp(1, 17);
-    let safe_case = sanitize_case_name(req.site_name, clamped_lt);
-    let elev = req.elevation_m.unwrap_or(50.0).max(0.0);
+    let fallback_spec = surface_spec.unwrap_or_else(|| {
+        derive_point_surface_spec(
+            req.latitude,
+            req.longitude,
+            req.elevation_m,
+            None,
+            req.initial_soil,
+            req.landtype,
+        )
+    });
+    let fallback_lt = req.landtype.unwrap_or(fallback_spec.landtype).clamp(1, 17);
+    let safe_case = sanitize_case_name(req.site_name, fallback_lt);
+    let elev_m = req.elevation_m.unwrap_or(50.0).max(0.0);
 
     let layout = Layout::new(req.case_dir);
     std::fs::create_dir_all(&layout.root).with_context(|| {
@@ -2267,27 +2930,25 @@ fn prepare_colm_case_with_surface(
     std::fs::create_dir_all(&raw_unused)?;
     std::fs::create_dir_all(&run_unused)?;
 
+    let mut runoff_scheme = 3_i32;
+    for (k, v) in req.physics_overrides {
+        if k.eq_ignore_ascii_case("DEF_Runoff_SCHEME") {
+            if let Value::Int(scheme) = parse_override_value(v) {
+                runoff_scheme = scheme as i32;
+            }
+        }
+    }
+
     // 1. Inspect written NetCDF forcing
     let summary = with_netcdf_lock(|| summarize(req.forcing_nc))?;
     let end = summary.end();
-    let lai_years: Vec<i32> = (summary.start.year..=end.year).collect();
-    let (lai_12, _) = seasonal_lai_sai(clamped_lt, req.latitude);
-    let lai_0 = f64::from(lai_12[(summary.start.month as usize).saturating_sub(1).min(11)]);
+    let (lai_12, _) = seasonal_lai_sai(fallback_lt, req.latitude);
+    let fallback_lai_0 =
+        f64::from(lai_12[(summary.start.month as usize).saturating_sub(1).min(11)]);
+    let fallback_theta_s_root =
+        depth_weighted_mean(&fallback_spec.soil_class.soil_table().theta_s, 0.60).max(0.1);
 
-    // 2. Write self-contained site.nc
-    with_netcdf_lock(|| {
-        write_synthetic_site_nc(
-            &layout.site_nc(),
-            req.latitude,
-            req.longitude,
-            elev,
-            clamped_lt,
-            &lai_years,
-            surface_spec.as_ref(),
-        )
-    })?;
-
-    // 3. Write forcing.nml using repository renderer
+    // 2. Write forcing.nml using repository renderer
     let forc_dir = req
         .forcing_nc
         .parent()
@@ -2305,122 +2966,189 @@ fn prepare_colm_case_with_surface(
     });
     std::fs::write(layout.forcing_nml(), forcing_text)?;
 
-    // 4. Write case.nml using repository builder + forecast switches + user physics overrides
-    let forc_start_sec =
-        summary.start.hour * 3600 + summary.start.minute * 60 + summary.start.second;
-    let forc_end_sec = end.hour * 3600 + end.minute * 60 + end.second;
-    let spec = CaseSpec {
-        name: safe_case.clone(),
-        site_file: layout.site_nc().display().to_string(),
-        lon: req.longitude,
+    // 3. Auto-discover CoLM rawdata capabilities & prepare site.nc + case.nml
+    let rawdata_root = resolve_rawdata_dir(req.rawdata_dir);
+    let caps = rawdata_root
+        .as_deref()
+        .map(|r| {
+            inspect_rawdata_capabilities(r, summary.start.year, req.latitude, req.longitude, runoff_scheme)
+        })
+        .unwrap_or_default();
+    let rawdata_mode = rawdata_root.is_some() && caps.is_usable();
+    let use_site_landtype =
+        !rawdata_mode || req.landtype.is_some() || !caps.has_landtype;
+    let srfdata_cache_path = rawdata_root
+        .as_deref()
+        .filter(|_| rawdata_mode)
+        .map(|root| {
+            let owned_base = cache_base_for_case_dir(req.case_dir);
+            let base = cache_base.unwrap_or(&owned_base);
+            srfdata_cache_file_path(
+                base,
+                root,
+                &caps,
+                runoff_scheme,
+                use_site_landtype,
+                fallback_lt,
+                req.latitude,
+                req.longitude,
+            )
+        });
+
+    let surface_ctx = PreparedSurfaceContext {
         lat: req.latitude,
-        landtype: Some(clamped_lt),
-        window: Window {
-            start_year: summary.start.year,
-            start_month: summary.start.month,
-            start_day: summary.start.day,
-            start_sec: forc_start_sec,
-            end_year: end.year,
-            end_month: end.month,
-            end_day: end.day,
-            end_sec: forc_end_sec,
-        },
-        timestep_seconds: summary.step_seconds.max(1800.0),
+        lon: req.longitude,
+        elev_m,
+        safe_case: safe_case.clone(),
+        site_nc: layout.site_nc(),
+        case_nml: layout.case_nml(),
+        forcing_nml: layout.forcing_nml(),
+        out_dir: layout.out(),
+        raw_unused,
+        run_unused,
+        start_year: summary.start.year,
+        start_month: summary.start.month,
+        start_day: summary.start.day,
+        start_sec: summary.start.hour * 3600 + summary.start.minute * 60 + summary.start.second,
+        end_year: end.year,
+        end_month: end.month,
+        end_day: end.day,
+        end_sec: end.hour * 3600 + end.minute * 60 + end.second,
+        step_seconds: summary.step_seconds,
         greenwich: summary.is_greenwich(),
-        urban: false,
-        spinup: Spinup::OFF,
-        dirs: Dirs {
-            rawdata: format!("{}/", raw_unused.display()),
-            runtime: format!("{}/", run_unused.display()),
-            output: format!("{}/", layout.out().display()),
-            forcing_namelist: layout.forcing_nml().display().to_string(),
-        },
+        fallback_spec,
+        explicit_landtype: req.landtype.map(|lt| lt.clamp(1, 17)),
+        rawdata_root: rawdata_root.clone(),
+        caps,
+        physics_overrides: req.physics_overrides.clone(),
     };
-    let mut fields = build_case_fields(&spec)?;
-    upsert_field(&mut fields, "DEF_USE_LCT", Value::Bool(true));
-    upsert_field(&mut fields, "DEF_USE_PFT", Value::Bool(false));
-    upsert_field(&mut fields, "DEF_USE_PC", Value::Bool(false));
-    upsert_field(&mut fields, "DEF_LAI_MONTHLY", Value::Bool(true));
-    upsert_field(&mut fields, "DEF_LAI_CHANGE_YEARLY", Value::Bool(false));
-    upsert_field(
-        &mut fields,
-        "DEF_LC_YEAR",
-        Value::Int(summary.start.year as i64),
-    );
-    upsert_field(
-        &mut fields,
-        "DEF_LAI_START_YEAR",
-        Value::Int(summary.start.year as i64),
-    );
-    upsert_field(&mut fields, "DEF_LAI_END_YEAR", Value::Int(end.year as i64));
-    upsert_field(
-        &mut fields,
-        "DEF_HIST_FREQ",
-        Value::Str("HOURLY".to_owned()),
-    );
-    upsert_field(
-        &mut fields,
-        "DEF_HIST_groupby",
-        Value::Str("YEAR".to_owned()),
-    );
-    upsert_field(&mut fields, "DEF_hist_vars_out_default", Value::Bool(true));
-    upsert_field(&mut fields, "USE_SITE_LAI", Value::Bool(true));
-    upsert_field(&mut fields, "USE_SITE_soilparameters", Value::Bool(true));
-    upsert_field(&mut fields, "USE_SITE_soilreflectance", Value::Bool(true));
-    upsert_field(&mut fields, "USE_SITE_lakedepth", Value::Bool(true));
-    upsert_field(&mut fields, "USE_SITE_topography", Value::Bool(true));
 
-    let mut runoff_scheme = 3_i32;
-    for (k, v) in req.physics_overrides {
-        if is_protected_field(k) {
-            continue;
-        }
-        let parsed = parse_override_value(v);
-        if k.eq_ignore_ascii_case("DEF_Runoff_SCHEME") {
-            if let Value::Int(scheme) = parsed {
-                runoff_scheme = scheme as i32;
-            }
-        }
-        upsert_field(&mut fields, k, parsed);
-    }
+    write_case_surface_inputs(&surface_ctx, rawdata_mode)?;
 
-    let req_fields = required(&fields);
-    std::fs::write(layout.case_nml(), render_case_nml(&req_fields))?;
-
-    // 5. Execute mksrfdata-rs -> mkinidata-rs -> colm-rs
+    // 4. Locate pure-Rust CoLM sidecar executables
     let mksrfdata_bin = resolve_sidecar_binary("mksrfdata-rs", req.sidecar_dir)?;
     let mkinidata_bin = resolve_sidecar_binary("mkinidata-rs", req.sidecar_dir)?;
     let colm_bin = resolve_sidecar_binary("colm-rs", req.sidecar_dir)?;
     let case_str = layout.case_nml().display().to_string();
 
+    let resolved = ResolvedSurfaceRuntime {
+        landtype: fallback_lt,
+        lai_0: fallback_lai_0,
+        theta_s_root: fallback_theta_s_root,
+        surface_spec: fallback_spec,
+        surface_source: if rawdata_mode {
+            "rawdata_mksrfdata".to_string()
+        } else {
+            "terrain_climate_fallback".to_string()
+        },
+        rawdata_path: rawdata_root
+            .filter(|_| rawdata_mode)
+            .map(|p| p.display().to_string()),
+    };
+
     Ok(PreparedColmCase {
         cell_idx,
         lat: req.latitude,
-        lai_0,
         layout,
         safe_case,
-        clamped_lt,
         runoff_scheme,
         initial_soil: req.initial_soil,
         init_mode: req.init_mode.to_owned(),
         restart_path: req.restart_path.map(Path::to_path_buf),
-        surface_spec,
         warm_cell,
         mksrfdata_bin,
         mkinidata_bin,
         colm_bin,
         case_str,
+        surface_ctx,
+        rawdata_mode,
+        srfdata_cache_path,
+        resolved: std::sync::Mutex::new(resolved),
         started,
     })
 }
 
 fn run_pre_spinup_stages(prep: &PreparedColmCase) -> Result<()> {
-    run_stage(
-        &prep.mksrfdata_bin,
-        &[&prep.case_str, "--subgrid", "lct", "--land-cover", "igbp"],
-        &prep.layout.root,
-        "mksrfdata-rs",
-    )?;
+    let landdata_dir = prep.layout.out().join(&prep.safe_case).join("landdata");
+    let srfdata_nc = landdata_dir.join("srfdata.nc");
+    let mut used_rawdata = prep.rawdata_mode;
+    let mut cache_hit = false;
+
+    if used_rawdata {
+        if let Some(ref cache_file) = prep.srfdata_cache_path {
+            if cache_file.is_file() {
+                std::fs::create_dir_all(&landdata_dir)?;
+                if std::fs::copy(cache_file, &srfdata_nc).is_ok() {
+                    cache_hit = true;
+                }
+            }
+        }
+    }
+
+    if !cache_hit {
+        let srf_res = run_stage(
+            &prep.mksrfdata_bin,
+            &[&prep.case_str, "--subgrid", "lct", "--land-cover", "igbp"],
+            &prep.layout.root,
+            "mksrfdata-rs",
+        );
+        if let Err(raw_err) = srf_res {
+            if used_rawdata {
+                used_rawdata = false;
+                write_case_surface_inputs(&prep.surface_ctx, false).with_context(|| {
+                    format!("rawdata surface failed ({raw_err:#}) and fallback setup failed")
+                })?;
+                run_stage(
+                    &prep.mksrfdata_bin,
+                    &[&prep.case_str, "--subgrid", "lct", "--land-cover", "igbp"],
+                    &prep.layout.root,
+                    "mksrfdata-rs",
+                )?;
+            } else {
+                return Err(raw_err);
+            }
+        } else if used_rawdata && srfdata_nc.is_file() {
+            if let Some(ref cache_file) = prep.srfdata_cache_path {
+                atomic_copy_to_cache(&srfdata_nc, cache_file);
+            }
+        }
+    }
+
+    if srfdata_nc.is_file() {
+        if let Ok(info) =
+            with_netcdf_lock(|| read_materialized_srfdata_info(&srfdata_nc, prep.surface_ctx.start_month))
+        {
+            if let Ok(mut guard) = prep.resolved.lock() {
+                if let Some(lt) = info.landtype {
+                    guard.landtype = lt;
+                    guard.surface_spec.landtype = lt;
+                }
+                if let Some(lai) = info.lai_0 {
+                    guard.lai_0 = lai;
+                }
+                if let Some(th_s) = info.theta_s_root {
+                    guard.theta_s_root = th_s;
+                }
+                if let Some(sc) = info.soil_class {
+                    guard.surface_spec.soil_class = sc;
+                }
+                guard.surface_source = if used_rawdata {
+                    "rawdata_mksrfdata".to_string()
+                } else {
+                    "terrain_climate_fallback".to_string()
+                };
+                if !used_rawdata {
+                    guard.rawdata_path = None;
+                }
+            }
+        }
+    } else if !used_rawdata {
+        if let Ok(mut guard) = prep.resolved.lock() {
+            guard.surface_source = "terrain_climate_fallback".to_string();
+            guard.rawdata_path = None;
+        }
+    }
+
     run_stage(
         &prep.mkinidata_bin,
         &[&prep.case_str, "--subgrid", "lct", "--land-cover", "igbp"],
@@ -2436,12 +3164,12 @@ fn finalize_colm_case(
     let hist_files = find_history_files(&prep.layout.out(), &prep.safe_case)?;
     let raw = with_netcdf_lock(|| read_history_series(&hist_files))?;
 
-    let soil_tbl = prep
-        .surface_spec
-        .map(|s| s.soil_class)
-        .unwrap_or_default()
-        .soil_table();
-    let theta_s_root = depth_weighted_mean(&soil_tbl.theta_s, 0.60).max(0.1);
+    let resolved = prep
+        .resolved
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Resolved surface mutex poisoned"))?
+        .clone();
+    let theta_s_root = resolved.theta_s_root.max(0.1);
 
     let rsur_mm_h = align_nearest(
         &raw.times_epoch_s,
@@ -2589,11 +3317,13 @@ fn finalize_colm_case(
             case_dir: prep.layout.root.display().to_string(),
             case_name: prep.safe_case.clone(),
             runtime_ms,
-            landtype: prep.clamped_lt,
+            landtype: resolved.landtype,
             runoff_scheme: prep.runoff_scheme,
             init_mode: prep.init_mode.clone(),
             history_files: hist_files.iter().map(|p| p.display().to_string()).collect(),
             matched_steps,
+            surface_source: resolved.surface_source,
+            rawdata_path: resolved.rawdata_path,
         },
         rsur_mm_h,
         rsub_mm_h,
@@ -2614,6 +3344,33 @@ fn finalize_colm_case(
     })
 }
 
+/// Switch `USE_SITE_LAI = .true.` in `case.nml` before `colm-rs` execution because `colm-runtime`
+/// reads monthly canopy phenology (`LAI_monthly`/`SAI_monthly`) directly from the materialized
+/// `srfdata.nc` (whether copied from site inputs or populated by `mksrfdata-rs` from `plant_15s`).
+fn enable_site_lai_for_colm_runtime(case_nml: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(case_nml)
+        .with_context(|| format!("cannot read {} before colm-rs", case_nml.display()))?;
+    let updated = if text.contains("USE_SITE_LAI = .false.") {
+        text.replace("USE_SITE_LAI = .false.", "USE_SITE_LAI = .true.")
+    } else if text.contains("USE_SITE_LAI=.false.") {
+        text.replace("USE_SITE_LAI=.false.", "USE_SITE_LAI=.true.")
+    } else {
+        return Ok(());
+    };
+    std::fs::write(case_nml, updated)?;
+    Ok(())
+}
+
+fn run_colm_stage(prep: &PreparedColmCase) -> Result<()> {
+    enable_site_lai_for_colm_runtime(prep.layout.case_nml().as_path())?;
+    run_stage(
+        &prep.colm_bin,
+        &[&prep.case_str, "--land-cover", "igbp", "--case-outputs"],
+        &prep.layout.root,
+        "colm-rs",
+    )
+}
+
 /// Run `mksrfdata-rs -> mkinidata-rs -> colm-rs` for a single forecast point.
 pub fn run_single_point_colm(req: &ColmRunRequest<'_>) -> Result<ColmHourlyOutputs> {
     let warm_cell = if req.init_mode.eq_ignore_ascii_case("warm_restart") {
@@ -2627,26 +3384,27 @@ pub fn run_single_point_colm(req: &ColmRunRequest<'_>) -> Result<ColmHourlyOutpu
     } else {
         None
     };
-    let prep = prepare_colm_case_with_surface(0, req, None, warm_cell)?;
+    let prep = prepare_colm_case_with_surface(0, req, None, warm_cell, None)?;
     run_pre_spinup_stages(&prep)?;
+    let resolved = prep
+        .resolved
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Resolved surface mutex poisoned"))?
+        .clone();
     with_netcdf_lock(|| {
         patch_restart_soil_state(
             &prep.layout.out(),
             &prep.safe_case,
+            resolved.landtype,
             prep.initial_soil,
             &prep.init_mode,
             prep.restart_path.as_deref(),
-            prep.surface_spec.as_ref(),
+            Some(&resolved.surface_spec),
             prep.warm_cell.as_ref(),
-            prep.lai_0,
+            resolved.lai_0,
         )
     })?;
-    run_stage(
-        &prep.colm_bin,
-        &[&prep.case_str, "--land-cover", "igbp", "--case-outputs"],
-        &prep.layout.root,
-        "colm-rs",
-    )?;
+    run_colm_stage(&prep)?;
     finalize_colm_case(&prep, req.expected_epochs_s)
 }
 
@@ -2935,13 +3693,14 @@ pub fn run_regional_colm(
     base_case_dir: &Path,
     site_name: &str,
     grid: &crate::region::RegionalHourlyGrid,
-    landtype: i32,
+    landtype: Option<i32>,
     expected_epochs_s: &[i64],
     target_t0_epoch_s: Option<i64>,
     init_mode: &str,
     physics_overrides: &BTreeMap<String, String>,
     restart_path: Option<&Path>,
     sidecar_dir: Option<&Path>,
+    rawdata_dir: Option<&Path>,
     source_attr: &str,
     history_attr: &str,
 ) -> Result<RegionalColmOutputs> {
@@ -2959,7 +3718,8 @@ pub fn run_regional_colm(
         bail!("Regional grid contains zero active cells for CoLM-rs execution");
     }
 
-    let cell_surfaces = derive_regional_cell_surface_specs(grid, landtype);
+    let cache_base = cache_base_for_case_dir(base_case_dir);
+    let mut cell_surfaces = derive_regional_cell_surface_specs(grid, landtype);
     let target_t0_epoch = target_t0_epoch_s.or_else(|| {
         let hint = grid
             .cell_data
@@ -2986,7 +3746,6 @@ pub fn run_regional_colm(
     let mut matched_warm_cells = 0usize;
     let mut assimilated_4layer_soil = false;
     let mut assimilated_snowpack = false;
-    let mut soil_class_set = std::collections::BTreeSet::new();
 
     // Phase 1 (calling thread): write cell NetCDF forcing & self-contained case inputs
     let mut prepared = Vec::with_capacity(cells.len());
@@ -3013,9 +3772,6 @@ pub fn run_regional_colm(
             assimilated_snowpack = true;
         }
         let surface_spec = cell_surfaces[cell_idx];
-        if let Some(s) = surface_spec {
-            soil_class_set.insert(s.soil_class.label().to_string());
-        }
         let warm_cell = warm_bundle
             .as_ref()
             .and_then(|(b, _)| find_nearest_warm_cell(b, lat, lon));
@@ -3040,9 +3796,11 @@ pub fn run_regional_colm(
                 initial_soil: Some(cell_soil),
                 restart_path,
                 sidecar_dir,
+                rawdata_dir,
             },
             surface_spec,
             warm_cell,
+            Some(&cache_base),
         )
         .with_context(|| format!("CoLM-rs failed on regional cell index {cell_idx}"))?;
         prepared.push(prep);
@@ -3057,22 +3815,45 @@ pub fn run_regional_colm(
     // Phase 2 (parallel subprocess workers): mksrfdata-rs -> mkinidata-rs
     run_parallel_cell_stages(&prepared, worker_count, run_pre_spinup_stages)?;
 
-    // Phase 3 (calling thread): patch initial soil, hydraulic, snow & canopy state inside restart NetCDF
+    // Phase 3 (calling thread): read back resolved srfdata metadata & patch initial state
+    let mut soil_class_set = std::collections::BTreeSet::new();
+    let mut any_rawdata_surface = false;
+    let mut resolved_rawdata_path: Option<String> = None;
     for prep in &prepared {
+        let resolved = prep
+            .resolved
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Resolved surface mutex poisoned"))?
+            .clone();
+        cell_surfaces[prep.cell_idx] = Some(resolved.surface_spec);
+        soil_class_set.insert(resolved.surface_spec.soil_class.label().to_string());
+        if resolved.surface_source == "rawdata_mksrfdata" {
+            any_rawdata_surface = true;
+            if resolved_rawdata_path.is_none() {
+                resolved_rawdata_path = resolved.rawdata_path.clone();
+            }
+        }
         with_netcdf_lock(|| {
             patch_restart_soil_state(
                 &prep.layout.out(),
                 &prep.safe_case,
+                resolved.landtype,
                 prep.initial_soil,
                 &prep.init_mode,
                 prep.restart_path.as_deref(),
-                prep.surface_spec.as_ref(),
+                Some(&resolved.surface_spec),
                 prep.warm_cell.as_ref(),
-                prep.lai_0,
+                resolved.lai_0,
             )
         })
         .with_context(|| format!("CoLM-rs failed on regional cell index {}", prep.cell_idx))?;
     }
+
+    let surface_source = if any_rawdata_surface {
+        "rawdata_mksrfdata".to_string()
+    } else {
+        "terrain_climate_fallback".to_string()
+    };
 
     let has_explicit_nc_restart = restart_path.is_some_and(|p| {
         !p.as_os_str().is_empty()
@@ -3099,17 +3880,12 @@ pub fn run_regional_colm(
         hydrated_hydraulic_equilibrium: true,
         heterogeneous_soil_classes: soil_class_set.into_iter().collect(),
         warm_snapshot_path: warm_bundle.map(|(_, p)| p.display().to_string()),
+        surface_source: Some(surface_source.clone()),
+        rawdata_path: resolved_rawdata_path.clone(),
     };
 
     // Phase 4 (parallel subprocess workers): colm-rs main land-surface solver
-    run_parallel_cell_stages(&prepared, worker_count, |prep| {
-        run_stage(
-            &prep.colm_bin,
-            &[&prep.case_str, "--land-cover", "igbp", "--case-outputs"],
-            &prep.layout.root,
-            "colm-rs",
-        )
-    })?;
+    run_parallel_cell_stages(&prepared, worker_count, run_colm_stage)?;
 
     // Phase 5 (calling thread): read simulated NetCDF histories & compute area-weighted mean
     let mut cell_outputs: Vec<Option<ColmHourlyOutputs>> = vec![None; ny * nx];
@@ -3185,13 +3961,15 @@ pub fn run_regional_colm(
     let domain_mean = ColmHourlyOutputs {
         metadata: ColmRunMetadata {
             case_dir: base_case_dir.display().to_string(),
-            case_name: sanitize_case_name(site_name, landtype),
+            case_name: sanitize_case_name(site_name, sample_meta.landtype),
             runtime_ms: started.elapsed().as_millis() as u64,
             landtype: sample_meta.landtype,
             runoff_scheme: sample_meta.runoff_scheme,
             init_mode: init_mode.to_owned(),
             history_files: vec![],
             matched_steps: sample_meta.matched_steps,
+            surface_source,
+            rawdata_path: resolved_rawdata_path,
         },
         rsur_mm_h: mean_vec(|c| &c.rsur_mm_h),
         rsub_mm_h: mean_vec(|c| &c.rsub_mm_h),
@@ -3293,7 +4071,7 @@ mod tests {
             latitude: 44.59,
             longitude: 123.51,
             elevation_m: hourly.elevation_m,
-            landtype: 10,
+            landtype: Some(10),
             forcing_nc: &forc_nc,
             expected_epochs_s: &expected_epochs,
             target_t0_epoch_s: None,
@@ -3302,6 +4080,7 @@ mod tests {
             initial_soil: Some(initial_soil),
             restart_path: None,
             sidecar_dir: None,
+            rawdata_dir: None,
         })
         .expect("single point CoLM run should succeed");
 
@@ -3381,7 +4160,7 @@ mod tests {
             latitude: 41.79,
             longitude: 115.75,
             elevation_m: hourly.elevation_m,
-            landtype: 10,
+            landtype: Some(10),
             forcing_nc: &forc_nc,
             expected_epochs_s: &expected_epochs,
             target_t0_epoch_s: None,
@@ -3390,6 +4169,7 @@ mod tests {
             initial_soil: Some(initial_soil),
             restart_path: None,
             sidecar_dir: None,
+            rawdata_dir: None,
         })
         .expect("dry single point CoLM run should succeed");
 
@@ -3485,7 +4265,7 @@ mod tests {
             latitude: 29.15,
             longitude: 116.20,
             elevation_m: hourly.elevation_m,
-            landtype: 12,
+            landtype: Some(12),
             forcing_nc: &forc_nc,
             expected_epochs_s: &expected_epochs,
             target_t0_epoch_s: None,
@@ -3494,6 +4274,7 @@ mod tests {
             initial_soil: Some(initial_soil_profile(&hourly)),
             restart_path: Some(&ext_nc),
             sidecar_dir: None,
+            rawdata_dir: None,
         })
         .expect("warm_restart CoLM run should succeed");
 
@@ -3554,6 +4335,8 @@ mod tests {
                 init_mode: "warm_spinup".to_owned(),
                 history_files: vec![],
                 matched_steps: 2,
+                surface_source: "terrain_climate_fallback".to_owned(),
+                rawdata_path: None,
             },
             rsur_mm_h: vec![0.1, 0.2],
             rsub_mm_h: vec![0.05, 0.05],
@@ -3591,6 +4374,208 @@ mod tests {
         assert_eq!(loaded_path, saved);
         assert_eq!(loaded.cells.len(), 1);
         assert!((loaded.cells[0].soil_liq_m3m3[0] - 0.31).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn write_nc_1x1_i32(path: &Path, var_name: &str, value: i32) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        let mut f = netcdf::create(path).expect("create nc");
+        f.add_dimension("lat", 1).expect("lat dim");
+        f.add_dimension("lon", 1).expect("lon dim");
+        f.add_variable::<i32>(var_name, &["lat", "lon"])
+            .expect("add var")
+            .put_values(&[value], ..)
+            .expect("put val");
+    }
+
+    fn write_nc_1x1_f64_multi(path: &Path, vars: &[(&str, f64)]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        let mut f = netcdf::create(path).expect("create nc");
+        f.add_dimension("lat", 1).expect("lat dim");
+        f.add_dimension("lon", 1).expect("lon dim");
+        for &(name, val) in vars {
+            f.add_variable::<f64>(name, &["lat", "lon"])
+                .expect("add var")
+                .put_values(&[val], ..)
+                .expect("put val");
+        }
+    }
+
+    #[test]
+    fn single_point_colm_reads_igbp_and_soil_from_real_rawdata_directory() {
+        let _nc_guard = NETCDF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if resolve_sidecar_binary("colm-rs", None).is_err()
+            || resolve_sidecar_binary("mksrfdata-rs", None).is_err()
+            || resolve_sidecar_binary("mkinidata-rs", None).is_err()
+        {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "colm_forecast_real_rawdata_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let raw = tmp.join("rawdata");
+        std::fs::create_dir_all(&raw).expect("create rawdata");
+
+        let lat = 89.998_f64;
+        let lon = -179.998_f64;
+
+        // 1. MODIS landtypes (2020) -> IGBP 4 (Deciduous Broadleaf Forest)
+        write_nc_1x1_i32(
+            &raw.join("landtypes/landtype-igbp-modis-2020.nc"),
+            "landtype",
+            4,
+        );
+
+        // 2. 5x5 plant_15s tile at RG_90_-180_85_-175.MOD2020.nc
+        let plant_tile = tile_5x5_mod_path(&raw.join("plant_15s"), 2020, lat, lon);
+        assert_eq!(
+            plant_tile.file_name().and_then(|s| s.to_str()),
+            Some("RG_90_-180_85_-175.MOD2020.nc")
+        );
+        if let Some(parent) = plant_tile.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir plant_15s");
+        }
+        {
+            let mut f = netcdf::create(&plant_tile).expect("create plant_15s");
+            f.add_dimension("time", 12).expect("time");
+            f.add_dimension("lat", 1).expect("lat");
+            f.add_dimension("lon", 1).expect("lon");
+            let lai = [0.4, 0.4, 0.8, 1.8, 3.0, 4.1, 4.5, 4.0, 2.9, 1.5, 0.7, 0.4];
+            let sai = [0.6_f64; 12];
+            f.add_variable::<f64>("MONTHLY_LC_LAI", &["time", "lat", "lon"])
+                .expect("lai var")
+                .put_values(&lai, ..)
+                .expect("put lai");
+            f.add_variable::<f64>("MONTHLY_LC_SAI", &["time", "lat", "lon"])
+                .expect("sai var")
+                .put_values(&sai, ..)
+                .expect("put sai");
+            f.add_variable::<f64>("HTOP", &["lat", "lon"])
+                .expect("htop var")
+                .put_values(&[21.5_f64], ..)
+                .expect("put htop");
+        }
+
+        // 3. 24 8-layer soil parameter files + soiltexture
+        let tbl = SoilPhysiographicClass::SubtropicalRedClayLoam.soil_table();
+        let soil_specs: Vec<(&str, &str, Vec<f64>)> = vec![
+            ("vf_quartz_mineral_s.nc", "vf_quartz_mineral_s_l", tbl.vf_quartz[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("vf_gravels_s.nc", "vf_gravels_s_l", tbl.vf_gravels[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("vf_sand_s.nc", "vf_sand_s_l", tbl.vf_sand[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("vf_clay_s.nc", "vf_clay_s_l", tbl.vf_clay[..8].to_vec()),
+            ("vf_om_s.nc", "vf_om_s_l", tbl.vf_om[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("wf_gravels_s.nc", "wf_gravels_s_l", tbl.wf_gravels[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("wf_sand_s.nc", "wf_sand_s_l", tbl.wf_sand[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("wf_clay_s.nc", "wf_clay_s_l", tbl.wf_clay[..8].to_vec()),
+            ("wf_om_s.nc", "wf_om_s_l", tbl.wf_om[..8].to_vec()),
+            ("OM_density_s.nc", "OM_density_s_l", tbl.om_density[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("BD_all_s.nc", "BD_all_s_l", tbl.bd_all[..8].to_vec()),
+            ("theta_s.nc", "theta_s_l", tbl.theta_s[..8].to_vec()),
+            ("k_s.nc", "k_s_l", tbl.k_s_cm_day[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("csol.nc", "csol_l", tbl.csol[..8].to_vec()),
+            ("tksatu.nc", "tksatu_l", tbl.tksatu[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("tksatf.nc", "tksatf_l", tbl.tksatf[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("tkdry.nc", "tkdry_l", tbl.tkdry[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("k_solids.nc", "k_solids_l", tbl.k_solids[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("psi_s.nc", "psi_s_l", tbl.psi_s_cm[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("lambda.nc", "lambda_l", tbl.lambda[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("VGM_theta_r.nc", "VGM_theta_r_l", tbl.theta_r[..8].to_vec()),
+            ("VGM_alpha.nc", "VGM_alpha_l", tbl.alpha_vgm_cm[..8].to_vec()),
+            ("VGM_L.nc", "VGM_L_l", tbl.l_vgm[..8].iter().map(|&v| f64::from(v)).collect()),
+            ("VGM_n.nc", "VGM_n_l", tbl.n_vgm[..8].iter().map(|&v| f64::from(v)).collect()),
+        ];
+        for (fname, prefix, vals) in soil_specs {
+            let owned: Vec<(String, f64)> = (1..=8)
+                .map(|l| (format!("{prefix}{l}"), vals[l - 1]))
+                .collect();
+            let refs: Vec<(&str, f64)> = owned.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+            write_nc_1x1_f64_multi(&raw.join("soil").join(fname), &refs);
+        }
+        write_nc_1x1_i32(
+            &raw.join("soil/soiltexture_0cm-60cm_mean.nc"),
+            "soiltexture",
+            9,
+        );
+
+        // 4. Topography, lake depth, soil brightness
+        write_nc_1x1_f64_multi(
+            &raw.join("topography.nc"),
+            &[("elevation", 280.0), ("elvstd", 18.0), ("slope", 0.02)],
+        );
+        write_nc_1x1_f64_multi(&raw.join("lake_depth.nc"), &[("lake_depth", 2.0)]);
+        write_nc_1x1_i32(&raw.join("soil_brightness.nc"), "soil_brightness", 4);
+
+        // 5. Run a 2026 storm simulation with landtype: None against 2020 rawdata
+        let mut times = Vec::new();
+        let mut expected_epochs = Vec::new();
+        let base_epoch = iso_to_epoch_seconds("2026-07-10T00:00").expect("epoch");
+        let hours = 24usize;
+        for h in 0..hours {
+            times.push(format!("2026-07-10T{:02}:00", h % 24));
+            expected_epochs.push(base_epoch + (h as i64) * 3600);
+        }
+        let precip: Vec<Option<f64>> = (0..hours)
+            .map(|h| Some(if (8..=13).contains(&h) { 12.0 } else { 0.0 }))
+            .collect();
+        let hourly = HourlyData {
+            time: times,
+            temperature_2m: vec![Some(14.0); hours],
+            dew_point_2m: vec![Some(12.0); hours],
+            surface_pressure: vec![Some(980.0); hours],
+            precipitation: precip,
+            wind_speed_10m: vec![Some(3.5); hours],
+            shortwave_radiation: vec![Some(320.0); hours],
+            cloud_cover: vec![Some(55.0); hours],
+            soil_moisture_0_to_7cm: vec![Some(0.30); hours],
+            soil_temperature_0_to_7cm: vec![Some(13.0); hours],
+            elevation_m: Some(280.0),
+            ..Default::default()
+        };
+
+        let forc_nc = tmp.join("forcing.nc");
+        write_point_forcing_nc(&hourly, lat as f32, lon as f32, &forc_nc).expect("write forcing");
+        let case_dir = tmp.join("case_rawdata");
+        let overrides = BTreeMap::new();
+        let outputs = run_single_point_colm(&ColmRunRequest {
+            case_dir: &case_dir,
+            site_name: "TestRawdata",
+            latitude: lat,
+            longitude: lon,
+            elevation_m: hourly.elevation_m,
+            landtype: None,
+            forcing_nc: &forc_nc,
+            expected_epochs_s: &expected_epochs,
+            target_t0_epoch_s: None,
+            init_mode: "warm_spinup",
+            physics_overrides: &overrides,
+            initial_soil: Some(initial_soil_profile(&hourly)),
+            restart_path: None,
+            sidecar_dir: None,
+            rawdata_dir: Some(&raw),
+        })
+        .expect("single point CoLM run with real rawdata must succeed");
+
+        assert_eq!(outputs.metadata.landtype, 4);
+        assert_eq!(outputs.metadata.surface_source, "rawdata_mksrfdata");
+        assert_eq!(
+            outputs.metadata.rawdata_path.as_deref(),
+            Some(raw.to_string_lossy().as_ref())
+        );
+        assert!(outputs.metadata.matched_steps >= 22);
+        let cache_dir = tmp.join("srfdata_cache");
+        assert!(
+            std::fs::read_dir(&cache_dir)
+                .map(|rd| rd.flatten().any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("nc")))
+                .unwrap_or(false),
+            "expected cached srfdata .nc inside {}",
+            cache_dir.display()
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

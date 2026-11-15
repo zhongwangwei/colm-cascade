@@ -40,6 +40,8 @@ export type ForecastBackendStatus = {
   nextRunAtIso?: string | null;
   lastScheduledRunId?: string | null;
   unreadAlertCount?: number;
+  rawdataAvailable?: boolean;
+  rawdataDir?: string | null;
 };
 
 export type ForecastPersistedSummary = {
@@ -215,7 +217,7 @@ export async function executeForecastSimulation(
         forecastDays: config.forecastDays,
         sourceId: config.sourceId,
         sourceLabel,
-        landtype: config.landtype ?? 10,
+        landtype: config.landtype,
         initMode: config.initMode,
         restartPath:
           config.initMode === 'warm_restart' && config.restartPath.trim()
@@ -256,7 +258,8 @@ export async function executeForecastSimulation(
     bbox,
     gridStepDeg,
     polygon,
-    landtype: config.landtype ?? 10,
+    landtype: config.landtype,
+    rawdataPath: config.rawdataPath?.trim() || undefined,
     initMode: config.initMode,
     restartPath: config.restartPath?.trim() || undefined,
     physicsJson: physicsOverrides ? JSON.stringify(physicsOverrides) : undefined,
@@ -557,6 +560,7 @@ export async function persistForecastRun(input: {
       hazardsFocus: input.hazardsFocus,
       spatialMode: input.config.spatialMode,
       landtype: input.config.landtype,
+      rawdataPath: input.config.rawdataPath?.trim() || undefined,
       gridStepDeg: input.config.gridStepDeg,
     },
     report: input.report,

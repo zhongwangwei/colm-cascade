@@ -103,6 +103,8 @@ export type ForecastSummary = {
   colm_case_dir?: string | null;
   colm_runtime_ms?: number | null;
   colm_landtype?: number | null;
+  surface_source?: string | null;
+  rawdata_path?: string | null;
   colm_runoff_scheme?: number | null;
   colm_runoff_total_mm?: number;
   colm_runoff_peak_mm_h?: number;
@@ -174,6 +176,8 @@ export type ForecastInitDiagnostics = {
   hydrated_hydraulic_equilibrium: boolean;
   heterogeneous_soil_classes: string[];
   warm_snapshot_path?: string | null;
+  surface_source?: string;
+  rawdata_path?: string | null;
 };
 
 export type SubHazardAssessment = {
@@ -398,7 +402,8 @@ export type ForecastConfigState = {
   bboxEast: string;
   gridStepDeg: string;
   watershedPolygon: [number, number][];
-  landtype: number;
+  landtype?: number;
+  rawdataPath?: string;
   forecastDays: ForecastHorizonDays;
   pastDays: PastTransitionDays;
   initMode: InitMode;
@@ -734,7 +739,7 @@ export const DEFAULT_FORECAST_CONFIG: ForecastConfigState = {
     [42.18, 115.48],
     [41.8, 115.28],
   ],
-  landtype: 10,
+  rawdataPath: '',
   forecastDays: 14,
   pastDays: 5,
   initMode: 'warm_spinup',
@@ -1731,6 +1736,21 @@ export type BriefingMarkdownExtras = {
   criticalId?: CriticalRainfallIdAnalysis | null;
 };
 
+export function surfaceSourceLabel(source: string | null | undefined, en: boolean): string {
+  switch (source) {
+    case 'rawdata_mksrfdata':
+      return en ? 'CoLM rawdata → mksrfdata-rs' : 'CoLM rawdata → mksrfdata-rs 制备';
+    case 'rawdata_partial_mksrfdata':
+      return en ? 'CoLM rawdata (partial) → mksrfdata-rs' : 'CoLM rawdata（局部）→ mksrfdata-rs';
+    case 'terrain_climate_derived':
+      return en ? 'Terrain-Climate Auto-Derived (Fallback)' : '地形-水热自动推演（回退）';
+    case 'explicit_override':
+      return en ? 'CLI/API Explicit Override' : 'CLI/API 显式覆盖';
+    default:
+      return en ? 'Auto (CoLM rawdata → mksrfdata-rs)' : '自动（CoLM rawdata → mksrfdata-rs）';
+  }
+}
+
 export function formatBriefingMarkdown(
   report: ForecastReport,
   modelName: string,
@@ -1750,9 +1770,15 @@ export function formatBriefingMarkdown(
           `- **集合概率离散度（${s.ensemble_member_count} 成员）**：总降水 P10 ${(s.forecast_precip_p10_mm ?? 0).toFixed(1)} mm / P50 ${(s.forecast_precip_p50_mm ?? 0).toFixed(1)} mm / P90 ${s.forecast_precip_p90_mm.toFixed(1)} mm；24h 强降水概率 P(≥25mm) = ${(s.prob_24h_ge25_pct ?? 0).toFixed(1)}%，P(≥50mm) = ${(s.prob_24h_ge50_pct ?? 0).toFixed(1)}%`,
         ]
       : [];
+  const resolvedSurfaceSource =
+    s.surface_source ?? report.disaster_chain?.init_diagnostics?.surface_source;
+  const landcoverNoteEn =
+    s.colm_landtype != null ? `${igbpLandtypeLabel(s.colm_landtype, true)} · ` : '';
+  const landcoverNoteZh =
+    s.colm_landtype != null ? `${igbpLandtypeLabel(s.colm_landtype, false)} · ` : '';
   const colmLinesEn = s.colm_executed
     ? [
-        `- **CoLM-rs Physics Execution**: Completed in ${s.colm_runtime_ms ?? 0} ms (IGBP ${s.colm_landtype ?? 10}, Runoff Scheme ${s.colm_runoff_scheme ?? 3})`,
+        `- **CoLM-rs Physics Execution**: Completed in ${s.colm_runtime_ms ?? 0} ms (${landcoverNoteEn}${surfaceSourceLabel(resolvedSurfaceSource, true)}, Runoff Scheme ${s.colm_runoff_scheme ?? 3})`,
         `- **CoLM Total / Peak Runoff**: ${(s.colm_runoff_total_mm ?? 0).toFixed(2)} mm | ${(s.colm_runoff_peak_mm_h ?? 0).toFixed(3)} mm/h`,
         `- **CoLM Peak Soil Saturation (0–60 cm)**: ${(s.colm_soil_sat_peak_pct ?? 0).toFixed(1)}% (Surface peak ${(s.colm_soil_surf_peak_m3m3 ?? 0).toFixed(3)} m³/m³)`,
         `- **CoLM Peak SWE / Max 24h Melt**: ${(s.colm_scv_peak_mm ?? 0).toFixed(1)} mm / ${(s.colm_snowmelt_max_24h_mm ?? 0).toFixed(1)} mm`,
@@ -1760,7 +1786,7 @@ export function formatBriefingMarkdown(
     : [];
   const colmLinesZh = s.colm_executed
     ? [
-        `- **CoLM-rs 物理求解执行**：已完成（耗时 ${s.colm_runtime_ms ?? 0} ms，IGBP ${s.colm_landtype ?? 10}，产流方案 ${s.colm_runoff_scheme ?? 3}）`,
+        `- **CoLM-rs 物理求解执行**：已完成（耗时 ${s.colm_runtime_ms ?? 0} ms，${landcoverNoteZh}${surfaceSourceLabel(resolvedSurfaceSource, false)}，产流方案 ${s.colm_runoff_scheme ?? 3}）`,
         `- **CoLM 累计径流 / 峰值径流**：${(s.colm_runoff_total_mm ?? 0).toFixed(2)} mm | ${(s.colm_runoff_peak_mm_h ?? 0).toFixed(3)} mm/h`,
         `- **CoLM 根区土壤饱和度峰值**：${(s.colm_soil_sat_peak_pct ?? 0).toFixed(1)}%（0–10 cm 表层峰值 ${(s.colm_soil_surf_peak_m3m3 ?? 0).toFixed(3)} m³/m³）`,
         `- **CoLM 积雪雪当量峰值 / 24h 最大消融**：${(s.colm_scv_peak_mm ?? 0).toFixed(1)} mm / ${(s.colm_snowmelt_max_24h_mm ?? 0).toFixed(1)} mm`,
@@ -3714,6 +3740,7 @@ export type ForecastScheduleJobSpec = {
   gridStepDeg?: number;
   polygon?: [number, number][];
   landtype?: number;
+  rawdataPath?: string;
   initMode?: InitMode;
   physicsJson?: string;
 };
@@ -3816,7 +3843,8 @@ export function buildScheduleJobSpecFromConfig(
       config.spatialMode === 'watershed' && config.watershedPolygon.length >= 3
         ? config.watershedPolygon
         : undefined,
-    landtype: config.landtype ?? 10,
+    landtype: config.landtype,
+    rawdataPath: config.rawdataPath?.trim() || undefined,
     initMode: config.initMode,
     physicsJson,
   };

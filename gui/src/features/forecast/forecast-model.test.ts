@@ -15,6 +15,7 @@ import {
   appendWatershedVertexPatch,
   buildForecastModelCatalog,
   buildRegionalScalarField,
+  buildScheduleJobSpecFromConfig,
   compareRegionalCells,
   computeRegionalGridAxes,
   continuousLayerRgba,
@@ -48,6 +49,7 @@ import {
   restoreConfigFromSavedRun,
   saveForecastRun,
   summarizeForcingVariables,
+  surfaceSourceLabel,
   traceCellHydroTopology,
   validateForecastTarget,
   validateRegionalBounds,
@@ -372,7 +374,8 @@ test('ForecastWizard (all 4 steps) and ForecastDashboard render cleanly via SSR'
     }
     if (step === 3) {
       assert.match(html, /forecast-geo-svg/);
-      assert.match(html, /下垫面 IGBP 地表植被分类/);
+      assert.match(html, /mksrfdata-rs/);
+      assert.doesNotMatch(html, /下垫面 IGBP 地表植被分类/);
     }
   }
 
@@ -2092,4 +2095,29 @@ test('gd-025 Guangdong 0.25 deg preset ocean-masks South China Sea and supports 
   assert.match(dashHtml, /data-testid="multi-outlets-panel"/);
   assert.match(dashHtml, /Pearl River Mainstem/);
   assert.match(dashHtml, /warm_restart/);
+});
+
+test('Forecast config omits manual landtype override and exposes rawdata surface provenance', () => {
+  assert.equal(DEFAULT_FORECAST_CONFIG.landtype, undefined);
+  const specDefault = buildScheduleJobSpecFromConfig(DEFAULT_FORECAST_CONFIG, undefined, false);
+  assert.equal(specDefault.landtype, undefined);
+  assert.equal(specDefault.rawdataPath, undefined);
+
+  const specWithRawdata = buildScheduleJobSpecFromConfig(
+    { ...DEFAULT_FORECAST_CONFIG, rawdataPath: ' /data/colm/rawdata ' },
+    undefined,
+    false,
+  );
+  assert.equal(specWithRawdata.rawdataPath, '/data/colm/rawdata');
+
+  assert.equal(surfaceSourceLabel('rawdata_mksrfdata', false), 'CoLM rawdata → mksrfdata-rs 制备');
+  assert.equal(surfaceSourceLabel('rawdata_mksrfdata', true), 'CoLM rawdata → mksrfdata-rs');
+
+  const rep = sampleReport();
+  rep.summary.surface_source = 'rawdata_mksrfdata';
+  rep.summary.rawdata_path = '/data/colm/rawdata';
+  const mdZh = formatBriefingMarkdown(rep, 'Official Baseline', false);
+  assert.match(mdZh, /CoLM rawdata → mksrfdata-rs 制备/);
+  const mdEn = formatBriefingMarkdown(rep, 'Official Baseline', true);
+  assert.match(mdEn, /CoLM rawdata → mksrfdata-rs/);
 });

@@ -640,6 +640,8 @@ fn route_api(
                     "nextRunAtIso": sched_state.schedule.next_run_at_iso,
                     "lastScheduledRunId": sched_state.schedule.last_run_id,
                     "unreadAlertCount": sched_state.unread_alert_count,
+        "rawdataAvailable": colm_forecast::resolve_rawdata_dir(None).is_some(),
+        "rawdataDir": colm_forecast::resolve_rawdata_dir(None).map(|p| p.display().to_string()),
                 }),
             );
         }
@@ -958,6 +960,8 @@ struct StartForecastJobRequest {
     grid_step_deg: Option<f64>,
     polygon: Option<Vec<[f64; 2]>>,
     landtype: Option<i32>,
+    #[serde(default)]
+    rawdata_path: Option<String>,
     init_mode: Option<String>,
     #[serde(default)]
     restart_path: Option<String>,
@@ -981,6 +985,7 @@ impl From<&forecast_store::ForecastScheduleJobSpec> for StartForecastJobRequest 
             grid_step_deg: spec.grid_step_deg,
             polygon: spec.polygon.clone(),
             landtype: spec.landtype,
+            rawdata_path: spec.rawdata_path.clone(),
             init_mode: spec.init_mode.clone(),
             restart_path: None,
             physics_json: spec.physics_json.clone(),
@@ -1168,6 +1173,14 @@ fn start_forecast_job_with_kind(
             .arg(run_work_dir.join("colm_case"));
         if let Some(lt) = req.landtype {
             cmd.arg("--landtype").arg(lt.to_string());
+        }
+        if let Some(raw) = req
+            .rawdata_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.arg("--rawdata").arg(raw);
         }
         if let Some(ref init_mode) = req.init_mode {
             if !init_mode.trim().is_empty() {

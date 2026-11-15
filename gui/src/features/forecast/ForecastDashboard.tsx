@@ -19,6 +19,7 @@ import {
   regionalMetricOptions,
   severityLabel,
   summarizeForcingVariables,
+  surfaceSourceLabel,
   traceCellHydroTopology,
   type ForecastConfigState,
   type ForecastReport,
@@ -1092,6 +1093,13 @@ export default function ForecastDashboard({
                     {report.disaster_chain.init_diagnostics.matched_warm_cells}/
                     {report.disaster_chain.init_diagnostics.total_active_cells}
                   </span>
+                  <span className="forecast-badge tone-muted">
+                    {surfaceSourceLabel(
+                      report.disaster_chain.init_diagnostics.surface_source ??
+                        report.summary.surface_source,
+                      en,
+                    )}
+                  </span>
                   {report.disaster_chain.init_diagnostics.assimilated_4layer_soil && (
                     <span className="forecast-badge tone-accent">4-Layer NWP Soil</span>
                   )}
@@ -1453,9 +1461,31 @@ export default function ForecastDashboard({
                   </div>
                   {hasColm && (
                     <>
+                      {sum.colm_landtype != null && (
+                        <div>
+                          <span className="muted">{en ? 'Land Cover: ' : '植被地类：'}</span>
+                          <strong>{igbpLandtypeLabel(sum.colm_landtype, en)}</strong>
+                        </div>
+                      )}
                       <div>
-                        <span className="muted">{en ? 'Land Cover: ' : '植被地类：'}</span>
-                        <strong>{igbpLandtypeLabel(sum.colm_landtype, en)}</strong>
+                        <span className="muted">{en ? 'Surface Source: ' : '下垫面来源：'}</span>
+                        <strong>
+                          {surfaceSourceLabel(
+                            sum.surface_source ??
+                              report.disaster_chain?.init_diagnostics?.surface_source,
+                            en,
+                          )}
+                        </strong>
+                        {(sum.rawdata_path ||
+                          report.disaster_chain?.init_diagnostics?.rawdata_path) && (
+                          <div
+                            className="forecast-mono muted"
+                            style={{ wordBreak: 'break-all', marginTop: 2, fontSize: '0.72rem' }}
+                          >
+                            {sum.rawdata_path ||
+                              report.disaster_chain?.init_diagnostics?.rawdata_path}
+                          </div>
+                        )}
                       </div>
                       <div>
                         <span className="muted">{en ? 'CoLM Case: ' : 'CoLM 算例目录：'}</span>

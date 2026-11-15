@@ -747,7 +747,6 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
       bboxNorth: n.toFixed(2),
       bboxEast: e.toFixed(2),
       watershedPolygon: preset.defaultPolygon.map(([la, lo]) => [la, lo]),
-      landtype: preset.defaultLandtype,
       ...(preset.defaultSpatialMode ? { spatialMode: preset.defaultSpatialMode } : {}),
       ...(preset.defaultSourceId ? { sourceId: preset.defaultSourceId } : {}),
       ...(preset.defaultGridStepDeg ? { gridStepDeg: preset.defaultGridStepDeg } : {}),
@@ -1739,6 +1738,8 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                   onSwitchMode={onBackToSelect}
                   watershedClickMode={watershedClickMode}
                   onWatershedClickModeChange={setWatershedClickMode}
+                  rawdataAvailable={webBackend?.rawdataAvailable}
+                  rawdataDir={webBackend?.rawdataDir ?? null}
                 />
               ) : !effectiveReport ? (
                 <div className="wf-risk-empty">

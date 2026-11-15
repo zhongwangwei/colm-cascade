@@ -432,6 +432,8 @@ pub struct ForecastScheduleJobSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landtype: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rawdata_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics_json: Option<String>,
@@ -1063,6 +1065,7 @@ mod tests {
                 grid_step_deg: None,
                 polygon: None,
                 landtype: None,
+                rawdata_path: None,
                 init_mode: None,
                 physics_json: None,
             }),

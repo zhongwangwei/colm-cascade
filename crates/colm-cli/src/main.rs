@@ -317,7 +317,7 @@ usage:
   colm-cli era5land-download <dst-dir> --lat LAT --lon LON --start YYYY-MM-DD --end YYYY-MM-DD
                            # 用纯 Rust CDS REST 客户端和 ~/.cdsapirc 下载对应 0.1° 格点
   colm-cli forecast-fetch <dst-file> --site NAME [--lat LAT --lon LON | --bbox S,W,N,E | --shp BASIN.shp | --geojson BASIN.geojson]
-                           [--past-days D] [--forecast-days D] [--source-id ID] [--source-label LABEL] [--progress-stderr 1] [--json 1]
+                           [--past-days D] [--forecast-days D] [--source-id ID] [--source-label LABEL] [--rawdata DIR] [--progress-stderr 1] [--json 1]
                            # 拉取气象预报强迫并输出诊断前兆指标 JSON
   colm-cli forecast-parse-boundary <file.shp|file.geojson|file.zip> [--max-vertices N] [--json 1]
                            # 解析流域边界文件（ESRI SHP+PRJ、GeoJSON 或 .zip Shapefile 包），返回抽稀后边界多边形与外接框 JSON
@@ -1179,8 +1179,18 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
             let case_dir = opts.get("--case-dir").map(PathBuf::from);
             let landtype = opts
                 .get("--landtype")
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(10);
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    s.trim()
+                        .parse::<i32>()
+                        .context("--landtype must be an integer")
+                })
+                .transpose()?;
+            let rawdata_dir = opts
+                .get("--rawdata")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
             let init_mode = opts
                 .get("--init-mode")
                 .unwrap_or_else(|| "warm_spinup".to_string());
@@ -1279,6 +1289,7 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 run_model,
                 case_dir.as_deref(),
                 landtype,
+                rawdata_dir.as_deref(),
                 &init_mode,
                 restart_path.as_deref(),
                 &physics_overrides,
@@ -9084,7 +9095,8 @@ fn cmd_forecast_fetch(
     source_label: String,
     run_model: bool,
     case_dir: Option<&Path>,
-    landtype: i32,
+    landtype: Option<i32>,
+    rawdata_dir: Option<&Path>,
     init_mode: &str,
     restart_path: Option<&Path>,
     physics_overrides: &std::collections::BTreeMap<String, String>,
@@ -9198,21 +9210,22 @@ fn cmd_forecast_fetch(
                 .unwrap_or_else(|| Path::new("."))
                 .join("colm_regional_case");
             let resolved_case = case_dir.unwrap_or(&default_case);
+            let surface_desc = landtype
+                .map(|lt| format!("IGBP={lt}"))
+                .unwrap_or_else(|| "rawdata/auto".to_string());
             emit_forecast_stage(
                 progress_stderr,
                 3,
                 54,
                 &format!(
-                    "Running distributed CoLM-rs simulation across {} grid cells (IGBP={})...",
+                    "Running distributed CoLM-rs simulation across {} grid cells ({surface_desc})...",
                     grid.spec.active_count(),
-                    landtype
                 ),
             );
             if !json_mode {
                 println!(
-                    "[*] Running parallel regional CoLM-rs across {} active grid cells (IGBP={})...",
+                    "[*] Running parallel regional CoLM-rs across {} active grid cells ({surface_desc})...",
                     grid.spec.active_count(),
-                    landtype
                 );
             }
             let sidecar_dir = std::env::current_exe()
@@ -9229,6 +9242,7 @@ fn cmd_forecast_fetch(
                 physics_overrides,
                 restart_path,
                 sidecar_dir.as_deref(),
+                rawdata_dir,
                 source_attr,
                 history_attr,
             )?)
@@ -9340,17 +9354,19 @@ fn cmd_forecast_fetch(
             .unwrap_or_else(|| Path::new("."))
             .join("colm_case");
         let resolved_case = case_dir.unwrap_or(&default_case);
+        let surface_desc = landtype
+            .map(|lt| format!("IGBP={lt}"))
+            .unwrap_or_else(|| "rawdata/auto".to_string());
         emit_forecast_stage(
             progress_stderr,
             3,
             56,
-            &format!("Executing CoLM-rs single-point column (IGBP={landtype})..."),
+            &format!("Executing CoLM-rs single-point column ({surface_desc})..."),
         );
         if !json_mode {
             println!(
-                "[*] Running CoLM-rs single-point pipeline in {} (IGBP={})...",
+                "[*] Running CoLM-rs single-point pipeline in {} ({surface_desc})...",
                 resolved_case.display(),
-                landtype
             );
         }
         let expected_epochs = colm_forecast::epochs_from_hourly(&hourly);
@@ -9379,6 +9395,7 @@ fn cmd_forecast_fetch(
                 initial_soil: Some(initial_soil),
                 restart_path,
                 sidecar_dir: sidecar_dir.as_deref(),
+                rawdata_dir,
             },
         )?)
     } else {

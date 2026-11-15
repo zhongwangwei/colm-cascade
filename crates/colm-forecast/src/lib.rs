@@ -50,11 +50,11 @@ pub use ifs_ens::{
     parse_ifs_ens_response,
 };
 pub use model_run::{
-    epochs_from_hourly, initial_soil_profile, load_warm_state_bundle, resolve_sidecar_binary,
-    run_regional_colm, run_single_point_colm, save_t0_warm_state_bundle, CellWarmStateSnapshot,
-    ColmHourlyOutputs, ColmRunMetadata, ColmRunRequest, ForecastInitDiagnostics,
-    ForecastWarmStateBundle, InitialSoilProfile, RegionalCellSurfaceSpec, RegionalColmOutputs,
-    SoilPhysiographicClass, COLM_SOIL_DEPTHS_CM,
+    derive_point_surface_spec, epochs_from_hourly, initial_soil_profile, load_warm_state_bundle,
+    resolve_rawdata_dir, resolve_sidecar_binary, run_regional_colm, run_single_point_colm,
+    save_t0_warm_state_bundle, CellWarmStateSnapshot, ColmHourlyOutputs, ColmRunMetadata,
+    ColmRunRequest, ForecastInitDiagnostics, ForecastWarmStateBundle, InitialSoilProfile,
+    RegionalCellSurfaceSpec, RegionalColmOutputs, SoilPhysiographicClass, COLM_SOIL_DEPTHS_CM,
 };
 pub use nc_writer::{
     write_point_forcing_nc, write_point_forcing_nc_with_meta, write_regional_forcing_nc_with_meta,

@@ -194,7 +194,7 @@ export async function executeForecastSimulation(
 ): Promise<{ report: ForecastReport; persistedId?: string }> {
   const { config, model, sourceLabel, dstPath, lat, lon, bbox, gridStepDeg, polygon } = req;
   const runColm = config.runColm !== false;
-  const hydroCoupled = model.kind === 'coupled';
+  const hydroCoupled = true;
   const rawPhysics = model.raw?.overlay?.physics;
   const physicsOverrides =
     rawPhysics && Object.keys(rawPhysics).length > 0 ? rawPhysics : undefined;

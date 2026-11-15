@@ -672,7 +672,7 @@ test('batch comparison computes cell deltas, FoS risk polarity colors, and epoch
 
 test('schedule spec builder maps point/watershed configs and formats countdowns', () => {
   const catalog = buildForecastModelCatalog([], null);
-  const coupledModel = catalog.find((m) => m.kind === 'coupled') ?? catalog[0];
+  const baselineModel = catalog[0];
 
   const pointSpec = buildScheduleJobSpecFromConfig(
     {
@@ -682,7 +682,7 @@ test('schedule spec builder maps point/watershed configs and formats countdowns'
       longitude: '103.59',
       spatialMode: 'point',
     },
-    coupledModel,
+    baselineModel,
     true,
   );
   assert.equal(pointSpec.siteName, 'Wenchuan_Station');
@@ -690,7 +690,7 @@ test('schedule spec builder maps point/watershed configs and formats countdowns'
   assert.equal(pointSpec.lon, 103.59);
   assert.equal(pointSpec.spatialMode, 'point');
   assert.equal(pointSpec.bbox, undefined);
-  assert.equal(pointSpec.hydroCoupled, coupledModel.kind === 'coupled');
+  assert.equal(pointSpec.hydroCoupled, true);
 
   const basinSpec = buildScheduleJobSpecFromConfig(
     {
@@ -708,9 +708,10 @@ test('schedule spec builder maps point/watershed configs and formats countdowns'
         [29.8, 115.2],
       ],
     },
-    coupledModel,
+    baselineModel,
     false,
   );
+  assert.equal(basinSpec.hydroCoupled, true);
   assert.deepEqual(basinSpec.bbox, [28, 115, 30, 117]);
   assert.equal(basinSpec.polygon?.length, 4);
   assert.equal(basinSpec.lat, 29);

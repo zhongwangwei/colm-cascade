@@ -1151,10 +1151,8 @@ pub async fn run_forecast_analysis(
         }
     }
 
-    if hydro_coupled.unwrap_or(false) {
-        args.push("--hydro-coupled".into());
-        args.push("1".into());
-    }
+    args.push("--hydro-coupled".into());
+    args.push(if hydro_coupled.unwrap_or(true) { "1" } else { "0" }.into());
 
     let json = crate::sidecar::capture_forecast_async(app, args)
         .await

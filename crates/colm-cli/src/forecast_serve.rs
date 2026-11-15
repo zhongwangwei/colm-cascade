@@ -934,6 +934,10 @@ fn route_api(
     write_error(&mut stream, 404, "Not Found", cors, "API route not found")
 }
 
+fn default_hydro_coupled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StartForecastJobRequest {
@@ -946,7 +950,7 @@ struct StartForecastJobRequest {
     forecast_days: u32,
     #[serde(default)]
     run_colm: bool,
-    #[serde(default)]
+    #[serde(default = "default_hydro_coupled")]
     hydro_coupled: bool,
     #[serde(default = "default_spatial_mode")]
     spatial_mode: String,
@@ -1187,9 +1191,8 @@ fn start_forecast_job_with_kind(
             }
         }
     }
-    if req.hydro_coupled {
-        cmd.arg("--hydro-coupled").arg("1");
-    }
+    cmd.arg("--hydro-coupled")
+        .arg(if req.hydro_coupled { "1" } else { "0" });
     if let Some([s, w, n, e]) = req.bbox {
         cmd.arg("--bbox")
             .arg(format!("{s:.4},{w:.4},{n:.4},{e:.4}"));

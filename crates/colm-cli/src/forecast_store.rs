@@ -401,6 +401,10 @@ pub fn normalize_alert_min_level(raw: &str) -> String {
     }
 }
 
+fn default_hydro_coupled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForecastScheduleJobSpec {
@@ -415,7 +419,7 @@ pub struct ForecastScheduleJobSpec {
     pub forecast_days: u32,
     #[serde(default)]
     pub run_colm: bool,
-    #[serde(default)]
+    #[serde(default = "default_hydro_coupled")]
     pub hydro_coupled: bool,
     #[serde(default = "default_spatial_mode")]
     pub spatial_mode: String,

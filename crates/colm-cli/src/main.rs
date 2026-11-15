@@ -1172,9 +1172,9 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 opts.get("--run-model").as_deref(),
                 Some("1" | "true" | "TRUE")
             );
-            let hydro_coupled = matches!(
+            let hydro_coupled = !matches!(
                 opts.get("--hydro-coupled").as_deref(),
-                Some("1" | "true" | "TRUE")
+                Some("0" | "false" | "FALSE")
             );
             let case_dir = opts.get("--case-dir").map(PathBuf::from);
             let landtype = opts

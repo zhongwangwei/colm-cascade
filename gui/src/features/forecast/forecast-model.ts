@@ -308,7 +308,7 @@ export type ForecastModelOption = {
   name: string;
   badgeZh: string;
   badgeEn: string;
-  kind: 'official' | 'calibrated' | 'coupled';
+  kind: 'official' | 'calibrated';
   enabled: boolean;
   summaryZh: string;
   summaryEn: string;
@@ -707,7 +707,7 @@ export const SITE_PRESETS: SitePreset[] = [
     defaultSourceId: 'ecmwf_ifs_official',
     defaultGridStepDeg: '0.25',
     defaultForecastDays: 3,
-    defaultModelKey: 'coupled-watershed-future',
+    defaultModelKey: 'official-baseline',
     focusZh: '强台风暴雨·珠江/韩江/鉴江多口门洪泛·南岭湿润锋滑坡链全流程诊断',
     focusEn:
       'Guangdong 0.25° typhoon flood inundation, multi-estuary routing & Nanling slope FoS chain',
@@ -770,19 +770,19 @@ export function buildForecastModelCatalog(
       summaryZh:
         rev.note ||
         (isOfficial
-          ? '完整冻结官方陆面水热耦合物理过程，适合全天候灾害强迫基准预报。'
-          : `携带 ${rev.overlay.parameters.length} 项物理参数率定，经历史验证后直接用于业务起报。`),
+          ? '完整冻结官方 CoLM-rs 陆面水热与原生 GridRiverLakeFlow 河湖流物理内核，内置多出口漫滩与边坡湿润锋 FoS 诊断。'
+          : `携带 ${rev.overlay.parameters.length} 项物理参数率定，联动 CoLM-rs 陆面水热与原生 GridRiverLakeFlow 河湖流直接用于业务起报。`),
       summaryEn:
         rev.note ||
         (isOfficial
-          ? 'Frozen official hydro-thermal physics baseline for operational hazard forcing.'
-          : `Includes ${rev.overlay.parameters.length} calibrated parameter override(s) verified in hindcasts.`),
+          ? 'Frozen official CoLM-rs land-surface & native GridRiverLakeFlow physics baseline with multi-outlet floodplain & slope FoS diagnostics.'
+          : `Includes ${rev.overlay.parameters.length} calibrated parameter override(s) over CoLM-rs & native GridRiverLakeFlow.`),
       capabilitiesZh: isOfficial
-        ? ['水热能量闭合', '积雪冻融相变', '点/区域强迫兼容']
-        : ['已冻结参数率定', '洪涝/滑坡敏感度优化', '直接用于业务起报'],
+        ? ['水热能量闭合', '原生 GridRiverLakeFlow 河湖流', '积雪冻融与边坡 FoS']
+        : ['已冻结参数率定', '原生 GridRiverLakeFlow 河湖流', '洪涝/滑坡敏感度优化'],
       capabilitiesEn: isOfficial
-        ? ['Hydro-Thermal Baseline', 'Snow & Freeze-Thaw', 'Point/Grid Ready']
-        : ['Calibrated Overlay', 'Hazard-Tuned Physics', 'Operational Ready'],
+        ? ['Hydro-Thermal Closure', 'Native GridRiverLakeFlow', 'Snow & Slope FoS']
+        : ['Calibrated Overlay', 'Native GridRiverLakeFlow', 'Hazard-Tuned Physics'],
       paramOverrideCount: rev.overlay.parameters.length,
       fingerprint: rev.fingerprint.slice(0, 12),
       sites: rev.applicability.sites,
@@ -795,54 +795,30 @@ export function buildForecastModelCatalog(
       key: 'official-baseline',
       id: 'official-baseline',
       revision: 0,
-      name: 'CoLM-Disaster 官方纯 Rust 水热基线版',
-      badgeZh: '内置业务基线 · 可用',
-      badgeEn: 'Built-in Baseline · Ready',
+      name: 'CoLM-rs 官方基线版',
+      badgeZh: '内置业务基线 · 含河湖流',
+      badgeEn: 'Official Baseline · GridRiverLakeFlow',
       kind: 'official',
       enabled: true,
       summaryZh:
-        '使用内置 mksrfdata-rs → mkinidata-rs → colm-rs 单点物理核直接求解土壤层水热平衡、产汇流、雪冰冻融与地表能水通量。',
+        '内置 mksrfdata-rs → mkinidata-rs → colm-rs 全链条物理基线：统一求解土壤层水热平衡、积雪冻融、地表/地下产流与原生 GridRiverLakeFlow（1D 浅水 HLL 河湖流与 10 层漫滩演进），同步诊断分布式边坡安全系数（FoS）。',
       summaryEn:
-        'Runs built-in mksrfdata-rs → mkinidata-rs → colm-rs land-surface solver directly for soil moisture, runoff, snowpack, and surface energy.',
-      capabilitiesZh: ['CoLM-rs 土壤水热求解', '地表/地下实时产流', '多灾种物理阈值预警'],
+        'Built-in mksrfdata-rs → mkinidata-rs → colm-rs baseline: unified soil hydro-thermal balance, snow freeze-thaw, runoff, and native GridRiverLakeFlow (1D shallow-water HLL channel & 10-layer floodplain routing) with distributed slope FoS diagnostics.',
+      capabilitiesZh: [
+        'CoLM-rs 陆面水热与产流',
+        '原生 GridRiverLakeFlow 河湖流',
+        '多出口漫滩与边坡 FoS',
+      ],
       capabilitiesEn: [
-        'CoLM-rs Soil-Thermal Physics',
-        'Surface/Subsurface Runoff',
-        'Hazard Diagnostics',
+        'CoLM-rs Land Surface',
+        'Native GridRiverLakeFlow',
+        'Floodplain & Slope FoS',
       ],
       paramOverrideCount: 0,
       fingerprint: 'builtin-v1',
-      sites: ['CN-Cng', 'Custom Point'],
+      sites: [],
     });
   }
-
-  options.push({
-    key: 'coupled-watershed-future',
-    id: 'coupled-watershed-future',
-    revision: 1,
-    name: 'CoLM GridRiverLakeFlow 原生河湖流-滑坡耦合版',
-    badgeZh: 'GridRiverLakeFlow + FoS',
-    badgeEn: 'GridRiverLakeFlow + FoS · Ready',
-    kind: 'coupled',
-    enabled: true,
-    summaryZh:
-      '直接调用 CoLM-rs 原生网格河湖流内核（GridRiverLakeFlow：1D 浅水 HLL 黎曼通量、Manning 动量与 10 层漫滩曲线），并同步求解分布式无限边坡安全系数（FoS）。',
-    summaryEn:
-      'Native CoLM-rs GridRiverLakeFlow (MOD_Grid_RiverLakeFlow.F90 Rust port: 1D shallow-water HLL Riemann flux & 10-layer floodplain curve) plus distributed infinite-slope Safety Factor (FoS).',
-    capabilitiesZh: [
-      '原生 GridRiverLakeFlow 河湖流',
-      '分布式边坡安全系数 FoS',
-      '多出口洪峰与漫滩过程线',
-    ],
-    capabilitiesEn: [
-      'Native GridRiverLakeFlow',
-      'Distributed Slope FoS',
-      'Multi-Outlet Hydrograph',
-    ],
-    paramOverrideCount: 0,
-    fingerprint: 'hydro-v1',
-    sites: [],
-  });
 
   return options;
 }
@@ -1327,12 +1303,7 @@ export function restoreConfigFromSavedRun(
     : prev.sourceId;
   return {
     ...prev,
-    modelKey:
-      reg?.hydro_coupled || r.summary.hydro_coupled
-        ? 'coupled-watershed-future'
-        : prev.modelKey === 'coupled-watershed-future'
-          ? 'official-baseline'
-          : prev.modelKey,
+    modelKey: prev.modelKey === 'coupled-watershed-future' ? 'official-baseline' : prev.modelKey,
     siteName: r.site_name,
     latitude: String(r.latitude),
     longitude: String(r.longitude),
@@ -3835,7 +3806,7 @@ export function buildScheduleJobSpecFromConfig(
     pastDays: config.pastDays,
     forecastDays: config.forecastDays,
     runColm: config.runColm !== false,
-    hydroCoupled: model?.kind === 'coupled',
+    hydroCoupled: true,
     spatialMode: config.spatialMode,
     bbox: hasBbox ? [s, w, n, e] : undefined,
     gridStepDeg: isRegional

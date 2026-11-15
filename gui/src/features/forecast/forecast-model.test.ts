@@ -219,10 +219,10 @@ test('All six key-free sources (Open-Meteo IFS, Pure-Rust ECMWF IFS, IFS-ENS 51-
 
 test('buildForecastModelCatalog works with empty versions and with frozen revisions', () => {
   const emptyCatalog = buildForecastModelCatalog([], null);
+  assert.equal(emptyCatalog.length, 1);
+  assert.equal(emptyCatalog[0].key, 'official-baseline');
+  assert.equal(emptyCatalog[0].kind, 'official');
   assert.equal(emptyCatalog[0].enabled, true);
-  assert.equal(emptyCatalog[emptyCatalog.length - 1].key, 'coupled-watershed-future');
-  assert.equal(emptyCatalog[emptyCatalog.length - 1].kind, 'coupled');
-  assert.equal(emptyCatalog[emptyCatalog.length - 1].enabled, true);
 
   const sampleRevision: FrozenRevision = {
     schema: 1,
@@ -239,6 +239,7 @@ test('buildForecastModelCatalog works with empty versions and with frozen revisi
     derived_from: null,
   };
   const populated = buildForecastModelCatalog([sampleRevision], sampleRevision);
+  assert.equal(populated.length, 1);
   assert.equal(populated[0].id, 'cal-hydro');
   assert.equal(populated[0].enabled, true);
   assert.equal(populated[0].fingerprint, 'deadbeef1234');
@@ -919,7 +920,7 @@ test('CoLM GridRiverLakeFlow coupled model restoration, CSV routing/FoS columns,
     report: hydroReport,
   };
   const restoredHydro = restoreConfigFromSavedRun(DEFAULT_FORECAST_CONFIG, hydroRun);
-  assert.equal(restoredHydro.modelKey, 'coupled-watershed-future');
+  assert.equal(restoredHydro.modelKey, 'official-baseline');
   assert.equal(restoredHydro.spatialMode, 'watershed');
 
   const uncoupledRun: SavedForecastRun = {
@@ -927,7 +928,10 @@ test('CoLM GridRiverLakeFlow coupled model restoration, CSV routing/FoS columns,
     runId: 'plain-1',
     report: sampleReport(),
   };
-  const restoredPlain = restoreConfigFromSavedRun(restoredHydro, uncoupledRun);
+  const restoredPlain = restoreConfigFromSavedRun(
+    { ...DEFAULT_FORECAST_CONFIG, modelKey: 'coupled-watershed-future' },
+    uncoupledRun,
+  );
   assert.equal(restoredPlain.modelKey, 'official-baseline');
 
   const hydroCsv = formatRegionalCellsCsv(hydroReport);
@@ -968,7 +972,7 @@ test('CoLM GridRiverLakeFlow coupled model restoration, CSV routing/FoS columns,
       en: false,
       step: 1,
       onStepChange: () => {},
-      config: { ...DEFAULT_FORECAST_CONFIG, modelKey: 'coupled-watershed-future' },
+      config: DEFAULT_FORECAST_CONFIG,
       onConfigChange: () => {},
       versions: [],
       activeVersion: null,
@@ -1827,7 +1831,7 @@ test('gd-025 Guangdong 0.25 deg preset ocean-masks South China Sea and supports 
   assert.equal(gd.defaultGridStepDeg, '0.25');
   assert.equal(gd.defaultSourceId, 'ecmwf_ifs_official');
   assert.equal(gd.defaultForecastDays, 3);
-  assert.equal(gd.defaultModelKey, 'coupled-watershed-future');
+  assert.equal(gd.defaultModelKey, 'official-baseline');
 
   const mesh = estimateRegionalMesh({
     spatialMode: gd.defaultSpatialMode ?? 'watershed',

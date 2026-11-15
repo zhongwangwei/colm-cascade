@@ -210,7 +210,7 @@ export default function ForecastWizard({
   };
 
   const meshTag = meshEst ? `${meshEst.ny}×${meshEst.nx}` : '';
-  const isHydro = selectedModel.kind === 'coupled';
+  const isHydro = true;
   const progressLabels = en
     ? [
         `Connecting ${selectedSource.nameEn} (past transition + forecast)`,
@@ -418,41 +418,39 @@ export default function ForecastWizard({
                   );
                 })}
               </div>
-              {selectedModel.kind === 'coupled' && (
-                <div style={{ marginTop: 12 }}>
-                  <Notice tone="info">
-                    <div
-                      style={{
-                        display: 'flex',
-                        flexWrap: 'wrap',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                      }}
-                    >
-                      <span>
-                        {en
-                          ? 'GridRiverLakeFlow runs CoLM-rs native 1D shallow-water HLL channel & floodplain routing over unit catchments, plus distributed infinite-slope Safety Factor (FoS) for landslide diagnosis.'
-                          : '已选择原生 GridRiverLakeFlow 耦合版：将在 CoLM-rs 并行求解基础上运行原生网格河湖流（1D 浅水 HLL 河道与漫滩演算），并同步计算分布式无限边坡安全系数（FoS）。'}
-                        {config.spatialMode === 'point'
-                          ? en
-                            ? ' (Currently in Single-Point mode — switch to Watershed Catchment for full 2D basin routing.)'
-                            : '（当前处于「单点站点」模式；切换为「流域边界」可获得完整二维河湖流汇流。）'
-                          : ''}
-                      </span>
-                      {config.spatialMode === 'point' && (
-                        <Button
-                          variant="secondary"
-                          style={{ padding: '4px 10px', fontSize: '0.78rem' }}
-                          onClick={() => onConfigChange({ spatialMode: 'watershed' })}
-                        >
-                          {en ? 'Switch to Watershed Mode' : '一键切换至流域模式'}
-                        </Button>
-                      )}
-                    </div>
-                  </Notice>
-                </div>
-              )}
+              <div style={{ marginTop: 12 }}>
+                <Notice tone="info">
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <span>
+                      {en
+                        ? 'Native GridRiverLakeFlow (1D shallow-water HLL channel & 10-layer floodplain routing) and distributed infinite-slope Safety Factor (FoS) are active by default.'
+                        : '内置原生 GridRiverLakeFlow 河湖流（1D 浅水 HLL 河道与 10 层漫滩演算），并同步计算分布式无限边坡安全系数（FoS）。'}
+                      {config.spatialMode === 'point'
+                        ? en
+                          ? ' (Currently in Single-Point mode — switch to Watershed Catchment for full 2D basin routing.)'
+                          : '（当前处于「单点站点」模式；切换为「流域边界」可获得完整二维河湖流汇流。）'
+                        : ''}
+                    </span>
+                    {config.spatialMode === 'point' && (
+                      <Button
+                        variant="secondary"
+                        style={{ padding: '4px 10px', fontSize: '0.78rem' }}
+                        onClick={() => onConfigChange({ spatialMode: 'watershed' })}
+                      >
+                        {en ? 'Switch to Watershed Mode' : '一键切换至流域模式'}
+                      </Button>
+                    )}
+                  </div>
+                </Notice>
+              </div>
               {versions.length === 0 && (
                 <div style={{ marginTop: 12 }}>
                   <Notice tone="info">

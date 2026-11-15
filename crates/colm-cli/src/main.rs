@@ -329,6 +329,11 @@ usage:
   colm-cli forecast-schedule-save <schedule.json|-> [--runs-dir DIR]
   colm-cli forecast-schedule-trigger [--runs-dir DIR]
   colm-cli forecast-alerts-ack [--ids-json JSON] [--runs-dir DIR]
+  colm-cli forecast-exposures-get [--runs-dir DIR]
+  colm-cli forecast-exposures-save <exposures.json|-> [--runs-dir DIR]
+  colm-cli forecast-observations-get [--runs-dir DIR]
+  colm-cli forecast-observation-save <observation.json|-> [--runs-dir DIR]
+  colm-cli forecast-observation-delete <station-key> [--runs-dir DIR]
   colm-cli forecast-serve [--bind 127.0.0.1:8787] [--web-dir DIR] [--runs-dir DIR] [--token SECRET]
                            [--schedule-interval-min MINUTES]
                            # 启动预报Web/SSE服务端（静态页面 + /api/forecast/* + 后台定时起报/预警）
@@ -1453,7 +1458,8 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 .and_then(|v| v.as_str())
                 .map(|t| t == "scheduled")
                 .unwrap_or(false)
-                || rec.summary.id.starts_with("job_sched_");
+                || rec.summary.id.starts_with("job_sched_")
+                || rec.summary.id.starts_with("desktop_sched_");
             if is_scheduled_run {
                 let sched = forecast_store::load_schedule(&runs_dir);
                 let _ = forecast_store::prune_scheduled_runs(&runs_dir, sched.retention_runs);
@@ -1588,6 +1594,47 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
             let incoming: Vec<forecast_store::ForecastExposurePin> = serde_json::from_str(&raw)?;
             let saved = forecast_store::save_exposures(&runs_dir, incoming)?;
             println!("{}", serde_json::to_string(&saved)?);
+        }
+        "forecast-observations-get" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let items = forecast_store::list_observations(&runs_dir);
+            println!("{}", serde_json::to_string(&items)?);
+        }
+        "forecast-observation-save" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let input_arg = opts.positional_at(0, "an observation JSON path or '-' for stdin")?;
+            let raw = if input_arg.as_os_str() == "-" {
+                use std::io::Read;
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                std::fs::read_to_string(&input_arg).with_context(|| {
+                    format!("Cannot read observation JSON '{}'", input_arg.display())
+                })?
+            };
+            let incoming: forecast_store::ForecastObservationRecord = serde_json::from_str(&raw)?;
+            let saved = forecast_store::save_observation(&runs_dir, incoming)?;
+            println!("{}", serde_json::to_string(&saved)?);
+        }
+        "forecast-observation-delete" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let key = opts.positional_at(0, "a station observation key")?;
+            let key_str = key.to_string_lossy();
+            let deleted = forecast_store::delete_observation(&runs_dir, &key_str)?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({ "deleted": deleted }))?
+            );
         }
         "forecast-serve" => {
             let bind_addr = opts
@@ -9383,8 +9430,20 @@ fn cmd_forecast_fetch(
         let expected_t0_epoch = expected_epochs.get(t0_idx_est).copied();
 
         let warm_channel_storage: Option<Vec<f64>> = if init_mode == "warm_restart" {
+            let active_coords: Vec<(f64, f64)> = grid
+                .spec
+                .active_cells()
+                .into_iter()
+                .map(|(_iy, _ix, lat, lon)| (lat, lon))
+                .collect();
             restart_path
-                .and_then(|rp| colm_forecast::load_warm_state_bundle(rp, expected_t0_epoch))
+                .and_then(|rp| {
+                    colm_forecast::load_warm_state_bundle_for_domain(
+                        rp,
+                        expected_t0_epoch,
+                        &active_coords,
+                    )
+                })
                 .map(|(bundle, _)| {
                     let ny_g = grid.ny();
                     let nx_g = grid.nx();
@@ -9669,6 +9728,13 @@ fn cmd_forecast_fetch(
             .and_then(|p| p.parent().map(PathBuf::from))
     });
 
+    let expected_epochs = colm_forecast::epochs_from_hourly(&hourly);
+    let t0_idx_est = hourly
+        .t0_index_hint
+        .unwrap_or_else(|| (past_days as usize) * 24)
+        .min(expected_epochs.len().saturating_sub(1));
+    let expected_t0_epoch = expected_epochs.get(t0_idx_est).copied();
+
     let colm_outputs = if run_model {
         let surface_desc = landtype
             .map(|lt| format!("IGBP={lt}"))
@@ -9685,12 +9751,6 @@ fn cmd_forecast_fetch(
                 resolved_case.display(),
             );
         }
-        let expected_epochs = colm_forecast::epochs_from_hourly(&hourly);
-        let t0_idx_est = hourly
-            .t0_index_hint
-            .unwrap_or_else(|| (past_days as usize) * 24)
-            .min(expected_epochs.len().saturating_sub(1));
-        let expected_t0_epoch = expected_epochs.get(t0_idx_est).copied();
         let initial_soil = colm_forecast::initial_soil_profile(&hourly);
         Some(colm_forecast::run_single_point_colm(
             &colm_forecast::ColmRunRequest {
@@ -9740,11 +9800,36 @@ fn cmd_forecast_fetch(
         &destination.display().to_string(),
         colm_outputs.as_ref(),
     )?;
+    let warm_point_ch_stor: Option<f64> = if hydro_coupled && init_mode == "warm_restart" {
+        restart_path
+            .and_then(|rp| {
+                colm_forecast::load_warm_state_bundle_for_domain(
+                    rp,
+                    expected_t0_epoch,
+                    &[(latitude, longitude)],
+                )
+            })
+            .and_then(|(bundle, _)| {
+                bundle
+                    .cells
+                    .iter()
+                    .filter(|c| (c.lat - latitude).hypot(c.lon - longitude) <= 0.35)
+                    .min_by(|a, b| {
+                        let da = (a.lat - latitude).powi(2) + (a.lon - longitude).powi(2);
+                        let db = (b.lat - latitude).powi(2) + (b.lon - longitude).powi(2);
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|c| c.channel_storage_m3)
+            })
+    } else {
+        None
+    };
     if hydro_coupled {
-        colm_forecast::apply_point_hydro_coupling_with_soil(
+        colm_forecast::apply_point_hydro_coupling_with_state(
             &mut report,
             hourly.elevation_m,
             colm_outputs.as_ref().and_then(|c| c.soil_hydraulics.as_ref()),
+            warm_point_ch_stor,
         );
     }
     if run_model && hourly.ensemble_members.len() >= 2 {
@@ -9861,6 +9946,11 @@ fn cmd_forecast_fetch(
     }
     if run_model {
         let save_dir = destination.parent().unwrap_or_else(|| Path::new("."));
+        let point_ch_slice = report
+            .summary
+            .t0_channel_storage_m3
+            .as_ref()
+            .map(std::slice::from_ref);
         let _ = colm_forecast::save_t0_warm_state_bundle(
             save_dir,
             &report.summary.t0_time,
@@ -9872,7 +9962,7 @@ fn cmd_forecast_fetch(
             colm_outputs.as_ref(),
             (latitude, longitude),
             report.summary.t0_index,
-            None,
+            point_ch_slice,
         );
     }
     emit_forecast_stage(progress_stderr, 4, 99, "Point forecast report ready.");

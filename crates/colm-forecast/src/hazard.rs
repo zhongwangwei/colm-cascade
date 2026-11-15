@@ -248,6 +248,8 @@ pub struct ForecastSummary {
     pub hybrid_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_parameter_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t0_channel_storage_m3: Option<f64>,
 }
 
 /// Summary of a single physically coherent ensemble member after nonlinear
@@ -2103,6 +2105,7 @@ pub fn build_forecast_report_with_model(
         model_revision: meta.and_then(|m| m.model_revision),
         hybrid_enabled: meta.map(|m| m.hybrid_enabled),
         applied_parameter_count: meta.map(|m| m.applied_parameter_count),
+        t0_channel_storage_m3: None,
     };
 
     let init_mode_hint = colm_outputs
@@ -2459,6 +2462,18 @@ pub fn apply_point_hydro_coupling_with_soil(
     elevation_m_opt: Option<f64>,
     soil_hydraulics: Option<&crate::model_run::MaterializedSoilHydraulics>,
 ) {
+    apply_point_hydro_coupling_with_state(report, elevation_m_opt, soil_hydraulics, None);
+}
+
+/// Apply single-point `GridRiverLakeFlow` routing and coupled disaster-chain analysis
+/// using explicit DEM elevation, materialized CoLM soil/slope hydraulics, and optional
+/// warm-restarted channel water storage (`m³`).
+pub fn apply_point_hydro_coupling_with_state(
+    report: &mut ForecastReport,
+    elevation_m_opt: Option<f64>,
+    soil_hydraulics: Option<&crate::model_run::MaterializedSoilHydraulics>,
+    warm_channel_storage_m3: Option<f64>,
+) {
     let n = report.series.epoch_s.len();
     if n == 0 {
         return;
@@ -2491,11 +2506,13 @@ pub fn apply_point_hydro_coupling_with_soil(
             .to_degrees()
             .clamp(0.2, 25.0)
         });
-    let rl = crate::grid_riverlake::solve_point_grid_riverlake(
+    let rl = crate::grid_riverlake::solve_point_grid_riverlake_with_warm(
         report.latitude,
         elev_m,
         slope_deg,
         &rnof_vec,
+        report.summary.t0_index,
+        warm_channel_storage_m3,
     );
     let t0 = report.summary.t0_index.min(n);
 
@@ -2527,6 +2544,7 @@ pub fn apply_point_hydro_coupling_with_soil(
     report.summary.hydro_coupled = true;
     report.summary.routed_discharge_peak_m3s = round_q(q_peak);
     report.summary.routed_discharge_peak_time = q_peak_time;
+    report.summary.t0_channel_storage_m3 = Some(round2(rl.storage_at_t0_m3));
 
     let init_mode_hint = report
         .disaster_chain

@@ -1166,13 +1166,32 @@ pub async fn run_forecast_analysis(
         }
     }
     if !has_explicit_restart && resolved_init_mode == "warm_restart" {
-        let fallback_dir = dst_path
-            .parent()
-            .filter(|p| p.join("t0_state_snapshot.json").is_file())
+        let store_runs_dir = std::env::var("COLM_FORECAST_RUNS_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("CoLM-cases")
+                    .join("forecast")
+            });
+        let fallback_dir = store_runs_dir
+            .exists()
+            .then_some(store_runs_dir)
+            .or_else(|| {
+                dst_path
+                    .parent()
+                    .filter(|p| p.join("t0_state_snapshot.json").is_file())
+                    .map(std::path::Path::to_path_buf)
+            })
             .or_else(|| {
                 case_dir
                     .parent()
                     .filter(|p| p.exists())
+                    .map(std::path::Path::to_path_buf)
             });
         if let Some(dir) = fallback_dir {
             args.push("--restart-path".into());
@@ -1446,4 +1465,58 @@ pub async fn forecast_exposures_save(
     let json = res.map_err(|error| format!("保存重点承灾点清单失败：{error}"))?;
     serde_json::from_str(&json)
         .map_err(|error| format!("保存重点承灾点清单返回 JSON 解析失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn forecast_observations_get(
+    runs_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mut args = vec!["forecast-observations-get".to_string()];
+    push_optional_runs_dir(&mut args, runs_dir);
+    let json = crate::sidecar::capture_preparation_async(args)
+        .await
+        .map_err(|error| format!("读取站网实测验证序列失败：{error}"))?;
+    serde_json::from_str(&json)
+        .map_err(|error| format!("读取站网实测验证序列返回 JSON 解析失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn forecast_observation_save(
+    payload_json: String,
+    runs_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "colm_forecast_obs_{}_{nanos}.json",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, payload_json.as_bytes())
+        .map_err(|error| format!("写入临时站点实测序列失败：{error}"))?;
+    let mut args = vec![
+        "forecast-observation-save".to_string(),
+        tmp_path.display().to_string(),
+    ];
+    push_optional_runs_dir(&mut args, runs_dir);
+    let res = crate::sidecar::capture_preparation_async(args).await;
+    let _ = std::fs::remove_file(&tmp_path);
+    let json = res.map_err(|error| format!("保存站点实测序列失败：{error}"))?;
+    serde_json::from_str(&json)
+        .map_err(|error| format!("保存站点实测序列返回 JSON 解析失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn forecast_observation_delete(
+    station_key: String,
+    runs_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mut args = vec!["forecast-observation-delete".to_string(), station_key];
+    push_optional_runs_dir(&mut args, runs_dir);
+    let json = crate::sidecar::capture_preparation_async(args)
+        .await
+        .map_err(|error| format!("删除站点实测序列失败：{error}"))?;
+    serde_json::from_str(&json)
+        .map_err(|error| format!("删除站点实测序列返回 JSON 解析失败：{error}"))
 }

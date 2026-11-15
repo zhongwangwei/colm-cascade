@@ -842,6 +842,31 @@ fn route_api(
                 }
             }
         }
+        ("GET", "/api/forecast/observations") => {
+            let items = forecast_store::list_observations(&state.runs_dir);
+            return write_json(&mut stream, 200, "OK", cors, &json!(items));
+        }
+        ("PUT", "/api/forecast/observations") => {
+            let incoming: forecast_store::ForecastObservationRecord =
+                match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return write_error(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            cors,
+                            &format!("Invalid observation JSON: {err}"),
+                        );
+                    }
+                };
+            match forecast_store::save_observation(&state.runs_dir, incoming) {
+                Ok(saved) => return write_json(&mut stream, 200, "OK", cors, &json!(saved)),
+                Err(err) => {
+                    return write_error(&mut stream, 400, "Bad Request", cors, &err.to_string());
+                }
+            }
+        }
         ("POST", "/api/forecast/watershed") => match handle_watershed_upload(&req) {
             Ok(val) => return write_json(&mut stream, 200, "OK", cors, &val),
             Err(err) => {
@@ -898,6 +923,25 @@ fn route_api(
                     "Unknown forecast job id",
                 ),
             };
+        }
+    }
+
+    if let Some(rest) = subpath.strip_prefix("/api/forecast/observations/") {
+        if !rest.contains('/') && req.method == "DELETE" {
+            match forecast_store::delete_observation(&state.runs_dir, rest) {
+                Ok(deleted) => {
+                    return write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        cors,
+                        &json!({ "deleted": deleted }),
+                    );
+                }
+                Err(err) => {
+                    return write_error(&mut stream, 400, "Bad Request", cors, &err.to_string());
+                }
+            }
         }
     }
 
@@ -1395,11 +1439,14 @@ fn execute_child_job(
                     )
                     .ok();
                     if let Some(ref rec) = saved {
-                        let snap_src = run_work_dir.join("t0_state_snapshot.json");
-                        if snap_src.is_file() {
-                            let snap_dir = runs_dir.join(&rec.summary.id);
-                            let _ = std::fs::create_dir_all(&snap_dir);
-                            let _ = std::fs::copy(&snap_src, snap_dir.join("t0_state_snapshot.json"));
+                        forecast_store::archive_warm_snapshot_for_run(
+                            runs_dir,
+                            &rec.summary.id,
+                            &report,
+                        );
+                        let case_scratch = run_work_dir.join("colm_case");
+                        if case_scratch.is_dir() {
+                            let _ = std::fs::remove_dir_all(&case_scratch);
                         }
                         let _ = forecast_store::evaluate_and_record_alert(
                             runs_dir,

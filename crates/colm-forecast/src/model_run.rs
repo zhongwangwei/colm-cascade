@@ -4829,13 +4829,18 @@ fn run_colm_stage(prep: &PreparedColmCase) -> Result<()> {
 /// Run `mksrfdata-rs -> mkinidata-rs -> colm-rs` for a single forecast point.
 pub fn run_single_point_colm(req: &ColmRunRequest<'_>) -> Result<ColmHourlyOutputs> {
     let warm_cell = if req.init_mode.eq_ignore_ascii_case("warm_restart") {
-        req.restart_path.and_then(|p| {
-            let target_ep = req
-                .target_t0_epoch_s
-                .or_else(|| req.expected_epochs_s.first().copied());
-            load_warm_state_bundle(p, target_ep)
-                .and_then(|(bundle, _)| find_nearest_warm_cell(&bundle, req.latitude, req.longitude))
-        })
+        let target_ep = req
+            .target_t0_epoch_s
+            .or_else(|| req.expected_epochs_s.first().copied());
+        let target_coords = [(req.latitude, req.longitude)];
+        req.restart_path
+            .and_then(|p| load_warm_state_bundle_for_domain(p, target_ep, &target_coords))
+            .or_else(|| {
+                req.case_dir
+                    .parent()
+                    .and_then(|p| load_warm_state_bundle_for_domain(p, target_ep, &target_coords))
+            })
+            .and_then(|(bundle, _)| find_nearest_warm_cell(&bundle, req.latitude, req.longitude))
     } else {
         None
     };
@@ -4943,6 +4948,20 @@ pub fn load_warm_state_bundle(
     path_or_runs_root: &Path,
     target_t0_epoch_s: Option<i64>,
 ) -> Option<(ForecastWarmStateBundle, PathBuf)> {
+    load_warm_state_bundle_for_domain(path_or_runs_root, target_t0_epoch_s, &[])
+}
+
+/// Domain-filtered rolling `t0_state_snapshot.json` loader.
+///
+/// Scans `<root>/t0_state_snapshot.json`, direct subdirectories (`<root>/*/t0_state_snapshot.json`),
+/// and `.warm_states/<domain>/t0_state_snapshot.json`. When `target_coords` is non-empty,
+/// candidates with zero cells within `0.35°` of any target coordinate are skipped so a newer run
+/// from an unrelated site cannot shadow the matching basin/site warm state.
+pub fn load_warm_state_bundle_for_domain(
+    path_or_runs_root: &Path,
+    target_t0_epoch_s: Option<i64>,
+    target_coords: &[(f64, f64)],
+) -> Option<(ForecastWarmStateBundle, PathBuf)> {
     let try_read = |p: &Path| -> Option<(ForecastWarmStateBundle, PathBuf)> {
         if !p.is_file() {
             return None;
@@ -4967,13 +4986,41 @@ pub fn load_warm_state_bundle(
     }
 
     if path_or_runs_root.is_dir() {
-        if let Some(found) = try_read(&path_or_runs_root.join("t0_state_snapshot.json")) {
-            return Some(found);
+        let mut candidate_paths: Vec<PathBuf> = Vec::new();
+        let direct = path_or_runs_root.join("t0_state_snapshot.json");
+        if direct.is_file() {
+            candidate_paths.push(direct);
         }
-        let entries = std::fs::read_dir(path_or_runs_root).ok()?;
-        let mut best: Option<(i64, usize, ForecastWarmStateBundle, PathBuf)> = None;
-        for entry in entries.flatten() {
-            let candidate = entry.path().join("t0_state_snapshot.json");
+        if let Ok(entries) = std::fs::read_dir(path_or_runs_root) {
+            for entry in entries.flatten() {
+                let dir_path = entry.path();
+                if !dir_path.is_dir() {
+                    continue;
+                }
+                let name = dir_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name == ".store" {
+                    continue;
+                }
+                if name == ".warm_states" {
+                    if let Ok(sub_entries) = std::fs::read_dir(&dir_path) {
+                        for sub in sub_entries.flatten() {
+                            let snap = sub.path().join("t0_state_snapshot.json");
+                            if snap.is_file() {
+                                candidate_paths.push(snap);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let snap = dir_path.join("t0_state_snapshot.json");
+                if snap.is_file() {
+                    candidate_paths.push(snap);
+                }
+            }
+        }
+
+        let mut best: Option<((i64, usize, usize), ForecastWarmStateBundle, PathBuf)> = None;
+        for candidate in candidate_paths {
             let Some((bundle, path)) = try_read(&candidate) else {
                 continue;
             };
@@ -4983,19 +5030,37 @@ pub fn load_warm_state_bundle(
                     continue;
                 }
             }
-            let score_epoch = bundle.valid_t0_epoch_s;
-            let n_cells = bundle.cells.len();
+            let matched_targets = if target_coords.is_empty() {
+                bundle.cells.len()
+            } else {
+                let m = target_coords
+                    .iter()
+                    .filter(|&&(tlat, tlon)| {
+                        bundle
+                            .cells
+                            .iter()
+                            .any(|cell| (cell.lat - tlat).hypot(cell.lon - tlon) <= 0.35)
+                    })
+                    .count();
+                if m == 0 {
+                    continue;
+                }
+                m
+            };
+            let rank = (
+                bundle.valid_t0_epoch_s,
+                matched_targets,
+                bundle.cells.len(),
+            );
             let take = match &best {
                 None => true,
-                Some((best_ep, best_n, _, _)) => {
-                    score_epoch > *best_ep || (score_epoch == *best_ep && n_cells > *best_n)
-                }
+                Some((best_rank, _, _)) => rank > *best_rank,
             };
             if take {
-                best = Some((score_epoch, n_cells, bundle, path));
+                best = Some((rank, bundle, path));
             }
         }
-        return best.map(|(_, _, b, p)| (b, p));
+        return best.map(|(_, b, p)| (b, p));
     }
     None
 }
@@ -6200,13 +6265,14 @@ pub fn run_regional_colm(
             .min(expected_epochs_s.len().saturating_sub(1));
         expected_epochs_s.get(hint).copied()
     });
+    let target_coords: Vec<(f64, f64)> = cells.iter().map(|&(_, _, lat, lon)| (lat, lon)).collect();
     let warm_bundle = if init_mode.eq_ignore_ascii_case("warm_restart") {
         restart_path
-            .and_then(|p| load_warm_state_bundle(p, target_t0_epoch))
+            .and_then(|p| load_warm_state_bundle_for_domain(p, target_t0_epoch, &target_coords))
             .or_else(|| {
                 base_case_dir
                     .parent()
-                    .and_then(|p| load_warm_state_bundle(p, target_t0_epoch))
+                    .and_then(|p| load_warm_state_bundle_for_domain(p, target_t0_epoch, &target_coords))
             })
     } else {
         None
@@ -6788,6 +6854,49 @@ mod tests {
         assert_eq!(loaded_path, saved);
         assert_eq!(loaded.cells.len(), 1);
         assert!((loaded.cells[0].soil_liq_m3m3[0] - 0.31).abs() < 1e-6);
+
+        // Newer snapshot from an unrelated site (Sichuan 30.5N, 103.5E) plus .warm_states entry
+        // must not shadow an earlier snapshot matching (23.13N, 113.26E) or target coordinate filtering.
+        let other_dir = tmp.join("other_site");
+        save_t0_warm_state_bundle(
+            &other_dir,
+            "2026-11-15T06:00",
+            1794722400,
+            "point",
+            "ecmwf_ifs_official",
+            None,
+            None,
+            Some(&colm),
+            (30.50, 103.50),
+            0,
+            None,
+        )
+        .unwrap();
+        let warm_states_site = tmp.join(".warm_states").join("site_gz");
+        let saved_gz_ws = save_t0_warm_state_bundle(
+            &warm_states_site,
+            "2026-11-15T05:00",
+            1794718800,
+            "point",
+            "ecmwf_ifs_official",
+            None,
+            None,
+            Some(&colm),
+            (23.13, 113.26),
+            0,
+            None,
+        )
+        .unwrap();
+        let (domain_loaded, domain_path) = load_warm_state_bundle_for_domain(
+            &tmp,
+            Some(1794726000),
+            &[(23.13, 113.26)],
+        )
+        .expect("domain-filtered warm bundle should ignore newer unrelated site");
+        assert_eq!(domain_path, saved_gz_ws);
+        assert_eq!(domain_loaded.valid_t0_epoch_s, 1794718800);
+        assert!(load_warm_state_bundle_for_domain(&tmp, Some(1794726000), &[(-10.0, 45.0)]).is_none());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

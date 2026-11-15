@@ -83,6 +83,7 @@ pub struct PointRiverLakeOutput {
     pub flood_depth_m: Vec<f64>,
     pub stage_ratio: Vec<f64>,
     pub bankfull_discharge_m3s: f64,
+    pub storage_at_t0_m3: f64,
 }
 
 /// Complete coupled regional `GridRiverLakeFlow` channel & floodplain solution.
@@ -541,6 +542,26 @@ pub fn solve_point_grid_riverlake(
     slope_deg: f64,
     runoff_mm_h: &[f64],
 ) -> PointRiverLakeOutput {
+    solve_point_grid_riverlake_with_warm(
+        latitude,
+        elevation_m,
+        slope_deg,
+        runoff_mm_h,
+        runoff_mm_h.len(),
+        None,
+    )
+}
+
+/// Solve single-point `GridRiverLakeFlow` with optional initial channel storage (`m³`) from a prior
+/// rolling run and capture channel storage at `t0_index` for subsequent warm restarts.
+pub fn solve_point_grid_riverlake_with_warm(
+    latitude: f64,
+    elevation_m: f64,
+    slope_deg: f64,
+    runoff_mm_h: &[f64],
+    t0_index: usize,
+    warm_channel_storage_m3: Option<f64>,
+) -> PointRiverLakeOutput {
     let n = runoff_mm_h.len();
     let cell_area_m2 =
         625.0_f64 * 1_000_000.0 * latitude.to_radians().cos().abs().max(0.2);
@@ -557,6 +578,7 @@ pub fn solve_point_grid_riverlake(
             flood_depth_m: Vec::new(),
             stage_ratio: Vec::new(),
             bankfull_discharge_m3s: bankfull_q,
+            storage_at_t0_m3: warm_channel_storage_m3.unwrap_or(0.0).max(0.0),
         };
     }
 
@@ -599,7 +621,10 @@ pub fn solve_point_grid_riverlake(
     let routing = build_one_to_one_routing(&network.x, &network.y, 1, &network.area);
 
     let init_rnof_m3s = runoff_mm_h[0].max(0.0) * 1.0e-3 * cell_area_m2 / DT_SECS;
-    let vol0 = (init_rnof_m3s * rivlen_m / 1.5).clamp(0.0, rivstomax * 0.85);
+    let vol0 = match warm_channel_storage_m3.filter(|s| s.is_finite() && *s >= 0.0) {
+        Some(warm) => warm.clamp(0.0, rivstomax * 2.5),
+        None => (init_rnof_m3s * rivlen_m / 1.5).clamp(0.0, rivstomax * 0.85),
+    };
     let w0 = network.curves[0].depth(vol0);
     let state = RiverState {
         wdsrf: vec![w0],
@@ -619,9 +644,10 @@ pub fn solve_point_grid_riverlake(
     let mut discharge_m3s = Vec::with_capacity(n);
     let mut flood_depth_m = Vec::with_capacity(n);
     let mut stage_ratio = Vec::with_capacity(n);
+    let mut storage_at_t0_m3 = vol0;
     let included = [true];
 
-    for &rnof_mm_h in runoff_mm_h {
+    for (idx, &rnof_mm_h) in runoff_mm_h.iter().enumerate() {
         let rnof_mm_s = [rnof_mm_h.max(0.0) / DT_SECS];
         model
             .step(&rnof_mm_s, None, None, &included, DT_SECS, 2026)
@@ -635,6 +661,12 @@ pub fn solve_point_grid_riverlake(
         discharge_m3s.push(q);
         flood_depth_m.push(fd);
         stage_ratio.push((w / rivhgt_m.max(0.1)).max(0.0));
+        if idx + 1 == t0_index {
+            storage_at_t0_m3 = model.state.volwater[0].max(0.0);
+        }
+    }
+    if t0_index >= n {
+        storage_at_t0_m3 = model.state.volwater[0].max(0.0);
     }
 
     PointRiverLakeOutput {
@@ -642,6 +674,7 @@ pub fn solve_point_grid_riverlake(
         flood_depth_m,
         stage_ratio,
         bankfull_discharge_m3s: bankfull_q,
+        storage_at_t0_m3,
     }
 }
 
@@ -2047,5 +2080,19 @@ mod tests {
             sol.outlet_discharge_peak_m3s,
             sol.routed_discharge_peak_m3s[8]
         );
+    }
+
+    #[test]
+    fn point_riverlake_warm_channel_storage_hydrates_initial_discharge_and_captures_t0() {
+        let runoff = vec![0.0; 12];
+        let cold = solve_point_grid_riverlake_with_warm(31.1, 800.0, 5.0, &runoff, 6, None);
+        let warm = solve_point_grid_riverlake_with_warm(31.1, 800.0, 5.0, &runoff, 6, Some(2.5e6));
+        assert!(
+            warm.discharge_m3s[0] > cold.discharge_m3s[0] + 10.0,
+            "warm storage should initialize higher hour-0 discharge ({} vs {})",
+            warm.discharge_m3s[0],
+            cold.discharge_m3s[0]
+        );
+        assert!(warm.storage_at_t0_m3 > 0.0 && warm.storage_at_t0_m3 < 2.5e6);
     }
 }

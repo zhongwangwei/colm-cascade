@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use colm_forecast::ForecastReport;
+use colm_forecast::{ForecastReport, ForecastWarmStateBundle};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -142,8 +142,136 @@ fn exposures_path(runs_dir: &Path) -> PathBuf {
     store_dir(runs_dir).join("exposures.json")
 }
 
+fn observations_path(runs_dir: &Path) -> PathBuf {
+    store_dir(runs_dir).join("observations.json")
+}
+
+fn warm_states_dir(runs_dir: &Path) -> PathBuf {
+    runs_dir.join(".warm_states")
+}
+
 fn record_path(runs_dir: &Path, id: &str) -> PathBuf {
     store_dir(runs_dir).join(format!("{id}.json"))
+}
+
+fn format_coord_slug(val: f64, pos: char, neg: char) -> String {
+    let hemi = if val < 0.0 { neg } else { pos };
+    let centi = (val.abs() * 100.0).round() as u64;
+    format!("{centi}{hemi}")
+}
+
+fn warm_domain_slug(report: &ForecastReport) -> String {
+    if let Some(reg) = report.regional.as_ref() {
+        format!(
+            "{}_{}_{}_{}_{}",
+            reg.spatial_mode,
+            format_coord_slug(reg.bbox[0], 'N', 'S'),
+            format_coord_slug(reg.bbox[1], 'E', 'W'),
+            format_coord_slug(reg.bbox[2], 'N', 'S'),
+            format_coord_slug(reg.bbox[3], 'E', 'W'),
+        )
+    } else {
+        format!(
+            "point_{}_{}",
+            format_coord_slug(report.latitude, 'N', 'S'),
+            format_coord_slug(report.longitude, 'E', 'W'),
+        )
+    }
+}
+
+fn copy_self_contained_warm_snapshot(src_snap: &Path, dest_dir: &Path) -> Result<()> {
+    let raw = fs::read_to_string(src_snap)?;
+    let mut bundle: ForecastWarmStateBundle = serde_json::from_str(&raw)?;
+    if bundle.cells.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(dest_dir)?;
+    let restart_dir = dest_dir.join("colm_t0_restart");
+    for cell in &mut bundle.cells {
+        let Some(ref src_nc_str) = cell.t0_restart_nc else {
+            continue;
+        };
+        let src_nc = Path::new(src_nc_str);
+        if !src_nc.is_file() {
+            cell.t0_restart_nc = None;
+            continue;
+        }
+        let Some(fname) = src_nc.file_name() else {
+            continue;
+        };
+        fs::create_dir_all(&restart_dir)?;
+        let dst_nc = restart_dir.join(fname);
+        if src_nc != dst_nc {
+            let _ = fs::copy(src_nc, &dst_nc);
+        }
+        if dst_nc.is_file() {
+            cell.t0_restart_nc = Some(dst_nc.display().to_string());
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&bundle)?;
+    write_atomic(&dest_dir.join("t0_state_snapshot.json"), &bytes)?;
+    Ok(())
+}
+
+/// Archive a self-contained `t0_state_snapshot.json` (+ `colm_t0_restart/*.nc`) for `id`
+/// into `<runs_dir>/.warm_states/<domain_slug>/` so rolling `warm_restart` continuity survives
+/// per-run folder cleanup and scheduled run pruning.
+pub fn archive_warm_snapshot_for_run(runs_dir: &Path, id: &str, report: &ForecastReport) {
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    archive_warm_snapshot_unlocked(runs_dir, id, report);
+}
+
+fn archive_warm_snapshot_unlocked(runs_dir: &Path, id: &str, report: &ForecastReport) {
+    let mut candidates = vec![
+        runs_dir.join(id).join("t0_state_snapshot.json"),
+        runs_dir.join("jobs").join(id).join("t0_state_snapshot.json"),
+    ];
+    let nc_trimmed = report.forcing_nc_path.trim();
+    if !nc_trimmed.is_empty() {
+        if let Some(parent) = Path::new(nc_trimmed).parent() {
+            candidates.push(parent.join("t0_state_snapshot.json"));
+        }
+    }
+    let Some(src_snap) = candidates.into_iter().find(|p| p.is_file()) else {
+        return;
+    };
+    let dest_dir = warm_states_dir(runs_dir).join(warm_domain_slug(report));
+    if copy_self_contained_warm_snapshot(&src_snap, &dest_dir).is_err() {
+        return;
+    }
+
+    // Keep at most 32 domain warm-state directories on disk (prune oldest mtime first).
+    let root = warm_states_dir(runs_dir);
+    if let Ok(entries) = fs::read_dir(&root) {
+        let mut dirs: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_dir() {
+                    return None;
+                }
+                let modified = fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                Some((modified, p))
+            })
+            .collect();
+        if dirs.len() > 32 {
+            dirs.sort_by_key(|(m, _)| *m);
+            let remove_count = dirs.len() - 32;
+            for (_, old_dir) in dirs.into_iter().take(remove_count) {
+                let _ = fs::remove_dir_all(old_dir);
+            }
+        }
+    }
+}
+
+fn cleanup_run_artifacts_unlocked(runs_dir: &Path, id: &str) {
+    for dir in [runs_dir.join(id), runs_dir.join("jobs").join(id)] {
+        if dir.is_dir() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }
 
 fn risk_rank(level: &str) -> u8 {
@@ -256,6 +384,7 @@ fn rebuild_index_unlocked(runs_dir: &Path) -> Result<Vec<ForecastRunSummary>> {
             || name == "schedule.json"
             || name == "alerts.json"
             || name == "exposures.json"
+            || name == "observations.json"
             || !name.ends_with(".json")
             || name.contains(".tmp.")
         {
@@ -324,6 +453,7 @@ pub fn save_run(
     let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let rec_bytes = serde_json::to_vec(&record)?;
     write_atomic(&record_path(runs_dir, &id), &rec_bytes)?;
+    archive_warm_snapshot_unlocked(runs_dir, &id, &record.report);
 
     let idx = index_path(runs_dir);
     let mut items: Vec<ForecastRunSummary> = if idx.is_file() {
@@ -348,6 +478,14 @@ pub fn delete_run(runs_dir: &Path, id: &str) -> Result<bool> {
     let id = sanitize_run_id(id)?;
     let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let path = record_path(runs_dir, &id);
+    if path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(rec) = serde_json::from_str::<ForecastRunRecord>(&raw) {
+                archive_warm_snapshot_unlocked(runs_dir, &id, &rec.report);
+            }
+        }
+    }
+    cleanup_run_artifacts_unlocked(runs_dir, &id);
     let existed = if path.is_file() {
         fs::remove_file(&path)
             .with_context(|| format!("Failed deleting forecast run '{}'", path.display()))?;
@@ -501,6 +639,23 @@ impl Default for ForecastScheduleConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExposureAlertBreach {
+    pub exposure_id: String,
+    pub name: String,
+    pub category: String,
+    pub level: String,
+    pub lead_hours: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_discharge_m3s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_fos: Option<f64>,
+    pub max_precip_mm_h: f64,
+    pub reason_zh: String,
+    pub reason_en: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForecastAlertRecord {
@@ -522,6 +677,8 @@ pub struct ForecastAlertRecord {
     pub webhook_error: Option<String>,
     #[serde(default)]
     pub acknowledged: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposure_breaches: Vec<ExposureAlertBreach>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -666,6 +823,294 @@ pub fn acknowledge_alerts(
     Ok(alerts)
 }
 
+fn list_exposures_unlocked(runs_dir: &Path) -> Vec<ForecastExposurePin> {
+    let path = exposures_path(runs_dir);
+    if path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(items) = serde_json::from_str::<Vec<ForecastExposurePin>>(&raw) {
+                return items;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn breach_level_for_step(
+    q: Option<f64>,
+    fos: Option<f64>,
+    precip: f64,
+    pin: &ForecastExposurePin,
+) -> (&'static str, &'static str) {
+    let mut best_rank = 0u8;
+    let mut best_level = "normal";
+    let mut driver = "none";
+
+    if let Some(qv) = q.filter(|v| v.is_finite() && *v > 0.0) {
+        let ratio = qv / pin.warn_discharge_m3s.max(1.0);
+        let (r, l) = if ratio >= 1.5 {
+            (3, "danger")
+        } else if ratio >= 1.0 {
+            (2, "warning")
+        } else if ratio >= 0.8 {
+            (1, "watch")
+        } else {
+            (0, "normal")
+        };
+        if r > best_rank {
+            best_rank = r;
+            best_level = l;
+            driver = "discharge";
+        }
+    }
+
+    if let Some(fv) = fos.filter(|v| v.is_finite() && *v > 0.0) {
+        let danger_fos = (pin.warn_fos - 0.20).max(1.0);
+        let (r, l) = if fv <= danger_fos {
+            (3, "danger")
+        } else if fv <= pin.warn_fos {
+            (2, "warning")
+        } else if fv <= pin.warn_fos + 0.10 {
+            (1, "watch")
+        } else {
+            (0, "normal")
+        };
+        if r > best_rank {
+            best_rank = r;
+            best_level = l;
+            driver = "fos";
+        }
+    }
+
+    if precip.is_finite() && precip > 0.0 {
+        let ratio = precip / pin.warn_precip_mm_h.max(1.0);
+        let (r, l) = if ratio >= 1.6 {
+            (3, "danger")
+        } else if ratio >= 1.0 {
+            (2, "warning")
+        } else if ratio >= 0.8 {
+            (1, "watch")
+        } else {
+            (0, "normal")
+        };
+        if r > best_rank {
+            best_level = l;
+            driver = "precip";
+        }
+    }
+
+    (best_level, driver)
+}
+
+/// Evaluate pinned critical exposures (`exposures.json`) against the spatial cell or point report.
+pub fn evaluate_exposure_breaches(
+    pins: &[ForecastExposurePin],
+    report: &ForecastReport,
+) -> Vec<ExposureAlertBreach> {
+    if pins.is_empty() {
+        return Vec::new();
+    }
+    let t0 = report.summary.t0_index;
+    let mut breaches = Vec::new();
+
+    for pin in pins {
+        if let Some(reg) = report.regional.as_ref() {
+            let max_dist = (reg.step_deg * 1.1).max(0.28);
+            let mut nearest = None;
+            let mut best_d = f64::INFINITY;
+            for cell in &reg.cells {
+                let d = (cell.lat - pin.lat).hypot(cell.lon - pin.lon);
+                if d <= max_dist && d < best_d {
+                    best_d = d;
+                    nearest = Some(cell);
+                }
+            }
+            let Some(cell) = nearest else {
+                continue;
+            };
+            let mut peak_q: Option<f64> = (cell.routed_discharge_peak_m3s > 0.0)
+                .then_some(cell.routed_discharge_peak_m3s);
+            let mut min_fos: Option<f64> =
+                (cell.slope_fos_min > 0.0).then_some(cell.slope_fos_min);
+            let mut max_p = cell.max_precip_1h_mm;
+            let mut best_level = "normal";
+            let mut best_driver = "none";
+            let mut warn_lead: Option<usize> = None;
+            let mut watch_lead: Option<usize> = None;
+
+            if let Some(ref cs) = cell.cell_series {
+                let n = cs.precip_mm_h.len();
+                let start = t0.min(n);
+                for idx in start..n {
+                    let qv = cs.routed_discharge_m3s.get(idx).copied().filter(|v| *v > 0.0);
+                    let fv = cs.slope_fos.get(idx).copied().filter(|v| *v > 0.0);
+                    let pv = cs.precip_mm_h[idx];
+                    if let Some(q) = qv {
+                        peak_q = Some(peak_q.map_or(q, |a| a.max(q)));
+                    }
+                    if let Some(f) = fv {
+                        min_fos = Some(min_fos.map_or(f, |a| a.min(f)));
+                    }
+                    max_p = max_p.max(pv);
+                    let (lvl, drv) = breach_level_for_step(qv, fv, pv, pin);
+                    let rk = risk_rank(lvl);
+                    if rk >= 1 && watch_lead.is_none() {
+                        watch_lead = Some(idx - start);
+                    }
+                    if rk >= 2 && warn_lead.is_none() {
+                        warn_lead = Some(idx - start);
+                    }
+                    if rk > risk_rank(best_level) {
+                        best_level = lvl;
+                        best_driver = drv;
+                    }
+                }
+            } else {
+                let (lvl, drv) = breach_level_for_step(peak_q, min_fos, max_p, pin);
+                best_level = lvl;
+                best_driver = drv;
+            }
+
+            if risk_rank(best_level) >= 1 {
+                let lead_hours = if risk_rank(best_level) >= 2 {
+                    warn_lead.or(watch_lead)
+                } else {
+                    watch_lead
+                };
+                let (reason_zh, reason_en) = format_breach_reason(best_driver, peak_q, min_fos, max_p, pin);
+                breaches.push(ExposureAlertBreach {
+                    exposure_id: pin.id.clone(),
+                    name: pin.name.clone(),
+                    category: pin.category.clone(),
+                    level: best_level.to_string(),
+                    lead_hours,
+                    peak_discharge_m3s: peak_q,
+                    min_fos,
+                    max_precip_mm_h: max_p,
+                    reason_zh,
+                    reason_en,
+                });
+            }
+        } else {
+            let d = (report.latitude - pin.lat).hypot(report.longitude - pin.lon);
+            if d > 0.35 {
+                continue;
+            }
+            let n = report.series.precip_mm_h.len();
+            let start = t0.min(n);
+            let mut peak_q: Option<f64> = None;
+            let mut min_fos: Option<f64> = None;
+            let mut max_p = 0.0_f64;
+            let mut best_level = "normal";
+            let mut best_driver = "none";
+            let mut warn_lead: Option<usize> = None;
+            let mut watch_lead: Option<usize> = None;
+
+            for idx in start..n {
+                let qv = report
+                    .series
+                    .routed_discharge_m3s
+                    .get(idx)
+                    .copied()
+                    .filter(|v| *v > 0.0);
+                let fv = report
+                    .series
+                    .min_slope_fos
+                    .get(idx)
+                    .copied()
+                    .filter(|v| *v > 0.0);
+                let pv = report.series.precip_mm_h[idx];
+                if let Some(q) = qv {
+                    peak_q = Some(peak_q.map_or(q, |a| a.max(q)));
+                }
+                if let Some(f) = fv {
+                    min_fos = Some(min_fos.map_or(f, |a| a.min(f)));
+                }
+                max_p = max_p.max(pv);
+                let (lvl, drv) = breach_level_for_step(qv, fv, pv, pin);
+                let rk = risk_rank(lvl);
+                if rk >= 1 && watch_lead.is_none() {
+                    watch_lead = Some(idx - start);
+                }
+                if rk >= 2 && warn_lead.is_none() {
+                    warn_lead = Some(idx - start);
+                }
+                if rk > risk_rank(best_level) {
+                    best_level = lvl;
+                    best_driver = drv;
+                }
+            }
+            if n == 0 || start >= n {
+                max_p = report.summary.max_precip_1h_mm;
+                let (lvl, drv) = breach_level_for_step(None, report.summary.min_slope_fos, max_p, pin);
+                best_level = lvl;
+                best_driver = drv;
+            }
+
+            if risk_rank(best_level) >= 1 {
+                let lead_hours = if risk_rank(best_level) >= 2 {
+                    warn_lead.or(watch_lead)
+                } else {
+                    watch_lead
+                };
+                let (reason_zh, reason_en) = format_breach_reason(best_driver, peak_q, min_fos, max_p, pin);
+                breaches.push(ExposureAlertBreach {
+                    exposure_id: pin.id.clone(),
+                    name: pin.name.clone(),
+                    category: pin.category.clone(),
+                    level: best_level.to_string(),
+                    lead_hours,
+                    peak_discharge_m3s: peak_q,
+                    min_fos,
+                    max_precip_mm_h: max_p,
+                    reason_zh,
+                    reason_en,
+                });
+            }
+        }
+    }
+
+    breaches.sort_by(|a, b| {
+        risk_rank(&b.level)
+            .cmp(&risk_rank(&a.level))
+            .then_with(|| {
+                a.lead_hours
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.lead_hours.unwrap_or(usize::MAX))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    breaches
+}
+
+fn format_breach_reason(
+    driver: &str,
+    peak_q: Option<f64>,
+    min_fos: Option<f64>,
+    max_p: f64,
+    pin: &ForecastExposurePin,
+) -> (String, String) {
+    match driver {
+        "discharge" => {
+            let q = peak_q.unwrap_or(0.0);
+            (
+                format!("流量 {q:.1} ≥ 阈值 {:.1} m³/s", pin.warn_discharge_m3s),
+                format!("Q {q:.1} >= {:.1} m3/s", pin.warn_discharge_m3s),
+            )
+        }
+        "fos" => {
+            let f = min_fos.unwrap_or(9.9);
+            (
+                format!("FoS {f:.2} ≤ 阈值 {:.2}", pin.warn_fos),
+                format!("FoS {f:.2} <= {:.2}", pin.warn_fos),
+            )
+        }
+        _ => (
+            format!("雨强 {max_p:.1} ≥ 阈值 {:.1} mm/h", pin.warn_precip_mm_h),
+            format!("Rain {max_p:.1} >= {:.1} mm/h", pin.warn_precip_mm_h),
+        ),
+    }
+}
+
 pub fn evaluate_and_record_alert(
     runs_dir: &Path,
     summary: &ForecastRunSummary,
@@ -675,9 +1120,23 @@ pub fn evaluate_and_record_alert(
         let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
         let sched = load_schedule_unlocked(runs_dir);
         let min_rank = risk_rank(&sched.alert_min_level).max(1);
-        if risk_rank(&summary.peak_level) < min_rank {
+        let pins = list_exposures_unlocked(runs_dir);
+        let exposure_breaches = evaluate_exposure_breaches(&pins, report);
+        let top_exp_rank = exposure_breaches
+            .first()
+            .map(|b| risk_rank(&b.level))
+            .unwrap_or(0);
+        let effective_rank = risk_rank(&summary.peak_level).max(top_exp_rank);
+        if effective_rank < min_rank {
             return Ok(None);
         }
+        let effective_level = match effective_rank {
+            3 => "danger",
+            2 => "warning",
+            1 => "watch",
+            _ => "normal",
+        }
+        .to_string();
         let existing = load_alerts_unlocked(runs_dir);
         if existing.iter().any(|a| a.run_id == summary.id) {
             return Ok(None);
@@ -690,7 +1149,7 @@ pub fn evaluate_and_record_alert(
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
         });
-        let (hazard_type, title, detail) = match top_hazard {
+        let (mut hazard_type, mut title, mut detail) = match top_hazard {
             Some(h) => {
                 let label = match h.id.as_str() {
                     "flash_flood" => "山洪/涝渍",
@@ -717,10 +1176,38 @@ pub fn evaluate_and_record_alert(
                 ),
                 format!(
                     "{} 最高风险等级达到 {}",
-                    summary.site_name, summary.peak_level
+                    summary.site_name, effective_level
                 ),
             ),
         };
+        if let Some(first_exp) = exposure_breaches.first() {
+            if risk_rank(&summary.peak_level) < min_rank {
+                hazard_type = "exposure_breach".to_string();
+                let lead = first_exp
+                    .lead_hours
+                    .map(|h| format!("T+{h}h"))
+                    .unwrap_or_else(|| "预报期".to_string());
+                title = format!(
+                    "{} 重点承灾点超阈值 ({} 处 · {} {})",
+                    summary.site_name,
+                    exposure_breaches.len(),
+                    first_exp.name,
+                    lead
+                );
+            }
+            let summary_list: Vec<String> = exposure_breaches
+                .iter()
+                .take(3)
+                .map(|b| {
+                    let lead = b
+                        .lead_hours
+                        .map(|h| format!(" T+{h}h"))
+                        .unwrap_or_default();
+                    format!("{}({}{})", b.name, b.reason_zh, lead)
+                })
+                .collect();
+            detail = format!("{} | 承灾点预警: {}", detail, summary_list.join("；"));
+        }
 
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -734,7 +1221,7 @@ pub fn evaluate_and_record_alert(
             site_name: summary.site_name.clone(),
             source_label: summary.source_label.clone(),
             hazard_type,
-            level: summary.peak_level.clone(),
+            level: effective_level,
             score: summary.peak_score,
             title,
             detail,
@@ -742,6 +1229,7 @@ pub fn evaluate_and_record_alert(
             webhook_delivered: false,
             webhook_error: None,
             acknowledged: false,
+            exposure_breaches,
         };
         (rec, sched.webhook_url)
     };
@@ -750,6 +1238,7 @@ pub fn evaluate_and_record_alert(
         let payload = serde_json::json!({
             "event": "colm_forecast_alert",
             "alert": &record,
+            "exposureBreaches": &record.exposure_breaches,
             "runSummary": summary,
         });
         match colm_forecast::post_alert_webhook_json(&url, &payload) {
@@ -776,6 +1265,16 @@ pub fn evaluate_and_record_alert(
     Ok(Some(record))
 }
 
+fn is_scheduled_summary_unlocked(runs_dir: &Path, item: &ForecastRunSummary) -> bool {
+    if item.id.starts_with("job_sched_") || item.id.starts_with("desktop_sched_") {
+        return true;
+    }
+    fs::read_to_string(record_path(runs_dir, &item.id))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ForecastRunRecord>(&raw).ok())
+        .is_some_and(|rec| rec.params.get("trigger").and_then(|v| v.as_str()) == Some("scheduled"))
+}
+
 pub fn prune_scheduled_runs(runs_dir: &Path, retention_runs: usize) -> Result<usize> {
     let keep = retention_runs.max(1);
     let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
@@ -793,7 +1292,7 @@ pub fn prune_scheduled_runs(runs_dir: &Path, retention_runs: usize) -> Result<us
     let mut sched_seen = 0usize;
     let mut removed_ids = Vec::new();
     items.retain(|item| {
-        if item.id.starts_with("job_sched_") {
+        if is_scheduled_summary_unlocked(runs_dir, item) {
             sched_seen += 1;
             if sched_seen > keep {
                 removed_ids.push(item.id.clone());
@@ -804,7 +1303,16 @@ pub fn prune_scheduled_runs(runs_dir: &Path, retention_runs: usize) -> Result<us
     });
 
     for id in &removed_ids {
-        let _ = fs::remove_file(record_path(runs_dir, id));
+        let rec_p = record_path(runs_dir, id);
+        if rec_p.is_file() {
+            if let Ok(raw) = fs::read_to_string(&rec_p) {
+                if let Ok(rec) = serde_json::from_str::<ForecastRunRecord>(&raw) {
+                    archive_warm_snapshot_unlocked(runs_dir, id, &rec.report);
+                }
+            }
+        }
+        let _ = fs::remove_file(&rec_p);
+        cleanup_run_artifacts_unlocked(runs_dir, id);
     }
     if !removed_ids.is_empty() {
         let bytes = serde_json::to_vec_pretty(&items)?;
@@ -856,15 +1364,7 @@ pub struct ForecastExposurePin {
 
 pub fn list_exposures(runs_dir: &Path) -> Vec<ForecastExposurePin> {
     let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    let path = exposures_path(runs_dir);
-    if path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(items) = serde_json::from_str::<Vec<ForecastExposurePin>>(&raw) {
-                return items;
-            }
-        }
-    }
-    Vec::new()
+    list_exposures_unlocked(runs_dir)
 }
 
 pub fn save_exposures(
@@ -928,6 +1428,125 @@ pub fn save_exposures(
     let bytes = serde_json::to_vec_pretty(&normalized)?;
     write_atomic(&exposures_path(runs_dir), &bytes)?;
     Ok(normalized)
+}
+
+fn normalize_obs_variable(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "runoff" => "runoff".to_string(),
+        "soil_moisture" | "sm" | "theta" => "soil_moisture".to_string(),
+        "swe" | "scv" | "snow" => "swe".to_string(),
+        "temp" | "temperature" | "t2m" => "temp".to_string(),
+        _ => "discharge".to_string(),
+    }
+}
+
+fn slug_token(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "site".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForecastObservationRecord {
+    #[serde(default)]
+    pub station_key: String,
+    pub site_name: String,
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub variable: String,
+    pub csv_text: String,
+    #[serde(default)]
+    pub updated_at_iso: String,
+}
+
+fn list_observations_unlocked(runs_dir: &Path) -> Vec<ForecastObservationRecord> {
+    let path = observations_path(runs_dir);
+    if path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(items) = serde_json::from_str::<Vec<ForecastObservationRecord>>(&raw) {
+                return items;
+            }
+        }
+    }
+    Vec::new()
+}
+
+pub fn list_observations(runs_dir: &Path) -> Vec<ForecastObservationRecord> {
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    list_observations_unlocked(runs_dir)
+}
+
+pub fn save_observation(
+    runs_dir: &Path,
+    mut incoming: ForecastObservationRecord,
+) -> Result<ForecastObservationRecord> {
+    if !incoming.lat.is_finite() || !(-90.0..=90.0).contains(&incoming.lat) {
+        bail!("Invalid observation station latitude: {}", incoming.lat);
+    }
+    if !incoming.lon.is_finite() || !(-180.0..=180.0).contains(&incoming.lon) {
+        bail!("Invalid observation station longitude: {}", incoming.lon);
+    }
+    if incoming.csv_text.trim().is_empty() {
+        bail!("Observation CSV text must not be empty");
+    }
+    if incoming.csv_text.len() > 256 * 1024 {
+        bail!("Observation CSV text exceeds 256 KB limit");
+    }
+    let var_norm = normalize_obs_variable(&incoming.variable);
+    let trimmed_site = incoming.site_name.trim();
+    let site_clean: String = if trimmed_site.is_empty() {
+        format!("{:.2},{:.2}", incoming.lat, incoming.lon)
+    } else {
+        trimmed_site.chars().take(80).collect()
+    };
+    let derived_key = format!("{}__{var_norm}", slug_token(&site_clean));
+    let key = match sanitize_run_id(&incoming.station_key) {
+        Ok(ok) => ok,
+        Err(_) => derived_key,
+    };
+    incoming.station_key = key;
+    incoming.site_name = site_clean;
+    incoming.variable = var_norm;
+    incoming.updated_at_iso = now_iso_utc();
+
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = list_observations_unlocked(runs_dir);
+    list.retain(|item| item.station_key != incoming.station_key);
+    list.insert(0, incoming.clone());
+    list.truncate(120);
+    let bytes = serde_json::to_vec_pretty(&list)?;
+    write_atomic(&observations_path(runs_dir), &bytes)?;
+    Ok(incoming)
+}
+
+pub fn delete_observation(runs_dir: &Path, station_key: &str) -> Result<bool> {
+    let key = sanitize_run_id(station_key)?;
+    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = list_observations_unlocked(runs_dir);
+    let before = list.len();
+    list.retain(|item| item.station_key != key);
+    if list.len() == before {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec_pretty(&list)?;
+    write_atomic(&observations_path(runs_dir), &bytes)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1180,6 +1799,188 @@ mod tests {
         let rebuilt = list_runs(&dir).unwrap();
         assert_eq!(rebuilt.len(), 1);
         assert_eq!(rebuilt[0].id, "run_exp_1");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exposure_breach_triggers_alert_even_when_domain_hazard_is_normal_and_ignores_far_pins() {
+        let dir = temp_runs_dir("exp_alerts");
+        let hourly = HourlyData {
+            time: vec![
+                "2026-11-12T00:00".to_string(),
+                "2026-11-12T01:00".to_string(),
+                "2026-11-12T02:00".to_string(),
+            ],
+            temperature_2m: vec![Some(14.0), Some(15.0), Some(14.0)],
+            dew_point_2m: vec![Some(10.0), Some(11.0), Some(11.0)],
+            surface_pressure: vec![Some(1008.0), Some(1007.0), Some(1006.0)],
+            precipitation: vec![Some(0.2), Some(0.4), Some(2.6)],
+            wind_speed_10m: vec![Some(2.0), Some(2.5), Some(3.0)],
+            shortwave_radiation: vec![Some(100.0), Some(150.0), Some(120.0)],
+            cloud_cover: vec![Some(40.0), Some(50.0), Some(70.0)],
+            elevation_m: Some(260.0),
+            ..Default::default()
+        };
+        let mut rep = colm_forecast::build_forecast_report(
+            &hourly,
+            "CN-Cng",
+            "ecmwf_ifs025",
+            "ECMWF IFS",
+            41.79,
+            115.75,
+            1,
+            1,
+            "tmp/forcing.nc",
+        )
+        .unwrap();
+        // Ensure domain hazard is normal while t0=1 -> t=2 has 2.6 mm/h
+        for h in &mut rep.hazards {
+            h.level = "normal".to_string();
+            h.score = 12.0;
+        }
+        rep.summary.t0_index = 1;
+
+        save_exposures(
+            &dir,
+            vec![
+                ForecastExposurePin {
+                    id: "exp_near".to_string(),
+                    name: "锡林水库".to_string(),
+                    category: "reservoir".to_string(),
+                    lat: 41.82,
+                    lon: 115.72,
+                    population: 120,
+                    warn_discharge_m3s: 120.0,
+                    warn_fos: 1.25,
+                    warn_precip_mm_h: 2.0,
+                    note: None,
+                },
+                ForecastExposurePin {
+                    id: "exp_far".to_string(),
+                    name: "远端站点".to_string(),
+                    category: "bridge".to_string(),
+                    lat: 23.13,
+                    lon: 113.26,
+                    population: 0,
+                    warn_discharge_m3s: 1.0,
+                    warn_fos: 2.0,
+                    warn_precip_mm_h: 0.5,
+                    note: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        let rec = save_run(
+            &dir,
+            Some("run_normal_domain"),
+            Some("2026-11-12T01:00:00Z".to_string()),
+            serde_json::json!({}),
+            rep,
+        )
+        .unwrap();
+        assert_eq!(rec.summary.peak_level, "normal");
+
+        let alert = evaluate_and_record_alert(&dir, &rec.summary, &rec.report)
+            .unwrap()
+            .expect("pinned reservoir breach should fire alert even for normal domain hazard");
+        assert_eq!(alert.level, "warning");
+        assert_eq!(alert.exposure_breaches.len(), 1);
+        assert_eq!(alert.exposure_breaches[0].exposure_id, "exp_near");
+        assert_eq!(alert.exposure_breaches[0].lead_hours, Some(1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observations_roundtrip_ignored_by_index_and_pruning_cleans_artifacts_preserving_warm_state() {
+        let dir = temp_runs_dir("obs_and_cleanup");
+        let rep1 = sample_report("CN-Cng");
+        // Create fake work dirs and warm state snapshot for desktop_sched_1
+        let work_dir = dir.join("desktop_sched_1");
+        fs::create_dir_all(work_dir.join("colm_case")).unwrap();
+        let snap = colm_forecast::ForecastWarmStateBundle {
+            saved_at_utc: "2026-11-12T01:00:00Z".to_string(),
+            valid_t0_iso: "2026-11-12T01:00".to_string(),
+            valid_t0_epoch_s: 1794445200,
+            spatial_mode: "point".to_string(),
+            source_id: "ecmwf_ifs025".to_string(),
+            cells: vec![colm_forecast::CellWarmStateSnapshot {
+                cell_idx: 0,
+                lat: 31.1,
+                lon: 103.6,
+                soil_liq_m3m3: [0.25; 10],
+                soil_temp_c: [5.0; 10],
+                t_grnd_k: 278.15,
+                zwt_m: 1.5,
+                wa_mm: 4000.0,
+                snowdp_m: 0.0,
+                scv_mm: 0.0,
+                channel_storage_m3: 1234.0,
+                t0_restart_nc: None,
+            }],
+        };
+        fs::write(
+            work_dir.join("t0_state_snapshot.json"),
+            serde_json::to_vec(&snap).unwrap(),
+        )
+        .unwrap();
+
+        save_run(
+            &dir,
+            Some("desktop_sched_1"),
+            Some("2026-11-12T01:00:00Z".to_string()),
+            serde_json::json!({ "trigger": "scheduled" }),
+            rep1,
+        )
+        .unwrap();
+        assert!(warm_states_dir(&dir)
+            .join("point_3110N_10360E")
+            .join("t0_state_snapshot.json")
+            .is_file());
+
+        save_run(
+            &dir,
+            Some("desktop_sched_2"),
+            Some("2026-11-12T02:00:00Z".to_string()),
+            serde_json::json!({ "trigger": "scheduled" }),
+            sample_report("CN-Cng"),
+        )
+        .unwrap();
+
+        // Save persistent station observation
+        let saved_obs = save_observation(
+            &dir,
+            ForecastObservationRecord {
+                station_key: "".to_string(),
+                site_name: "CN-Cng".to_string(),
+                lat: 41.79,
+                lon: 115.75,
+                variable: "temp".to_string(),
+                csv_text: "time_iso,obs_temp_c\n2026-11-12T00:00,-12.5\n".to_string(),
+                updated_at_iso: "".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved_obs.station_key, "cn-cng__temp");
+        assert_eq!(list_observations(&dir).len(), 1);
+
+        // Index rebuild must ignore observations.json
+        fs::remove_file(index_path(&dir)).unwrap();
+        assert_eq!(list_runs(&dir).unwrap().len(), 2);
+
+        // Prune to 1 scheduled run -> removes desktop_sched_1 work_dir & json, keeps .warm_states
+        let removed = prune_scheduled_runs(&dir, 1).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!work_dir.exists());
+        assert!(warm_states_dir(&dir)
+            .join("point_3110N_10360E")
+            .join("t0_state_snapshot.json")
+            .is_file());
+
+        assert!(delete_observation(&dir, &saved_obs.station_key).unwrap());
+        assert!(list_observations(&dir).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

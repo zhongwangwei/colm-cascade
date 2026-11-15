@@ -1180,6 +1180,32 @@ export const commandContract = {
       "rust_type": "Option<String>"
     }
   },
+  "forecast_observations_get": {
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    }
+  },
+  "forecast_observation_save": {
+    "payloadJson": {
+      "required": true,
+      "rust_type": "String"
+    },
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    }
+  },
+  "forecast_observation_delete": {
+    "stationKey": {
+      "required": true,
+      "rust_type": "String"
+    },
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    }
+  },
   "history_list": {
     "filter": {
       "required": false,

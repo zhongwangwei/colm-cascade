@@ -35,13 +35,15 @@ pub use ecmwf_open_data::{
 pub use ensemble::{fetch_multi_model_ensemble, fetch_multi_model_ensemble_grid};
 pub use grid_riverlake::{
     load_official_unitcatchment_network, resolve_unitcatchment_file, solve_point_grid_riverlake,
-    solve_regional_grid_riverlake, solve_regional_grid_riverlake_with_runtime,
-    solve_regional_grid_riverlake_with_warm, solve_regional_hydro_coupling,
-    solve_regional_hydro_coupling_with_warm, try_solve_regional_with_unitcatchment_file,
-    PointRiverLakeOutput, RegionalHydroSolution, RegionalRiverLakeSolution, RiverOutletSummary,
+    solve_point_grid_riverlake_with_warm, solve_regional_grid_riverlake,
+    solve_regional_grid_riverlake_with_runtime, solve_regional_grid_riverlake_with_warm,
+    solve_regional_hydro_coupling, solve_regional_hydro_coupling_with_warm,
+    try_solve_regional_with_unitcatchment_file, PointRiverLakeOutput, RegionalHydroSolution,
+    RegionalRiverLakeSolution, RiverOutletSummary,
 };
 pub use hazard::{
-    apply_point_hydro_coupling, apply_point_hydro_coupling_with_soil, build_forecast_report,
+    apply_point_hydro_coupling, apply_point_hydro_coupling_with_soil,
+    apply_point_hydro_coupling_with_state, build_forecast_report,
     build_forecast_report_with_model, build_hydro_ensemble_spread,
     build_regional_forecast_report, build_regional_forecast_report_with_chain,
     build_regional_forecast_report_with_options, compute_infinite_slope_fos,
@@ -55,11 +57,11 @@ pub use ifs_ens::{
 };
 pub use model_run::{
     colm_layer_src_idx, derive_point_surface_spec, epochs_from_hourly, initial_soil_profile,
-    load_warm_state_bundle, resolve_rawdata_dir, resolve_runtime_dir, resolve_sidecar_binary,
-    run_regional_colm, run_single_point_colm, save_t0_warm_state_bundle, CellWarmStateSnapshot,
-    ColmHourlyOutputs, ColmModelExecOpts, ColmRunMetadata, ColmRunRequest,
-    ForecastInitDiagnostics, ForecastWarmStateBundle, InitialSoilProfile,
-    MaterializedSoilHydraulics, RegionalCellSurfaceSpec, RegionalColmOutputs,
+    load_warm_state_bundle, load_warm_state_bundle_for_domain, resolve_rawdata_dir,
+    resolve_runtime_dir, resolve_sidecar_binary, run_regional_colm, run_single_point_colm,
+    save_t0_warm_state_bundle, CellWarmStateSnapshot, ColmHourlyOutputs, ColmModelExecOpts,
+    ColmRunMetadata, ColmRunRequest, ForecastInitDiagnostics, ForecastWarmStateBundle,
+    InitialSoilProfile, MaterializedSoilHydraulics, RegionalCellSurfaceSpec, RegionalColmOutputs,
     SoilPhysiographicClass, COLM_SOIL_DEPTHS_CM,
 };
 pub use nc_writer::{

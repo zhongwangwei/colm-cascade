@@ -3287,3 +3287,95 @@
   font-size: 10px;
   font-weight: 700;
 }
+
+.wf-hydro-ens-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wf-hydro-ens-kpis {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.wf-hydro-ens-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--elevated);
+}
+
+.wf-hydro-ens-kpi-label {
+  font-size: 0.68rem;
+  color: var(--muted);
+}
+
+.wf-hydro-ens-kpi-val {
+  font-size: 0.8rem;
+  font-family: var(--font-mono, monospace);
+  color: var(--foreground);
+}
+
+.wf-hydro-ens-kpi-sub {
+  font-size: 0.67rem;
+  font-family: var(--font-mono, monospace);
+  color: var(--muted);
+}
+
+.wf-hydro-ens-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.71rem;
+}
+
+.wf-hydro-ens-table th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 3px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.wf-hydro-ens-table td {
+  padding: 4px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  vertical-align: middle;
+}
+
+.wf-hydro-ens-table tr:last-child td {
+  border-bottom: none;
+}
+
+.wf-hydro-ens-member-name {
+  font-weight: 600;
+  color: var(--foreground);
+  line-height: 1.2;
+}
+
+.wf-hydro-ens-member-w {
+  font-size: 0.65rem;
+  color: var(--muted);
+  font-family: var(--font-mono, monospace);
+}
+
+.wf-hydro-ens-open-btn {
+  width: 100%;
+  text-align: center;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--elevated);
+  color: var(--foreground);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.wf-hydro-ens-open-btn:hover {
+  border-color: rgba(56, 189, 248, 0.65);
+}

@@ -1,12 +1,20 @@
 import { useMemo, useState } from 'react';
+import type uPlot from 'uplot';
 import { Button, Card, Notice } from '../../components/ui';
 import { download, errorText } from '../../lib/utils';
-import { ForecastLineChart, type ForecastSeriesSpec, type ThresholdLine } from './ForecastCharts';
+import {
+  ForecastLineChart,
+  type ForecastBandSpec,
+  type ForecastSeriesSpec,
+  type ThresholdLine,
+} from './ForecastCharts';
 import GeoPreviewMap from './GeoPreviewMap';
 import {
   compareRegionalCells,
   formatBriefingMarkdown,
+  formatEnsembleMemberLabel,
   formatHourlyCsv,
+  formatHydroPropagationBadge,
   formatRegionalCellMetricText,
   formatRegionalCellsCsv,
   formatRegionalGeoJson,
@@ -31,7 +39,16 @@ import {
 
 type DashboardTab = 'overview' | 'hazards' | 'forcing' | 'tracking';
 type OverviewChartMode =
-  'hydro' | 'ensemble' | 'routing' | 'soil' | 'snow' | 'energy' | 'cum' | 'thermo' | 'radiation';
+  | 'hydro'
+  | 'ensemble'
+  | 'hydro_ens'
+  | 'routing'
+  | 'soil'
+  | 'snow'
+  | 'energy'
+  | 'cum'
+  | 'thermo'
+  | 'radiation';
 type TableFilterMode = 'forecast' | 'all' | 'risk';
 
 function badgeToneForLevel(level: RiskLevel): string {
@@ -165,6 +182,13 @@ export default function ForecastDashboard({
   const hasEnsemble = Boolean(
     sum.ensemble_member_count && (s.precip_p90_mm_h?.length || sum.forecast_precip_p90_mm != null),
   );
+  const hydroEns = report.hydro_ensemble ?? null;
+  const hasHydroEns = Boolean(
+    hydroEns &&
+      hydroEns.member_count >= 2 &&
+      (hydroEns.runoff_p90_mm_h.length === s.epoch_s.length ||
+        hydroEns.discharge_p90_m3s.length === s.epoch_s.length),
+  );
 
   const cellDrilldownChart = useMemo<{
     cell: RegionalCellSummary;
@@ -294,9 +318,10 @@ export default function ForecastDashboard({
       : sum.t0_index;
 
   const overviewChart = useMemo<{
-    data: [number[], ...number[][]];
+    data: uPlot.AlignedData;
     specs: ForecastSeriesSpec[];
     thresholds: ThresholdLine[];
+    bands?: ForecastBandSpec[];
     leftLabel: string;
     rightLabel?: string;
   }>(() => {
@@ -398,24 +423,53 @@ export default function ForecastDashboard({
           leftLabel: 'mm/h',
           rightLabel: '%',
         };
-      case 'routing':
+      case 'routing': {
+        const specs: ForecastSeriesSpec[] = [
+          {
+            label: en ? 'Routed Outlet Q (m³/s)' : '出口汇流流量 Q (m³/s)',
+            stroke: '#0284c7',
+            fill: 'rgba(2, 132, 199, 0.20)',
+            width: 2.1,
+            scale: 'y',
+          },
+          {
+            label: en ? 'Domain Min Slope FoS' : '流域最低边坡安全系数 FoS',
+            stroke: '#dc2626',
+            width: 2.0,
+            scale: 'y2',
+          },
+        ];
+        const dataCols: (number | null)[][] = [s.routed_discharge_m3s ?? [], s.min_slope_fos ?? []];
+        const bands: ForecastBandSpec[] = [];
+        if (
+          hasHydroEns &&
+          hydroEns &&
+          hydroEns.discharge_p90_m3s.length === s.epoch_s.length &&
+          hydroEns.discharge_p90_m3s.some((v) => v != null)
+        ) {
+          const q90Idx = dataCols.length + 1;
+          specs.push({
+            label: 'Q P90 (m³/s)',
+            stroke: '#38bdf8',
+            dash: [4, 3],
+            width: 1.4,
+            scale: 'y',
+          });
+          dataCols.push(hydroEns.discharge_p90_m3s);
+          const q10Idx = dataCols.length + 1;
+          specs.push({
+            label: 'Q P10 (m³/s)',
+            stroke: '#94a3b8',
+            dash: [3, 3],
+            width: 1.2,
+            scale: 'y',
+          });
+          dataCols.push(hydroEns.discharge_p10_m3s);
+          bands.push({ series: [q90Idx, q10Idx], fill: 'rgba(2, 132, 199, 0.16)' });
+        }
         return {
-          data: [s.epoch_s, s.routed_discharge_m3s ?? [], s.min_slope_fos ?? []],
-          specs: [
-            {
-              label: en ? 'Routed Outlet Q (m³/s)' : '出口汇流流量 Q (m³/s)',
-              stroke: '#0284c7',
-              fill: 'rgba(2, 132, 199, 0.20)',
-              width: 2.1,
-              scale: 'y',
-            },
-            {
-              label: en ? 'Domain Min Slope FoS' : '流域最低边坡安全系数 FoS',
-              stroke: '#dc2626',
-              width: 2.0,
-              scale: 'y2',
-            },
-          ],
+          data: [s.epoch_s, ...dataCols],
+          specs,
           thresholds: [
             {
               value: 1.35,
@@ -430,9 +484,129 @@ export default function ForecastDashboard({
               scale: 'y2',
             },
           ],
+          bands,
           leftLabel: 'm³/s',
           rightLabel: 'FoS',
         };
+      }
+      case 'hydro_ens': {
+        if (hydroEns) {
+          const hasQSpread =
+            hydroEns.discharge_p90_m3s.length === s.epoch_s.length &&
+            hydroEns.discharge_p90_m3s.some((v) => v != null);
+          const hasRSpread =
+            hydroEns.runoff_p90_mm_h.length === s.epoch_s.length &&
+            hydroEns.runoff_p90_mm_h.some((v) => v != null);
+          if (hasQSpread) {
+            const specs: ForecastSeriesSpec[] = [
+              { label: 'Q P90 (m³/s)', stroke: '#f59e0b', dash: [4, 3], width: 1.5, scale: 'y' },
+              {
+                label: en ? 'Q P50 Median (m³/s)' : 'Q P50 中位数 (m³/s)',
+                stroke: '#d97706',
+                width: 2.3,
+                scale: 'y',
+              },
+              { label: 'Q P10 (m³/s)', stroke: '#94a3b8', dash: [3, 3], width: 1.3, scale: 'y' },
+            ];
+            const dataCols: (number | null)[][] = [
+              hydroEns.discharge_p90_m3s,
+              hydroEns.discharge_p50_m3s,
+              hydroEns.discharge_p10_m3s,
+            ];
+            const bands: ForecastBandSpec[] = [
+              { series: [1, 3], fill: 'rgba(245, 158, 11, 0.20)' },
+            ];
+            let rightLabel: string | undefined;
+            if (hasRSpread) {
+              specs.push(
+                {
+                  label: en ? 'Runoff P90 (mm/h)' : '径流 P90 (mm/h)',
+                  stroke: '#10b981',
+                  dash: [4, 3],
+                  width: 1.4,
+                  scale: 'y2',
+                },
+                {
+                  label: en ? 'Runoff P50 (mm/h)' : '径流 P50 (mm/h)',
+                  stroke: '#0d9488',
+                  width: 2.0,
+                  scale: 'y2',
+                },
+                {
+                  label: en ? 'Runoff P10 (mm/h)' : '径流 P10 (mm/h)',
+                  stroke: '#6ee7b7',
+                  dash: [3, 3],
+                  width: 1.2,
+                  scale: 'y2',
+                },
+              );
+              dataCols.push(
+                hydroEns.runoff_p90_mm_h,
+                hydroEns.runoff_p50_mm_h,
+                hydroEns.runoff_p10_mm_h,
+              );
+              bands.push({ series: [4, 6], fill: 'rgba(16, 185, 129, 0.14)' });
+              rightLabel = 'mm/h';
+            }
+            return {
+              data: [s.epoch_s, ...dataCols],
+              specs,
+              thresholds: [],
+              bands,
+              leftLabel: 'm³/s',
+              rightLabel,
+            };
+          }
+          if (hasRSpread) {
+            return {
+              data: [
+                s.epoch_s,
+                hydroEns.runoff_p90_mm_h,
+                hydroEns.runoff_p50_mm_h,
+                hydroEns.runoff_p10_mm_h,
+              ],
+              specs: [
+                {
+                  label: en ? 'Runoff P90 (mm/h)' : '产流 P90 (mm/h)',
+                  stroke: '#10b981',
+                  dash: [4, 3],
+                  width: 1.5,
+                  scale: 'y',
+                },
+                {
+                  label: en ? 'Runoff P50 Median (mm/h)' : '产流 P50 中位数 (mm/h)',
+                  stroke: '#0d9488',
+                  width: 2.3,
+                  scale: 'y',
+                },
+                {
+                  label: en ? 'Runoff P10 (mm/h)' : '产流 P10 (mm/h)',
+                  stroke: '#6ee7b7',
+                  dash: [3, 3],
+                  width: 1.3,
+                  scale: 'y',
+                },
+              ],
+              thresholds: [],
+              bands: [{ series: [1, 3], fill: 'rgba(16, 185, 129, 0.20)' }],
+              leftLabel: 'mm/h',
+            };
+          }
+        }
+        return {
+          data: [s.epoch_s, s.colm_rnof_mm_h ?? s.runoff_proxy_mm_h],
+          specs: [
+            {
+              label: en ? 'Runoff (mm/h)' : '径流深 (mm/h)',
+              stroke: '#0d9488',
+              width: 2.0,
+              scale: 'y',
+            },
+          ],
+          thresholds: [],
+          leftLabel: 'mm/h',
+        };
+      }
       case 'ensemble':
         return {
           data: [
@@ -446,7 +620,6 @@ export default function ForecastDashboard({
             {
               label: en ? 'Precip P90 (mm/h)' : '降水 P90 上包络 (mm/h)',
               stroke: '#2563eb',
-              fill: 'rgba(37, 99, 235, 0.16)',
               width: 1.9,
               scale: 'y',
             },
@@ -478,6 +651,7 @@ export default function ForecastDashboard({
               scale: 'y2',
             },
           ],
+          bands: [{ series: [1, 3], fill: 'rgba(37, 99, 235, 0.16)' }],
           leftLabel: 'mm/h',
           rightLabel: '%',
         };
@@ -675,7 +849,7 @@ export default function ForecastDashboard({
           rightLabel: 'm/s',
         };
     }
-  }, [chartMode, s, en, hasColm]);
+  }, [chartMode, s, en, hasColm, hydroEns, hasHydroEns]);
 
   const filteredRows = useMemo(() => {
     const out: number[] = [];
@@ -1063,6 +1237,127 @@ export default function ForecastDashboard({
             </div>
           )}
 
+          {hydroEns &&
+            (() => {
+              const propBadge = formatHydroPropagationBadge(hydroEns.propagation_mode, en);
+              const qSpan = hydroEns.peak_discharge_quantiles_m3s;
+              const fosSpan = hydroEns.min_fos_quantiles;
+              return (
+                <div
+                  className="forecast-kpi-card"
+                  data-testid="dashboard-hydro-ensemble-panel"
+                  style={{ padding: '12px 14px', display: 'grid', gap: 10, overflowX: 'auto' }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 8,
+                    }}
+                  >
+                    <strong style={{ fontSize: '0.92rem' }}>
+                      {en
+                        ? 'Nonlinear Hydrological Ensemble Propagation'
+                        : '集合水文非线性传播与成员洪峰矩阵'}
+                    </strong>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      <span className={`forecast-badge ${propBadge.tone}`}>{propBadge.label}</span>
+                      <span
+                        className={`forecast-badge ${
+                          hydroEns.prob_warning_or_higher_pct >= 50 ? 'tone-warning' : 'tone-accent'
+                        }`}
+                      >
+                        P(≥{en ? 'Warning' : '预警'}):{' '}
+                        {hydroEns.prob_warning_or_higher_pct.toFixed(0)}%
+                      </span>
+                      <span
+                        className={`forecast-badge ${
+                          hydroEns.prob_danger_pct >= 30 ? 'tone-danger' : 'tone-muted'
+                        }`}
+                      >
+                        P({en ? 'Danger' : '警报'}): {hydroEns.prob_danger_pct.toFixed(0)}%
+                      </span>
+                    </div>
+                  </div>
+
+                  {(qSpan || fosSpan) && (
+                    <div
+                      className="muted forecast-mono"
+                      style={{ fontSize: '0.78rem', display: 'flex', gap: 16, flexWrap: 'wrap' }}
+                    >
+                      {qSpan && (
+                        <span>
+                          {en ? 'Peak Q (P10 / P50 / P90)' : '洪峰流量 (P10 / P50 / P90)'}:{' '}
+                          <strong>
+                            {qSpan[0].toFixed(1)} / {qSpan[1].toFixed(1)} / {qSpan[2].toFixed(1)}{' '}
+                            m³/s
+                          </strong>
+                        </span>
+                      )}
+                      {fosSpan && (
+                        <span>
+                          {en ? 'Min Slope FoS (P10 / P50 / P90)' : '最小边坡 FoS (P10 / P50 / P90)'}
+                          :{' '}
+                          <strong>
+                            {fosSpan[0].toFixed(2)} / {fosSpan[1].toFixed(2)} /{' '}
+                            {fosSpan[2].toFixed(2)}
+                          </strong>
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  <table className="forecast-table" style={{ width: '100%', fontSize: '0.78rem' }}>
+                    <thead>
+                      <tr>
+                        <th>{en ? 'Ensemble Member' : '物理成员'}</th>
+                        <th>{en ? 'Weight' : '权重'}</th>
+                        <th>{en ? 'Forecast Rain' : '预报总降水'}</th>
+                        <th>{en ? 'Peak Runoff' : '峰值产流'}</th>
+                        <th>{en ? 'Peak Q' : '洪峰流量'}</th>
+                        <th>{en ? 'Peak Sat' : '峰值饱和度'}</th>
+                        <th>{en ? 'Min FoS' : '最小 FoS'}</th>
+                        <th>{en ? 'Member Risk' : '成员风险'}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {hydroEns.members.map((m) => (
+                        <tr key={m.member_id}>
+                          <td>
+                            <strong>{formatEnsembleMemberLabel(m.member_id, en)}</strong>
+                          </td>
+                          <td className="forecast-mono">{(m.weight * 100).toFixed(0)}%</td>
+                          <td className="forecast-mono">
+                            {m.forecast_precip_total_mm.toFixed(1)} mm
+                          </td>
+                          <td className="forecast-mono">{m.peak_runoff_mm_h.toFixed(2)} mm/h</td>
+                          <td className="forecast-mono">
+                            {m.peak_discharge_m3s != null
+                              ? `${m.peak_discharge_m3s.toFixed(1)} m³/s`
+                              : '—'}
+                          </td>
+                          <td className="forecast-mono">{m.peak_soil_sat_pct.toFixed(1)}%</td>
+                          <td className="forecast-mono">
+                            {m.min_slope_fos != null ? m.min_slope_fos.toFixed(2) : '—'}
+                          </td>
+                          <td>
+                            <span
+                              className={`forecast-badge ${badgeToneForLevel(m.overall_risk_level as RiskLevel)}`}
+                            >
+                              {severityLabel(m.overall_risk_level as RiskLevel, en)} ·{' '}
+                              {Math.round(m.overall_risk_score)}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
+
           {report.disaster_chain && (
             <div
               className="forecast-kpi-card"
@@ -1307,6 +1602,11 @@ export default function ForecastDashboard({
                             string,
                           ][])
                         : []),
+                      ...(hasHydroEns
+                        ? ([
+                            ['hydro_ens', en ? 'Hydro Plume P10–P90' : '集合洪峰包络'],
+                          ] as [OverviewChartMode, string][])
+                        : []),
                       ...(hasHydro
                         ? ([['routing', en ? 'RiverLake Routing & FoS' : '汇流洪峰与 FoS']] as [
                             OverviewChartMode,
@@ -1400,6 +1700,7 @@ export default function ForecastDashboard({
                 data={overviewChart.data}
                 seriesSpecs={overviewChart.specs}
                 thresholds={overviewChart.thresholds}
+                bands={overviewChart.bands}
                 leftAxisLabel={overviewChart.leftLabel}
                 rightAxisLabel={overviewChart.rightLabel}
                 theme={theme}

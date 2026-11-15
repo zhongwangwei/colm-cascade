@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AppProvider } from '../../lib/app-state';
+import ForecastDashboard from './ForecastDashboard';
 import ForecastFlow from './ForecastFlow';
 import ForecastMapCanvas from './ForecastMapCanvas';
 import ForecastSpotDrawer from './ForecastSpotDrawer';
@@ -32,7 +33,9 @@ import {
   findOutletCell,
   formatBriefingMarkdown,
   formatCriticalIdCsv,
+  formatEnsembleMemberLabel,
   formatExposuresCsv,
+  formatHydroPropagationBadge,
   formatScheduleCountdown,
   formatSignedDelta,
   getIsoContourLevels,
@@ -42,6 +45,7 @@ import {
   windCompassInfo,
   type ForecastExposurePoint,
   type ForecastReport,
+  type HydroEnsembleSpread,
   type RegionalCellSummary,
 } from './forecast-model';
 
@@ -1156,4 +1160,148 @@ test('SSR renders ForecastMapCanvas exposure pins/banners and ForecastSpotDrawer
     }),
   );
   assert.match(drawerHtml, /data-testid="spot-chart-tab-id_curve"/);
+});
+
+test('hydro_ensemble formatters, sandbox propagation, briefing export, and SSR views work end-to-end', () => {
+  const { report } = makeSyntheticRegionalReport();
+  const hydroEnsemble: HydroEnsembleSpread = {
+    propagation_mode: 'colm_full_nonlinear',
+    member_count: 3,
+    discharge_p10_m3s: [null, 18, 22, 50, 95, 112, 84, 58, 35, 22],
+    discharge_p50_m3s: [null, 21, 29, 65, 140, 165, 120, 82, 48, 31],
+    discharge_p90_m3s: [null, 26, 36, 88, 196, 228, 164, 112, 65, 42],
+    runoff_p10_mm_h: [0.1, 0.2, 0.5, 1.4, 4.1, 3.6, 2.2, 1.1, 0.5, 0.2],
+    runoff_p50_mm_h: [0.2, 0.3, 0.8, 2.0, 6.1, 5.2, 3.4, 1.8, 0.9, 0.4],
+    runoff_p90_mm_h: [0.3, 0.4, 1.2, 3.0, 8.8, 7.6, 5.0, 2.7, 1.3, 0.6],
+    peak_discharge_quantiles_m3s: [112.0, 165.0, 228.0],
+    min_fos_quantiles: [1.05, 1.18, 1.32],
+    prob_warning_or_higher_pct: 66.7,
+    prob_danger_pct: 33.3,
+    members: [
+      {
+        member_id: 'ifs_ens_p10',
+        weight: 0.25,
+        forecast_precip_total_mm: 34.0,
+        peak_runoff_mm_h: 4.1,
+        peak_discharge_m3s: 112.0,
+        peak_soil_sat_pct: 80.5,
+        min_slope_fos: 1.32,
+        overall_risk_level: 'watch',
+        overall_risk_score: 42,
+      },
+      {
+        member_id: 'ifs_ens_p50',
+        weight: 0.5,
+        forecast_precip_total_mm: 52.4,
+        peak_runoff_mm_h: 6.1,
+        peak_discharge_m3s: 165.0,
+        peak_soil_sat_pct: 88.2,
+        min_slope_fos: 1.18,
+        overall_risk_level: 'warning',
+        overall_risk_score: 64,
+      },
+      {
+        member_id: 'ifs_ens_p90',
+        weight: 0.25,
+        forecast_precip_total_mm: 76.5,
+        peak_runoff_mm_h: 8.8,
+        peak_discharge_m3s: 228.0,
+        peak_soil_sat_pct: 94.0,
+        min_slope_fos: 1.05,
+        overall_risk_level: 'danger',
+        overall_risk_score: 86,
+      },
+    ],
+  };
+
+  assert.equal(formatEnsembleMemberLabel('ifs_ens_p90', false), 'IFS-ENS P90 上分位');
+  assert.equal(formatEnsembleMemberLabel('ifs_ens_p90', true), 'IFS-ENS P90 (Wet/High)');
+  assert.equal(formatHydroPropagationBadge('colm_full_nonlinear', false).tone, 'tone-ok');
+  assert.equal(formatHydroPropagationBadge('grid_riverlake_nonlinear', true).tone, 'tone-accent');
+
+  const ensReport: ForecastReport = {
+    ...report,
+    source_id: 'ecmwf_ifs_ens',
+    source_label: 'ECMWF IFS-ENS',
+    summary: {
+      ...report.summary,
+      ensemble_member_count: 51,
+      forecast_precip_p10_mm: 34.0,
+      forecast_precip_p50_mm: 52.4,
+      forecast_precip_p90_mm: 76.5,
+      prob_24h_ge25_pct: 72,
+      prob_24h_ge50_pct: 36,
+    },
+    hydro_ensemble: hydroEnsemble,
+  };
+
+  const mdZh = formatBriefingMarkdown(ensReport, 'CoLM-rs', false);
+  assert.match(mdZh, /集合水文非线性传播与成员离散诊断/);
+  assert.match(mdZh, /IFS-ENS P90 上分位/);
+  assert.match(mdZh, /112\.0 \/ 165\.0 \/ 228\.0 m³\/s/);
+
+  const mdEn = formatBriefingMarkdown(ensReport, 'CoLM-rs', true);
+  assert.match(mdEn, /Nonlinear Hydrological Ensemble Propagation/);
+  assert.match(mdEn, /IFS-ENS P10 \(Dry\/Low\)/);
+
+  const stressed = applyStormSandboxScenario(
+    ensReport,
+    {
+      precipMultiplier: 1.8,
+      antecedentSatOffsetPct: 0,
+      stormShiftHours: 0,
+      compareWithOriginal: true,
+    },
+    false,
+  );
+  assert.ok(stressed.hydro_ensemble);
+  assert.equal(stressed.hydro_ensemble.discharge_p10_m3s[0], null);
+  assert.ok(
+    (stressed.hydro_ensemble.discharge_p90_m3s[5] ?? 0) >
+      (ensReport.hydro_ensemble?.discharge_p90_m3s[5] ?? 0),
+  );
+  assert.ok(
+    (stressed.hydro_ensemble.peak_discharge_quantiles_m3s?.[2] ?? 0) >
+      (ensReport.hydro_ensemble?.peak_discharge_quantiles_m3s?.[2] ?? 0),
+  );
+  assert.ok(
+    stressed.hydro_ensemble.members[2].forecast_precip_total_mm >
+      ensReport.hydro_ensemble!.members[2].forecast_precip_total_mm,
+  );
+
+  const drawerHtml = renderToStaticMarkup(
+    createElement(ForecastSpotDrawer, {
+      en: false,
+      theme: 'dark',
+      report: ensReport,
+      selectedCell: null,
+      activeHourIdx: 4,
+      expanded: true,
+      onToggleExpanded: () => {},
+      onSelectCell: () => {},
+      onHourChange: () => {},
+    }),
+  );
+  assert.match(drawerHtml, /data-testid="spot-chart-tab-hydro_ens"/);
+  assert.match(drawerHtml, /集合洪峰包络/);
+
+  const dashHtml = renderToStaticMarkup(
+    createElement(ForecastDashboard, {
+      en: false,
+      theme: 'dark',
+      report: ensReport,
+      modelName: 'CoLM-rs',
+      config: DEFAULT_FORECAST_CONFIG,
+      savedRuns: [],
+      reloading: false,
+      onRerun: () => {},
+      onEditWizard: () => {},
+      onLoadRun: () => {},
+      onDeleteRun: () => {},
+      onSwitchMode: () => {},
+    }),
+  );
+  assert.match(dashHtml, /data-testid="dashboard-hydro-ensemble-panel"/);
+  assert.match(dashHtml, /IFS-ENS P90 上分位/);
+  assert.match(dashHtml, /全成员 CoLM \+ 河湖流非线性传播/);
 });

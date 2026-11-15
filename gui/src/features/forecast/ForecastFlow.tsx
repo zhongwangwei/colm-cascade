@@ -48,8 +48,10 @@ import {
   exposureCategoryMeta,
   FORECAST_SOURCES,
   formatBriefingMarkdown,
+  formatEnsembleMemberLabel,
   formatExposuresCsv,
   formatHourlyCsv,
+  formatHydroPropagationBadge,
   formatRegionalCellsCsv,
   formatRegionalGeoJson,
   formatScheduleCountdown,
@@ -1919,6 +1921,130 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                       )}
                     </div>
                   )}
+
+                  {/* Nonlinear Hydrological Ensemble Propagation */}
+                  {effectiveReport.hydro_ensemble &&
+                    (() => {
+                      const he = effectiveReport.hydro_ensemble;
+                      const propBadge = formatHydroPropagationBadge(he.propagation_mode, en);
+                      const qSpan = he.peak_discharge_quantiles_m3s;
+                      const fosSpan = he.min_fos_quantiles;
+                      return (
+                        <div
+                          className="wf-risk-summary-card wf-hydro-ens-panel"
+                          data-testid="risk-hydro-ensemble-panel"
+                        >
+                          <div className="wf-chain-head">
+                            <span className="wf-risk-section-title" style={{ marginTop: 0 }}>
+                              {en
+                                ? 'Nonlinear Hydro Ensemble Spread'
+                                : '集合水文非线性传播与洪峰离散'}
+                            </span>
+                            <span className={`badge ${propBadge.tone}`}>{propBadge.label}</span>
+                          </div>
+                          <div className="wf-hydro-ens-kpis">
+                            <div className="wf-hydro-ens-kpi">
+                              <span className="wf-hydro-ens-kpi-label">
+                                {en ? 'P(≥ Warning)' : '超预警概率 P(≥预警)'}
+                              </span>
+                              <strong className="wf-hydro-ens-kpi-val">
+                                {he.prob_warning_or_higher_pct.toFixed(0)}%
+                              </strong>
+                            </div>
+                            <div className="wf-hydro-ens-kpi">
+                              <span className="wf-hydro-ens-kpi-label">
+                                {en ? 'P(Danger)' : '高危警报概率 P(警报)'}
+                              </span>
+                              <strong className="wf-hydro-ens-kpi-val">
+                                {he.prob_danger_pct.toFixed(0)}%
+                              </strong>
+                            </div>
+                            <div className="wf-hydro-ens-kpi">
+                              <span className="wf-hydro-ens-kpi-label">
+                                {en ? 'Peak Q P10–P90' : '洪峰流量 P10–P90'}
+                              </span>
+                              <strong className="wf-hydro-ens-kpi-val">
+                                {qSpan
+                                  ? `${qSpan[0].toFixed(1)}–${qSpan[2].toFixed(1)} m³/s`
+                                  : '—'}
+                              </strong>
+                              {qSpan && (
+                                <span className="wf-hydro-ens-kpi-sub">
+                                  P50: {qSpan[1].toFixed(1)} m³/s
+                                </span>
+                              )}
+                            </div>
+                            <div className="wf-hydro-ens-kpi">
+                              <span className="wf-hydro-ens-kpi-label">
+                                {en ? 'Min FoS P10–P90' : '边坡 FoS P10–P90'}
+                              </span>
+                              <strong className="wf-hydro-ens-kpi-val">
+                                {fosSpan
+                                  ? `${fosSpan[0].toFixed(2)}–${fosSpan[2].toFixed(2)}`
+                                  : '—'}
+                              </strong>
+                              {fosSpan && (
+                                <span className="wf-hydro-ens-kpi-sub">
+                                  P50: {fosSpan[1].toFixed(2)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <table
+                            className="wf-hydro-ens-table"
+                            data-testid="risk-hydro-ensemble-members"
+                          >
+                            <thead>
+                              <tr>
+                                <th>{en ? 'Member' : '物理成员'}</th>
+                                <th>{en ? 'Rain' : '降水'}</th>
+                                <th>{en ? 'Peak R / Q' : '峰值 R / Q'}</th>
+                                <th>{en ? 'Risk' : '等级'}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {he.members.map((m) => (
+                                <tr key={m.member_id}>
+                                  <td>
+                                    <div className="wf-hydro-ens-member-name">
+                                      {formatEnsembleMemberLabel(m.member_id, en)}
+                                    </div>
+                                    <div className="wf-hydro-ens-member-w">
+                                      {Math.round(m.weight * 100)}%
+                                    </div>
+                                  </td>
+                                  <td className="forecast-mono">
+                                    {m.forecast_precip_total_mm.toFixed(1)}mm
+                                  </td>
+                                  <td className="forecast-mono">
+                                    {m.peak_discharge_m3s != null
+                                      ? `${m.peak_discharge_m3s.toFixed(1)} m³/s`
+                                      : `${m.peak_runoff_mm_h.toFixed(2)} mm/h`}
+                                  </td>
+                                  <td>
+                                    <span
+                                      className={`badge ${riskToneClass((m.overall_risk_level as RiskLevel) || 'normal')}`}
+                                    >
+                                      {severityLabel(m.overall_risk_level as RiskLevel, en)}{' '}
+                                      {Math.round(m.overall_risk_score)}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                          {!spotExpanded && (
+                            <button
+                              type="button"
+                              className="wf-hydro-ens-open-btn"
+                              onClick={() => setSpotExpanded(true)}
+                            >
+                              {en ? 'Open P10–P90 Hydro Plume Drawer ▸' : '展开底栏查看集合洪峰包络曲线 ▸'}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                   {/* Multi-Estuary Outlets Ranked List */}
                   {effectiveReport.regional?.outlets &&

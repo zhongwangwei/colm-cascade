@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type uPlot from 'uplot';
-import { ForecastLineChart, type ForecastSeriesSpec, type ThresholdLine } from './ForecastCharts';
+import {
+  ForecastLineChart,
+  type ForecastBandSpec,
+  type ForecastSeriesSpec,
+  type ThresholdLine,
+} from './ForecastCharts';
 import {
   alignBaselineSeriesToTarget,
   buildCellSpotSeries,
@@ -26,7 +31,14 @@ import {
 import { exportForecastText } from './forecast-api';
 
 export type SpotChartTab =
-  'hydro' | 'soil_fos' | 'soil_profile' | 'id_curve' | 'transect' | 'energy_snow' | 'forcing';
+  | 'hydro'
+  | 'hydro_ens'
+  | 'soil_fos'
+  | 'soil_profile'
+  | 'id_curve'
+  | 'transect'
+  | 'energy_snow'
+  | 'forcing';
 export type SpotTargetKind = 'cell' | 'outlet' | 'domain';
 
 function soilMoistureColor(satPct: number): string {
@@ -202,6 +214,13 @@ export default function ForecastSpotDrawer({
   const hasHydro = Boolean(routed.length || slopeFos.length || report.summary.hydro_coupled);
   const hasColm = Boolean(report.summary.colm_executed || colmRnof.length > 0);
   const hasEnsemble = Boolean(precipP90.length > 0 && precipP10.length > 0);
+  const hydroEns = report.hydro_ensemble ?? null;
+  const hasHydroEns = Boolean(
+    hydroEns &&
+      hydroEns.member_count >= 2 &&
+      (hydroEns.runoff_p90_mm_h.length === targetSeries.epoch_s.length ||
+        hydroEns.discharge_p90_m3s.length === targetSeries.epoch_s.length),
+  );
 
   const clampedActiveHour =
     targetSeries.time_iso.length > 0
@@ -231,12 +250,119 @@ export default function ForecastSpotDrawer({
     data: uPlot.AlignedData;
     seriesSpecs: ForecastSeriesSpec[];
     thresholds: ThresholdLine[];
+    bands?: ForecastBandSpec[];
     leftAxisLabel: string;
     rightAxisLabel?: string;
   }>(() => {
     const t = targetSeries.epoch_s;
     const runoffTotal = hasColm && colmRnof.length ? colmRnof : targetSeries.runoff_proxy_mm_h;
     const satArr = hasColm && colmSoilSat.length ? colmSoilSat : targetSeries.saturation_proxy_pct;
+
+    if (chartTab === 'hydro_ens' && hydroEns) {
+      const hasQSpread =
+        hydroEns.discharge_p90_m3s.length === t.length &&
+        hydroEns.discharge_p90_m3s.some((v) => v != null);
+      const hasRSpread =
+        hydroEns.runoff_p90_mm_h.length === t.length &&
+        hydroEns.runoff_p90_mm_h.some((v) => v != null);
+
+      if (hasQSpread) {
+        const specs: ForecastSeriesSpec[] = [
+          { label: 'Q P90 (m³/s)', stroke: '#f59e0b', dash: [4, 3], width: 1.5, scale: 'y' },
+          {
+            label: en ? 'Q P50 Median (m³/s)' : 'Q P50 中位数 (m³/s)',
+            stroke: '#fbbf24',
+            width: 2.3,
+            scale: 'y',
+          },
+          { label: 'Q P10 (m³/s)', stroke: '#94a3b8', dash: [3, 3], width: 1.3, scale: 'y' },
+        ];
+        const seriesList: (number | null)[][] = [
+          hydroEns.discharge_p90_m3s,
+          hydroEns.discharge_p50_m3s,
+          hydroEns.discharge_p10_m3s,
+        ];
+        const bands: ForecastBandSpec[] = [{ series: [1, 3], fill: 'rgba(245, 158, 11, 0.20)' }];
+        let rightAxisLabel: string | undefined;
+
+        if (hasRSpread) {
+          specs.push(
+            {
+              label: en ? 'Runoff P90 (mm/h)' : '径流 P90 (mm/h)',
+              stroke: '#10b981',
+              dash: [4, 3],
+              width: 1.4,
+              scale: 'y2',
+            },
+            {
+              label: en ? 'Runoff P50 (mm/h)' : '径流 P50 (mm/h)',
+              stroke: '#34d399',
+              width: 2.0,
+              scale: 'y2',
+            },
+            {
+              label: en ? 'Runoff P10 (mm/h)' : '径流 P10 (mm/h)',
+              stroke: '#6ee7b7',
+              dash: [3, 3],
+              width: 1.2,
+              scale: 'y2',
+            },
+          );
+          seriesList.push(
+            hydroEns.runoff_p90_mm_h,
+            hydroEns.runoff_p50_mm_h,
+            hydroEns.runoff_p10_mm_h,
+          );
+          bands.push({ series: [4, 6], fill: 'rgba(16, 185, 129, 0.14)' });
+          rightAxisLabel = 'mm/h';
+        }
+
+        return {
+          data: [t, ...seriesList] as uPlot.AlignedData,
+          seriesSpecs: specs,
+          thresholds: [],
+          bands,
+          leftAxisLabel: 'm³/s',
+          rightAxisLabel,
+        };
+      }
+
+      if (hasRSpread) {
+        return {
+          data: [
+            t,
+            hydroEns.runoff_p90_mm_h,
+            hydroEns.runoff_p50_mm_h,
+            hydroEns.runoff_p10_mm_h,
+          ] as uPlot.AlignedData,
+          seriesSpecs: [
+            {
+              label: en ? 'Runoff P90 (mm/h)' : '产流 P90 (mm/h)',
+              stroke: '#10b981',
+              dash: [4, 3],
+              width: 1.5,
+              scale: 'y',
+            },
+            {
+              label: en ? 'Runoff P50 Median (mm/h)' : '产流 P50 中位数 (mm/h)',
+              stroke: '#34d399',
+              width: 2.3,
+              scale: 'y',
+            },
+            {
+              label: en ? 'Runoff P10 (mm/h)' : '产流 P10 (mm/h)',
+              stroke: '#6ee7b7',
+              dash: [3, 3],
+              width: 1.3,
+              scale: 'y',
+            },
+          ],
+          thresholds: [],
+          bands: [{ series: [1, 3], fill: 'rgba(16, 185, 129, 0.20)' }],
+          leftAxisLabel: 'mm/h',
+        };
+      }
+    }
 
     if (chartTab === 'soil_fos') {
       const specs: ForecastSeriesSpec[] = [
@@ -360,7 +486,6 @@ export default function ForecastSpotDrawer({
           {
             label: 'P50 Median (mm/h)',
             stroke: '#0ea5e9',
-            fill: 'rgba(14,165,233,0.16)',
             width: 2.2,
           },
           { label: 'P10 (mm/h)', stroke: '#94a3b8', dash: [3, 3], width: 1.4 },
@@ -383,6 +508,7 @@ export default function ForecastSpotDrawer({
           data: [t, ...seriesList] as uPlot.AlignedData,
           seriesSpecs: specs,
           thresholds: [],
+          bands: [{ series: [1, 3], fill: 'rgba(14, 165, 233, 0.18)' }],
           leftAxisLabel: 'mm/h',
         };
       }
@@ -434,7 +560,8 @@ export default function ForecastSpotDrawer({
         width: 2,
       },
     ];
-    const seriesList: number[][] = [targetSeries.precip_mm_h, runoffTotal];
+    const seriesList: (number | null)[][] = [targetSeries.precip_mm_h, runoffTotal];
+    const bands: ForecastBandSpec[] = [];
     let rightAxisLabel: string | undefined;
 
     if (routed.length === t.length) {
@@ -454,6 +581,58 @@ export default function ForecastSpotDrawer({
         width: 1.5,
       });
       seriesList.push(colmQinfl);
+    }
+
+    if (hasHydroEns && hydroEns && (!reg || activeTargetKind !== 'cell')) {
+      if (
+        routed.length === t.length &&
+        hydroEns.discharge_p90_m3s.length === t.length &&
+        hydroEns.discharge_p90_m3s.some((v) => v != null)
+      ) {
+        const q90Idx = seriesList.length + 1;
+        specs.push({
+          label: 'Q P90 (m³/s)',
+          stroke: '#fbbf24',
+          dash: [4, 3],
+          width: 1.3,
+          scale: 'y2',
+        });
+        seriesList.push(hydroEns.discharge_p90_m3s);
+        const q10Idx = seriesList.length + 1;
+        specs.push({
+          label: 'Q P10 (m³/s)',
+          stroke: '#fde68a',
+          dash: [3, 3],
+          width: 1.2,
+          scale: 'y2',
+        });
+        seriesList.push(hydroEns.discharge_p10_m3s);
+        bands.push({ series: [q90Idx, q10Idx], fill: 'rgba(245, 158, 11, 0.16)' });
+      } else if (
+        routed.length !== t.length &&
+        hydroEns.runoff_p90_mm_h.length === t.length &&
+        hydroEns.runoff_p90_mm_h.some((v) => v != null)
+      ) {
+        const r90Idx = seriesList.length + 1;
+        specs.push({
+          label: en ? 'Runoff P90 (mm/h)' : '径流 P90 (mm/h)',
+          stroke: '#34d399',
+          dash: [4, 3],
+          width: 1.3,
+          scale: 'y',
+        });
+        seriesList.push(hydroEns.runoff_p90_mm_h);
+        const r10Idx = seriesList.length + 1;
+        specs.push({
+          label: en ? 'Runoff P10 (mm/h)' : '径流 P10 (mm/h)',
+          stroke: '#6ee7b7',
+          dash: [3, 3],
+          width: 1.2,
+          scale: 'y',
+        });
+        seriesList.push(hydroEns.runoff_p10_mm_h);
+        bands.push({ series: [r90Idx, r10Idx], fill: 'rgba(16, 185, 129, 0.16)' });
+      }
     }
 
     if (alignedBaseline && alignedBaseline.time_iso.length === t.length) {
@@ -490,6 +669,7 @@ export default function ForecastSpotDrawer({
       data: [t, ...seriesList] as uPlot.AlignedData,
       seriesSpecs: specs,
       thresholds: [],
+      bands,
       leftAxisLabel: 'mm/h',
       rightAxisLabel,
     };
@@ -499,6 +679,10 @@ export default function ForecastSpotDrawer({
     alignedBaseline,
     hasColm,
     hasEnsemble,
+    hydroEns,
+    hasHydroEns,
+    reg,
+    activeTargetKind,
     en,
     routed,
     slopeFos,
@@ -922,6 +1106,11 @@ export default function ForecastSpotDrawer({
               {(
                 [
                   ['hydro', en ? 'Hydrology & Runoff' : '水文产汇流'],
+                  ...(hasHydroEns
+                    ? ([
+                        ['hydro_ens', en ? 'Hydro Plume P10–P90' : '集合洪峰包络'],
+                      ] as [SpotChartTab, string][])
+                    : []),
                   ['soil_fos', en ? 'Soil Moisture & FoS' : '土壤水与滑坡 FoS'],
                   ['soil_profile', en ? 'Soil Profile (z–t)' : '土壤剖面热力图'],
                   ['id_curve', en ? 'Critical I–D' : '临界雨量 I–D'],
@@ -1743,6 +1932,7 @@ export default function ForecastSpotDrawer({
                   t0EpochS={report.summary.t0_epoch_s}
                   t0Label={en ? 'T0 Analysis' : 'T0 起报边界'}
                   thresholds={chartConfig.thresholds}
+                  bands={chartConfig.bands}
                   leftAxisLabel={chartConfig.leftAxisLabel}
                   rightAxisLabel={chartConfig.rightAxisLabel}
                   onHoverIndex={(idx) => {

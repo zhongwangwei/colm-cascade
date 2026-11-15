@@ -326,6 +326,47 @@ export type HydroEnsembleSpread = {
   members: HydroEnsembleMemberSummary[];
 };
 
+export function formatEnsembleMemberLabel(memberId: string, en: boolean): string {
+  switch (memberId) {
+    case 'ifs_ens_p10':
+      return en ? 'IFS-ENS P10 (Dry/Low)' : 'IFS-ENS P10 下分位';
+    case 'ifs_ens_p50':
+      return en ? 'IFS-ENS P50 (Median)' : 'IFS-ENS P50 中位';
+    case 'ifs_ens_p90':
+      return en ? 'IFS-ENS P90 (Wet/High)' : 'IFS-ENS P90 上分位';
+    case 'ecmwf_ifs_official':
+      return 'ECMWF IFS HRES';
+    case 'ecmwf_aifs025':
+      return 'ECMWF AIFS 0.25°';
+    case 'noaa_gfs':
+      return 'NOAA GFS';
+    case 'control':
+    case 'member00':
+      return en ? 'Control Member' : '控制成员 (c00)';
+    default: {
+      const m = /^member(\d+)$/i.exec(memberId);
+      if (m) return en ? `Member #${m[1]}` : `扰动成员 #${m[1]}`;
+      return memberId;
+    }
+  }
+}
+
+export function formatHydroPropagationBadge(
+  mode: string,
+  en: boolean,
+): { label: string; tone: 'tone-ok' | 'tone-accent' } {
+  if (mode === 'colm_full_nonlinear') {
+    return {
+      label: en ? 'Full CoLM + RiverLake Nonlinear' : '全成员 CoLM + 河湖流非线性传播',
+      tone: 'tone-ok',
+    };
+  }
+  return {
+    label: en ? 'Member Hydro + RiverLake Routing' : '多成员水文产流 + 河湖流非线性演进',
+    tone: 'tone-accent',
+  };
+}
+
 export type ForecastReport = {
   site_name: string;
   source_id: string;
@@ -1948,6 +1989,59 @@ export function formatBriefingMarkdown(
             `- **${sh.title}** [${severityLabel(sh.level as RiskLevel, false)} · 指数 ${sh.score.toFixed(1)}]：${sh.summary}`,
         ),
         ...dc.coupled_cascades.map((c) => `- **级联耦合**：${c}`),
+      );
+    }
+  }
+  if (report.hydro_ensemble) {
+    const he = report.hydro_ensemble;
+    const modeInfo = formatHydroPropagationBadge(he.propagation_mode, en);
+    const qQuantiles = he.peak_discharge_quantiles_m3s;
+    const fosQuantiles = he.min_fos_quantiles;
+    if (en) {
+      lines.push(
+        '',
+        '## Nonlinear Hydrological Ensemble Propagation',
+        `- **Propagation Mode**: ${modeInfo.label} (${he.member_count} members)`,
+        `- **Exceedance Probabilities**: P(≥Warning)=${he.prob_warning_or_higher_pct.toFixed(1)}%, P(Danger)=${he.prob_danger_pct.toFixed(1)}%`,
+        ...(qQuantiles
+          ? [
+              `- **Peak Discharge Quantiles (P10 / P50 / P90)**: ${qQuantiles[0].toFixed(1)} / ${qQuantiles[1].toFixed(1)} / ${qQuantiles[2].toFixed(1)} m³/s`,
+            ]
+          : []),
+        ...(fosQuantiles
+          ? [
+              `- **Min Slope FoS Quantiles (P10 / P50 / P90)**: ${fosQuantiles[0].toFixed(2)} / ${fosQuantiles[1].toFixed(2)} / ${fosQuantiles[2].toFixed(2)}`,
+            ]
+          : []),
+        ...he.members.map(
+          (m) =>
+            `- **${formatEnsembleMemberLabel(m.member_id, true)}** (${(m.weight * 100).toFixed(0)}%): rain ${m.forecast_precip_total_mm.toFixed(1)} mm, peak runoff ${m.peak_runoff_mm_h.toFixed(2)} mm/h${
+              m.peak_discharge_m3s != null ? `, peak Q ${m.peak_discharge_m3s.toFixed(1)} m³/s` : ''
+            }${m.min_slope_fos != null ? `, min FoS ${m.min_slope_fos.toFixed(2)}` : ''} · [${severityLabel(m.overall_risk_level as RiskLevel, true)} · ${Math.round(m.overall_risk_score)}/100]`,
+        ),
+      );
+    } else {
+      lines.push(
+        '',
+        '## 集合水文非线性传播与成员离散诊断',
+        `- **传播模式**：${modeInfo.label}（${he.member_count} 个物理成员）`,
+        `- **风险超限概率**：P(≥预警)=${he.prob_warning_or_higher_pct.toFixed(1)}%，P(高危警报)=${he.prob_danger_pct.toFixed(1)}%`,
+        ...(qQuantiles
+          ? [
+              `- **洪峰流量分位数 (P10 / P50 / P90)**：${qQuantiles[0].toFixed(1)} / ${qQuantiles[1].toFixed(1)} / ${qQuantiles[2].toFixed(1)} m³/s`,
+            ]
+          : []),
+        ...(fosQuantiles
+          ? [
+              `- **最小边坡 FoS 分位数 (P10 / P50 / P90)**：${fosQuantiles[0].toFixed(2)} / ${fosQuantiles[1].toFixed(2)} / ${fosQuantiles[2].toFixed(2)}`,
+            ]
+          : []),
+        ...he.members.map(
+          (m) =>
+            `- **${formatEnsembleMemberLabel(m.member_id, false)}**（权重 ${(m.weight * 100).toFixed(0)}%）：降水 ${m.forecast_precip_total_mm.toFixed(1)} mm，峰值产流 ${m.peak_runoff_mm_h.toFixed(2)} mm/h${
+              m.peak_discharge_m3s != null ? `，峰流量 ${m.peak_discharge_m3s.toFixed(1)} m³/s` : ''
+            }${m.min_slope_fos != null ? `，最小 FoS ${m.min_slope_fos.toFixed(2)}` : ''} · [${severityLabel(m.overall_risk_level as RiskLevel, false)} · 指数 ${Math.round(m.overall_risk_score)}/100]`,
+        ),
       );
     }
   }
@@ -5773,10 +5867,144 @@ export function applyStormSandboxScenario(
 
   const apiPeak = dom.api.slice(t0).reduce((mx, v) => Math.max(mx, v), 0);
 
+  let nextHydroEnsemble: HydroEnsembleSpread | null | undefined = report.hydro_ensemble;
+  if (report.hydro_ensemble) {
+    const baseHydroEns = report.hydro_ensemble;
+    const mult = clampNumber(spec.precipMultiplier, 0.25, 4.0);
+    const satOffset = clampNumber(spec.antecedentSatOffsetPct, -25, 40);
+    const shift = Math.round(clampNumber(spec.stormShiftHours, -12, 12));
+    const baseRunoffPeak = Math.max(
+      report.summary.colm_runoff_peak_mm_h ?? 0,
+      baseRunoff.slice(t0).reduce((mx, v) => Math.max(mx, v ?? 0), 0),
+    );
+    const runoffGain =
+      baseRunoffPeak > 1e-4 ? clampNumber(diag.runoffPeakMmH / baseRunoffPeak, 0.2, 6.0) : mult;
+    const baseQPeak = report.summary.routed_discharge_peak_m3s ?? 0;
+    const qGain =
+      baseQPeak > 1e-4 && diag.routedPeakM3s > 0
+        ? clampNumber(diag.routedPeakM3s / baseQPeak, 0.2, 6.0)
+        : runoffGain;
+    const fosDelta =
+      diag.minSlopeFos != null && report.summary.min_slope_fos != null
+        ? diag.minSlopeFos - report.summary.min_slope_fos
+        : 0;
+
+    const shiftScaleNullable = (
+      arr: Array<number | null>,
+      gain: number,
+      decimals: number,
+    ): Array<number | null> => {
+      if (!arr.length) return [];
+      const factor = 10 ** decimals;
+      return arr.map((_, i) => {
+        if (i < t0) return arr[i];
+        const src = i - shift;
+        if (src < t0 || src >= arr.length) return 0;
+        const v = arr[src];
+        return v == null ? null : Math.round(Math.max(0, v * gain) * factor) / factor;
+      });
+    };
+
+    const nextMembers: HydroEnsembleMemberSummary[] = baseHydroEns.members.map((m) => {
+      const nextScore = Math.round(
+        clampNumber(
+          m.overall_risk_score * clampNumber(0.55 + 0.45 * runoffGain, 0.35, 2.2),
+          0,
+          100,
+        ),
+      );
+      const nextLevel: RiskLevel =
+        nextScore >= 75
+          ? 'danger'
+          : nextScore >= 50
+            ? 'warning'
+            : nextScore >= 25
+              ? 'watch'
+              : 'normal';
+      return {
+        ...m,
+        forecast_precip_total_mm: Math.round(m.forecast_precip_total_mm * mult * 10) / 10,
+        peak_runoff_mm_h: Math.round(m.peak_runoff_mm_h * runoffGain * 1000) / 1000,
+        peak_discharge_m3s:
+          m.peak_discharge_m3s != null
+            ? Math.round(m.peak_discharge_m3s * qGain * 100) / 100
+            : null,
+        peak_soil_sat_pct:
+          Math.round(clampNumber(m.peak_soil_sat_pct + satOffset * 0.65 + (mult - 1) * 12, 0, 100) * 10) /
+          10,
+        min_slope_fos:
+          m.min_slope_fos != null
+            ? Math.round(clampNumber(m.min_slope_fos + fosDelta, 0.4, 5.0) * 100) / 100
+            : null,
+        overall_risk_score: nextScore,
+        overall_risk_level: nextLevel,
+      };
+    });
+
+    const totalW = nextMembers.reduce((acc, m) => acc + Math.max(0, m.weight), 0);
+    const probWarn =
+      totalW > 0
+        ? Math.round(
+            (nextMembers.reduce(
+              (acc, m) =>
+                acc +
+                (m.overall_risk_level === 'warning' || m.overall_risk_level === 'danger'
+                  ? Math.max(0, m.weight)
+                  : 0),
+              0,
+            ) /
+              totalW) *
+              1000,
+          ) / 10
+        : baseHydroEns.prob_warning_or_higher_pct;
+    const probDanger =
+      totalW > 0
+        ? Math.round(
+            (nextMembers.reduce(
+              (acc, m) => acc + (m.overall_risk_level === 'danger' ? Math.max(0, m.weight) : 0),
+              0,
+            ) /
+              totalW) *
+              1000,
+          ) / 10
+        : baseHydroEns.prob_danger_pct;
+
+    nextHydroEnsemble = {
+      ...baseHydroEns,
+      discharge_p10_m3s: shiftScaleNullable(baseHydroEns.discharge_p10_m3s, qGain, 2),
+      discharge_p50_m3s: shiftScaleNullable(baseHydroEns.discharge_p50_m3s, qGain, 2),
+      discharge_p90_m3s: shiftScaleNullable(baseHydroEns.discharge_p90_m3s, qGain, 2),
+      runoff_p10_mm_h: shiftScaleNullable(baseHydroEns.runoff_p10_mm_h, runoffGain, 3),
+      runoff_p50_mm_h: shiftScaleNullable(baseHydroEns.runoff_p50_mm_h, runoffGain, 3),
+      runoff_p90_mm_h: shiftScaleNullable(baseHydroEns.runoff_p90_mm_h, runoffGain, 3),
+      peak_discharge_quantiles_m3s: baseHydroEns.peak_discharge_quantiles_m3s
+        ? ([
+            Math.round(baseHydroEns.peak_discharge_quantiles_m3s[0] * qGain * 100) / 100,
+            Math.round(baseHydroEns.peak_discharge_quantiles_m3s[1] * qGain * 100) / 100,
+            Math.round(baseHydroEns.peak_discharge_quantiles_m3s[2] * qGain * 100) / 100,
+          ] as [number, number, number])
+        : null,
+      min_fos_quantiles: baseHydroEns.min_fos_quantiles
+        ? ([
+            Math.round(clampNumber(baseHydroEns.min_fos_quantiles[0] + fosDelta, 0.4, 5.0) * 100) /
+              100,
+            Math.round(clampNumber(baseHydroEns.min_fos_quantiles[1] + fosDelta, 0.4, 5.0) * 100) /
+              100,
+            Math.round(clampNumber(baseHydroEns.min_fos_quantiles[2] + fosDelta, 0.4, 5.0) * 100) /
+              100,
+          ] as [number, number, number])
+        : null,
+      prob_warning_or_higher_pct: probWarn,
+      prob_danger_pct: probDanger,
+      members: nextMembers,
+    };
+  }
+
   return {
     ...report,
     series: nextSeries,
     regional: nextRegional,
+    hydro_ensemble: nextHydroEnsemble,
     hazards: diag.hazards,
     risk_windows: diag.riskWindows,
     summary: {

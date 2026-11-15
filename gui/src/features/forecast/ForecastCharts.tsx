@@ -19,10 +19,16 @@ export type ThresholdLine = {
   scale?: string;
 };
 
+export type ForecastBandSpec = {
+  /** 1-based uPlot series indices: [upperSeriesIdx, lowerSeriesIdx] */
+  series: [number, number];
+  fill: string;
+};
+
 /**
  * Interactive uPlot wrapper for real-time forecast time series.
  * Renders a shaded transition zone prior to T0, a vertical dashed T0 line,
- * and optional hazard threshold guide lines.
+ * optional quantile bands, and optional hazard threshold guide lines.
  */
 export function ForecastLineChart({
   data,
@@ -32,6 +38,7 @@ export function ForecastLineChart({
   t0EpochS,
   t0Label = 'T0 起报边界',
   thresholds = [],
+  bands = [],
   onHoverIndex,
   rightAxisLabel,
   leftAxisLabel,
@@ -43,6 +50,7 @@ export function ForecastLineChart({
   t0EpochS?: number;
   t0Label?: string;
   thresholds?: ThresholdLine[];
+  bands?: ForecastBandSpec[];
   onHoverIndex?: (index: number | null) => void;
   leftAxisLabel?: string;
   rightAxisLabel?: string;
@@ -57,6 +65,7 @@ export function ForecastLineChart({
 
   const specKey = JSON.stringify(seriesSpecs);
   const thresholdKey = JSON.stringify(thresholds);
+  const bandKey = JSON.stringify(bands);
   const hasData = data[0].length > 0;
   const hasRightAxis = seriesSpecs.some((s) => s.scale && s.scale !== 'y');
 
@@ -66,6 +75,7 @@ export function ForecastLineChart({
 
     const specs = JSON.parse(specKey) as ForecastSeriesSpec[];
     const threshList = JSON.parse(thresholdKey) as ThresholdLine[];
+    const bandList = JSON.parse(bandKey) as ForecastBandSpec[];
     const axisStroke = theme === 'dark' ? '#b8c7d9' : '#475569';
     const gridStroke = theme === 'dark' ? 'rgba(148, 163, 184, 0.14)' : 'rgba(15, 23, 42, 0.08)';
     const transitionFill =
@@ -116,6 +126,7 @@ export function ForecastLineChart({
         tzDate: (ts) => uPlot.tzDate(new Date(ts * 1000), 'Etc/UTC'),
         scales,
         axes,
+        bands: bandList.length > 0 ? bandList : undefined,
         series: [
           {
             value: (_u, raw) => (typeof raw === 'number' ? formatModelClock(raw) : '—'),
@@ -209,6 +220,7 @@ export function ForecastLineChart({
     hasData,
     specKey,
     thresholdKey,
+    bandKey,
     theme,
     height,
     t0EpochS,

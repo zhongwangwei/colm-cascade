@@ -195,11 +195,14 @@ export async function executeForecastSimulation(
   onProgress?: (event: ForecastProgressEvent) => void,
 ): Promise<{ report: ForecastReport; persistedId?: string }> {
   const { config, model, sourceLabel, dstPath, lat, lon, bbox, gridStepDeg, polygon } = req;
-  const runColm = config.runColm !== false;
+  const runColm = true;
   const hydroCoupled = true;
   const rawPhysics = model.raw?.overlay?.physics;
   const physicsOverrides =
     rawPhysics && Object.keys(rawPhysics).length > 0 ? rawPhysics : undefined;
+  const overlayJson = model.raw?.overlay ? JSON.stringify(model.raw.overlay) : undefined;
+  const modelId = model.id?.trim() || undefined;
+  const modelRevision = model.revision > 0 ? model.revision : undefined;
 
   if (hasBackend()) {
     const unlisten = await listen<ForecastProgressEvent>('forecast://progress', (payload) => {
@@ -224,6 +227,9 @@ export async function executeForecastSimulation(
             ? config.restartPath.trim()
             : undefined,
         physicsOverrides,
+        modelId,
+        modelRevision,
+        overlayJson,
         spatialMode: config.spatialMode,
         bbox: bbox ? [...bbox] : undefined,
         polygon: polygon ? polygon.map((p) => [...p]) : undefined,
@@ -263,6 +269,9 @@ export async function executeForecastSimulation(
     initMode: config.initMode,
     restartPath: config.restartPath?.trim() || undefined,
     physicsJson: physicsOverrides ? JSON.stringify(physicsOverrides) : undefined,
+    modelId,
+    modelRevision,
+    overlayJson,
   };
 
   const startRes = await fetchForecastApi('/api/forecast/jobs', {

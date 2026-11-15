@@ -1033,6 +1033,22 @@ export const commandContract = {
       "required": false,
       "rust_type": "Option<std::collections::BTreeMap<String, String>>"
     },
+    "modelId": {
+      "required": false,
+      "rust_type": "Option<String>"
+    },
+    "modelRevision": {
+      "required": false,
+      "rust_type": "Option<u64>"
+    },
+    "overlayJson": {
+      "required": false,
+      "rust_type": "Option<String>"
+    },
+    "runtimeDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    },
     "spatialMode": {
       "required": false,
       "rust_type": "Option<String>"

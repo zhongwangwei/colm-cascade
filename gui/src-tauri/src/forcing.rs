@@ -976,6 +976,10 @@ pub async fn run_forecast_analysis(
     init_mode: Option<String>,
     restart_path: Option<String>,
     physics_overrides: Option<std::collections::BTreeMap<String, String>>,
+    model_id: Option<String>,
+    model_revision: Option<u64>,
+    overlay_json: Option<String>,
+    runtime_dir: Option<String>,
     spatial_mode: Option<String>,
     bbox: Option<Vec<f64>>,
     polygon: Option<Vec<Vec<f64>>>,
@@ -1179,6 +1183,28 @@ pub async fn run_forecast_analysis(
             args.push("--physics-json".into());
             args.push(encoded);
         }
+    }
+    if let Ok(model_root) = crate::model::root() {
+        if model_root.is_dir() {
+            args.push("--model-root".into());
+            args.push(model_root.display().to_string());
+        }
+    }
+    if let Some(mid) = model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--model-id".into());
+        args.push(mid.to_string());
+    }
+    if let Some(mrev) = model_revision.filter(|&r| r > 0) {
+        args.push("--model-revision".into());
+        args.push(mrev.to_string());
+    }
+    if let Some(ov) = overlay_json.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--overlay-json".into());
+        args.push(ov.to_string());
+    }
+    if let Some(rt) = runtime_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--runtime".into());
+        args.push(rt.to_string());
     }
 
     args.push("--hydro-coupled".into());

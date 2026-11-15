@@ -39,6 +39,12 @@ export type ForecastSeries = {
   colm_fsena_w_m2?: number[];
   colm_rnet_w_m2?: number[];
   colm_etr_mm_h?: number[];
+  colm_zwt_m?: number[];
+  colm_wdsrf_mm?: number[];
+  colm_frcsat?: number[];
+  colm_rsur_ie_mm_h?: number[];
+  colm_rsur_se_mm_h?: number[];
+  colm_snowmelt_mm_h?: number[];
   routed_discharge_m3s?: number[];
   min_slope_fos?: number[];
   precip_p10_mm_h?: number[];
@@ -105,6 +111,11 @@ export type ForecastSummary = {
   colm_landtype?: number | null;
   surface_source?: string | null;
   rawdata_path?: string | null;
+  runtime_path?: string | null;
+  model_id?: string | null;
+  model_revision?: number | null;
+  hybrid_enabled?: boolean | null;
+  applied_parameter_count?: number | null;
   colm_runoff_scheme?: number | null;
   colm_runoff_total_mm?: number;
   colm_runoff_peak_mm_h?: number;
@@ -287,6 +298,34 @@ export type RegionalSummary = {
   cells: RegionalCellSummary[];
 };
 
+export type HydroEnsembleMemberSummary = {
+  member_id: string;
+  weight: number;
+  forecast_precip_total_mm: number;
+  peak_runoff_mm_h: number;
+  peak_discharge_m3s: number | null;
+  peak_soil_sat_pct: number;
+  min_slope_fos: number | null;
+  overall_risk_level: string;
+  overall_risk_score: number;
+};
+
+export type HydroEnsembleSpread = {
+  propagation_mode: string;
+  member_count: number;
+  discharge_p10_m3s: Array<number | null>;
+  discharge_p50_m3s: Array<number | null>;
+  discharge_p90_m3s: Array<number | null>;
+  runoff_p10_mm_h: Array<number | null>;
+  runoff_p50_mm_h: Array<number | null>;
+  runoff_p90_mm_h: Array<number | null>;
+  peak_discharge_quantiles_m3s: [number, number, number] | null;
+  min_fos_quantiles: [number, number, number] | null;
+  prob_warning_or_higher_pct: number;
+  prob_danger_pct: number;
+  members: HydroEnsembleMemberSummary[];
+};
+
 export type ForecastReport = {
   site_name: string;
   source_id: string;
@@ -303,6 +342,7 @@ export type ForecastReport = {
   series: ForecastSeries;
   regional?: RegionalSummary | null;
   disaster_chain?: DisasterChainSummary | null;
+  hydro_ensemble?: HydroEnsembleSpread | null;
 };
 
 export type ForecastModelOption = {
@@ -3743,6 +3783,10 @@ export type ForecastScheduleJobSpec = {
   rawdataPath?: string;
   initMode?: InitMode;
   physicsJson?: string;
+  modelId?: string;
+  modelRevision?: number;
+  overlayJson?: string;
+  runtimePath?: string;
 };
 
 export type ForecastScheduleConfig = {
@@ -3832,7 +3876,7 @@ export function buildScheduleJobSpecFromConfig(
     sourceLabel: en ? source.nameEn : source.nameZh,
     pastDays: config.pastDays,
     forecastDays: config.forecastDays,
-    runColm: config.runColm !== false,
+    runColm: true,
     hydroCoupled: true,
     spatialMode: config.spatialMode,
     bbox: hasBbox ? [s, w, n, e] : undefined,
@@ -3847,6 +3891,9 @@ export function buildScheduleJobSpecFromConfig(
     rawdataPath: config.rawdataPath?.trim() || undefined,
     initMode: config.initMode,
     physicsJson,
+    modelId: model?.id?.trim() || undefined,
+    modelRevision: model && model.revision > 0 ? model.revision : undefined,
+    overlayJson: model?.raw?.overlay ? JSON.stringify(model.raw.overlay) : undefined,
   };
 }
 

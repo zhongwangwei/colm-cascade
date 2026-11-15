@@ -855,7 +855,6 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     '';
 
   const stageLabels = en ? STAGE_LABELS_EN : STAGE_LABELS_ZH;
-  const runColmEnabled = config.runColm !== false;
   const showTokenBtn =
     runtime === 'web' && (Boolean(webBackend?.authRequired) || Boolean(getForecastAuthToken()));
 
@@ -941,24 +940,17 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                 : '▶ 展开配置与研判'}
           </button>
 
-          <button
-            type="button"
-            className={`wf-pill-btn ${runColmEnabled ? 'is-active' : ''}`}
+          <span
+            className="wf-pill-btn is-active"
+            data-testid="forecast-physics-engine-pill"
             title={
               en
-                ? 'Toggle full CoLM-rs physics execution vs fast hydro proxy diagnostic'
-                : '切换是否执行完整纯 Rust CoLM-rs 陆面物理求解，还是只运行快速气象水文诊断'
+                ? 'Full pure-Rust CoLM-rs physics coupled with native GridRiverLakeFlow'
+                : '全流程执行纯 Rust CoLM-rs 陆面物理求解并联动原生 GridRiverLakeFlow 河湖汇流'
             }
-            onClick={() => handlePatchConfig({ runColm: !runColmEnabled })}
           >
-            {runColmEnabled
-              ? en
-                ? '⚡ CoLM-rs Physics'
-                : '⚡ 完整 CoLM-rs 求解'
-              : en
-                ? '🚀 Fast Hydro Proxy'
-                : '🚀 快速水文代理'}
-          </button>
+            {en ? '⚡ CoLM-rs Physics' : '⚡ 原生 CoLM-rs 求解'}
+          </span>
 
           {running ? (
             <Button

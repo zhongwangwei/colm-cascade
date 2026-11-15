@@ -224,16 +224,65 @@ fn member_forecast_precip_total(
         .unwrap_or(0.0)
 }
 
-fn pick_quantile_member_indices(ranked: &[usize]) -> [(&'static str, f64, usize); 3] {
-    let pick = |q: f64| -> usize {
-        let pos = ((ranked.len() - 1) as f64 * q).round() as usize;
-        ranked[pos.min(ranked.len() - 1)]
+fn pick_quantile_member_specs(
+    ranked: &[usize],
+    target_count: usize,
+) -> Vec<(&'static str, f64, usize)> {
+    let m = ranked.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    if m == 1 {
+        return vec![("ifs_ens_p50", 1.0, ranked[0])];
+    }
+    if m == 2 {
+        return vec![
+            ("ifs_ens_p10", 0.5, ranked[0]),
+            ("ifs_ens_p90", 0.5, ranked[1]),
+        ];
+    }
+    let pick_unique = |specs: &[(&'static str, f64, f64)]| -> Vec<(&'static str, f64, usize)> {
+        let mut used = vec![false; m];
+        let mut out = Vec::with_capacity(specs.len());
+        for &(id, weight, q) in specs {
+            let desired = ((m - 1) as f64 * q).round() as usize;
+            let mut chosen = desired.min(m - 1);
+            if used[chosen] {
+                // Find closest unused rank index
+                let mut best = None;
+                let mut best_dist = usize::MAX;
+                for (pos, &u) in used.iter().enumerate() {
+                    if !u {
+                        let d = pos.abs_diff(desired);
+                        if d < best_dist {
+                            best_dist = d;
+                            best = Some(pos);
+                        }
+                    }
+                }
+                if let Some(alt) = best {
+                    chosen = alt;
+                }
+            }
+            used[chosen] = true;
+            out.push((id, weight, ranked[chosen]));
+        }
+        out
     };
-    [
-        ("ifs_ens_p10", 0.25, pick(0.10)),
-        ("ifs_ens_p50", 0.50, pick(0.50)),
-        ("ifs_ens_p90", 0.25, pick(0.90)),
-    ]
+    if target_count >= 5 && m >= 5 {
+        return pick_unique(&[
+            ("ifs_ens_p10", 0.15, 0.10),
+            ("ifs_ens_p25", 0.20, 0.25),
+            ("ifs_ens_p50", 0.30, 0.50),
+            ("ifs_ens_p75", 0.20, 0.75),
+            ("ifs_ens_p90", 0.15, 0.90),
+        ]);
+    }
+    pick_unique(&[
+        ("ifs_ens_p10", 0.25, 0.10),
+        ("ifs_ens_p50", 0.50, 0.50),
+        ("ifs_ens_p90", 0.25, 0.90),
+    ])
 }
 
 fn extract_coherent_series(
@@ -505,7 +554,7 @@ fn finalize_location(
             .collect();
         ranked_totals.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let ranked_indices: Vec<usize> = ranked_totals.into_iter().map(|(mi, _)| mi).collect();
-        for (member_id, weight, mi) in pick_quantile_member_indices(&ranked_indices) {
+        for (member_id, weight, mi) in pick_quantile_member_specs(&ranked_indices, 5) {
             out.ensemble_members.push(EnsembleMemberForcing {
                 member_id: member_id.to_string(),
                 weight,
@@ -635,7 +684,7 @@ fn build_ifs_ens_grid_from_raw(
         let ranked_indices: Vec<usize> = ranked_totals.into_iter().map(|(mi, _)| mi).collect();
         let ny = spec.ny();
         let nx = spec.nx();
-        for (member_id, weight, selected_mi) in pick_quantile_member_indices(&ranked_indices) {
+        for (member_id, weight, selected_mi) in pick_quantile_member_specs(&ranked_indices, 3) {
             let mut cell_data = vec![None; ny * nx];
             for (loc, &(iy, ix, _, _)) in all_raw.iter().zip(active.iter()) {
                 let series = extract_coherent_series(loc, start, end, t0_idx, None, Some(selected_mi));
@@ -802,17 +851,23 @@ mod tests {
         assert!((hourly.prob_24h_ge25_pct.unwrap() - 40.0).abs() < 1e-6);
         assert!((hourly.prob_24h_ge50_pct.unwrap() - 20.0).abs() < 1e-6);
 
-        // Coherent quantile trajectories should track member00 (0 mm), member02 (10 mm), member04 (55 mm)
-        assert_eq!(hourly.ensemble_members.len(), 3);
+        // Coherent quantile trajectories should track all 5 sorted members (0, 4, 10, 30, 55 mm)
+        assert_eq!(hourly.ensemble_members.len(), 5);
         assert_eq!(hourly.ensemble_members[0].member_id, "ifs_ens_p10");
-        assert_eq!(hourly.ensemble_members[1].member_id, "ifs_ens_p50");
-        assert_eq!(hourly.ensemble_members[2].member_id, "ifs_ens_p90");
+        assert_eq!(hourly.ensemble_members[1].member_id, "ifs_ens_p25");
+        assert_eq!(hourly.ensemble_members[2].member_id, "ifs_ens_p50");
+        assert_eq!(hourly.ensemble_members[3].member_id, "ifs_ens_p75");
+        assert_eq!(hourly.ensemble_members[4].member_id, "ifs_ens_p90");
+        let w_sum: f64 = hourly.ensemble_members.iter().map(|m| m.weight).sum();
+        assert!((w_sum - 1.0).abs() < 1e-6);
         assert!((hourly.ensemble_members[0].hourly.temperature_2m[1].unwrap() - 6.0).abs() < 1e-6);
         assert!((hourly.ensemble_members[0].hourly.precipitation[1].unwrap() - 0.0).abs() < 1e-6);
-        assert!((hourly.ensemble_members[1].hourly.temperature_2m[1].unwrap() - 8.0).abs() < 1e-6);
-        assert!((hourly.ensemble_members[1].hourly.precipitation[1].unwrap() - 5.0).abs() < 1e-6);
-        assert!((hourly.ensemble_members[2].hourly.temperature_2m[1].unwrap() - 10.0).abs() < 1e-6);
-        assert!((hourly.ensemble_members[2].hourly.precipitation[1].unwrap() - 30.0).abs() < 1e-6);
+        assert!((hourly.ensemble_members[1].hourly.precipitation[1].unwrap() - 2.0).abs() < 1e-6);
+        assert!((hourly.ensemble_members[2].hourly.temperature_2m[1].unwrap() - 8.0).abs() < 1e-6);
+        assert!((hourly.ensemble_members[2].hourly.precipitation[1].unwrap() - 5.0).abs() < 1e-6);
+        assert!((hourly.ensemble_members[3].hourly.precipitation[1].unwrap() - 10.0).abs() < 1e-6);
+        assert!((hourly.ensemble_members[4].hourly.temperature_2m[1].unwrap() - 10.0).abs() < 1e-6);
+        assert!((hourly.ensemble_members[4].hourly.precipitation[1].unwrap() - 30.0).abs() < 1e-6);
     }
 
     #[test]

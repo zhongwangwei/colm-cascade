@@ -974,6 +974,12 @@ struct StartForecastJobRequest {
     overlay_json: Option<String>,
     #[serde(default)]
     runtime_path: Option<String>,
+    #[serde(default)]
+    precip_multiplier: Option<f64>,
+    #[serde(default)]
+    sat_offset_pct: Option<f64>,
+    #[serde(default)]
+    storm_shift_hours: Option<i32>,
 }
 
 impl From<&forecast_store::ForecastScheduleJobSpec> for StartForecastJobRequest {
@@ -1001,6 +1007,9 @@ impl From<&forecast_store::ForecastScheduleJobSpec> for StartForecastJobRequest 
             model_revision: spec.model_revision,
             overlay_json: spec.overlay_json.clone(),
             runtime_path: spec.runtime_path.clone(),
+            precip_multiplier: None,
+            sat_offset_pct: None,
+            storm_shift_hours: None,
         }
     }
 }
@@ -1243,6 +1252,15 @@ fn start_forecast_job_with_kind(
     }
     cmd.arg("--hydro-coupled")
         .arg(if req.hydro_coupled { "1" } else { "0" });
+    if let Some(mult) = req.precip_multiplier.filter(|v| v.is_finite()) {
+        cmd.arg("--precip-multiplier").arg(format!("{mult:.3}"));
+    }
+    if let Some(sat) = req.sat_offset_pct.filter(|v| v.is_finite()) {
+        cmd.arg("--sat-offset-pct").arg(format!("{sat:.2}"));
+    }
+    if let Some(shift) = req.storm_shift_hours {
+        cmd.arg("--storm-shift-hours").arg(shift.to_string());
+    }
     if let Some([s, w, n, e]) = req.bbox {
         cmd.arg("--bbox")
             .arg(format!("{s:.4},{w:.4},{n:.4},{e:.4}"));

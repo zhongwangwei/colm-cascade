@@ -1072,6 +1072,18 @@ export const commandContract = {
     "runModel": {
       "required": false,
       "rust_type": "Option<bool>"
+    },
+    "precipMultiplier": {
+      "required": false,
+      "rust_type": "Option<f64>"
+    },
+    "satOffsetPct": {
+      "required": false,
+      "rust_type": "Option<f64>"
+    },
+    "stormShiftHours": {
+      "required": false,
+      "rust_type": "Option<i32>"
     }
   },
   "import_forecast_watershed": {
@@ -1131,6 +1143,12 @@ export const commandContract = {
       "required": true,
       "rust_type": "String"
     },
+    "runsDir": {
+      "required": false,
+      "rust_type": "Option<String>"
+    }
+  },
+  "forecast_schedule_trigger": {
     "runsDir": {
       "required": false,
       "rust_type": "Option<String>"

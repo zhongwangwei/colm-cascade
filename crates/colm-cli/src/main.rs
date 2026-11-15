@@ -327,6 +327,7 @@ usage:
   colm-cli forecast-run-delete <id> [--runs-dir DIR]
   colm-cli forecast-schedule-get [--runs-dir DIR]
   colm-cli forecast-schedule-save <schedule.json|-> [--runs-dir DIR]
+  colm-cli forecast-schedule-trigger [--runs-dir DIR]
   colm-cli forecast-alerts-ack [--ids-json JSON] [--runs-dir DIR]
   colm-cli forecast-serve [--bind 127.0.0.1:8787] [--web-dir DIR] [--runs-dir DIR] [--token SECRET]
                            [--schedule-interval-min MINUTES]
@@ -1302,6 +1303,25 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 opts.get("--progress-stderr").as_deref(),
                 Some("1" | "true" | "TRUE")
             );
+            let stress_spec = colm_forecast::ForcingStressSpec {
+                precip_multiplier: opts
+                    .get("--precip-multiplier")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.2, 5.0),
+                sat_offset_pct: opts
+                    .get("--sat-offset-pct")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+                    .clamp(-25.0, 35.0),
+                storm_shift_hours: opts
+                    .get("--storm-shift-hours")
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(0)
+                    .clamp(-24, 24),
+            };
             cmd_forecast_fetch(
                 &opts.positional_at(0, "a NetCDF destination file path")?,
                 opts.get("--site").unwrap_or_else(|| "Site".to_string()),
@@ -1335,6 +1355,7 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 grid_step_deg,
                 polygon,
                 hydro_coupled,
+                stress_spec,
                 progress_stderr,
                 opts.get("--json").is_some(),
             )?;
@@ -1426,6 +1447,31 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 report,
             )?;
             let _ = forecast_store::evaluate_and_record_alert(&runs_dir, &rec.summary, &rec.report);
+            let is_scheduled_run = rec
+                .params
+                .get("trigger")
+                .and_then(|v| v.as_str())
+                .map(|t| t == "scheduled")
+                .unwrap_or(false)
+                || rec.summary.id.starts_with("job_sched_");
+            if is_scheduled_run {
+                let sched = forecast_store::load_schedule(&runs_dir);
+                let _ = forecast_store::prune_scheduled_runs(&runs_dir, sched.retention_runs);
+                let run_id_val = rec.summary.id.clone();
+                let saved_at_val = rec.summary.saved_at_iso.clone();
+                let _ = forecast_store::update_schedule_runtime(&runs_dir, |s| {
+                    s.last_status = Some("ok".to_string());
+                    s.last_error = None;
+                    s.last_run_at_iso = Some(saved_at_val.clone());
+                    s.last_run_epoch_s = Some(forecast_store::now_epoch_s());
+                    s.last_run_id = Some(run_id_val.clone());
+                    if s.enabled {
+                        let next = forecast_store::now_epoch_s() + (s.interval_min as i64) * 60;
+                        s.next_run_epoch_s = Some(next);
+                        s.next_run_at_iso = Some(forecast_store::epoch_to_iso_utc(next));
+                    }
+                });
+            }
             println!("{}", serde_json::to_string(&rec)?);
         }
         "forecast-run-delete" => {
@@ -1469,6 +1515,36 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
             let _ = forecast_store::save_schedule_user_update(&runs_dir, cfg)?;
             let state = forecast_store::get_schedule_state(&runs_dir);
             println!("{}", serde_json::to_string(&state)?);
+        }
+        "forecast-schedule-trigger" => {
+            let runs_dir = opts
+                .get("--runs-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(forecast_store::default_runs_dir);
+            let sched = forecast_store::load_schedule(&runs_dir);
+            let job_spec = sched
+                .job
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Scheduled forecast job configuration is not set yet"))?
+                .clone();
+            let job_id = format!("desktop_sched_{}", forecast_store::now_epoch_s());
+            let _ = forecast_store::update_schedule_runtime(&runs_dir, |s| {
+                s.last_status = Some("running".to_string());
+                s.last_job_id = Some(job_id.clone());
+                s.last_error = None;
+                if s.enabled {
+                    let next = forecast_store::now_epoch_s() + (s.interval_min as i64) * 60;
+                    s.next_run_epoch_s = Some(next);
+                    s.next_run_at_iso = Some(forecast_store::epoch_to_iso_utc(next));
+                }
+            });
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "jobId": job_id,
+                    "job": job_spec,
+                }))?
+            );
         }
         "forecast-alerts-ack" => {
             let runs_dir = opts
@@ -9215,9 +9291,20 @@ fn cmd_forecast_fetch(
     grid_step_deg: Option<f64>,
     polygon_opt: Option<Vec<[f64; 2]>>,
     hydro_coupled: bool,
+    stress_spec: colm_forecast::ForcingStressSpec,
     progress_stderr: bool,
     json_mode: bool,
 ) -> Result<()> {
+    let source_label = if stress_spec.is_active() && !source_label.contains("[Sandbox") {
+        format!(
+            "{source_label} [Sandbox ×{:.2}, θ₀{:+.0}%, {:+}h]",
+            stress_spec.precip_multiplier,
+            stress_spec.sat_offset_pct,
+            stress_spec.storm_shift_hours
+        )
+    } else {
+        source_label
+    };
     let model_exec_resolved = resolve_forecast_model_exec(
         model_root,
         model_id,
@@ -9267,12 +9354,13 @@ fn cmd_forecast_fetch(
                 source_id
             );
         }
-        let (grid, source_attr, history_attr) = colm_forecast::fetch_regional_for_source(
+        let (mut grid, source_attr, history_attr) = colm_forecast::fetch_regional_for_source(
             &source_id,
             &grid_spec,
             past_days,
             forecast_days,
         )?;
+        colm_forecast::apply_stress_to_regional_grid(&mut grid, past_days, stress_spec);
         emit_forecast_stage(
             progress_stderr,
             2,
@@ -9404,41 +9492,75 @@ fn cmd_forecast_fetch(
             init_mode,
         )?;
         if run_model && grid.ensemble_members.len() >= 2 && grid.spec.active_count() <= 36 {
+            let max_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(1, 4);
+            let dest_str = destination.display().to_string();
             let ens_res: Result<Vec<(String, f64, colm_forecast::ForecastReport)>> = (|| {
                 let mut member_reports = Vec::with_capacity(grid.ensemble_members.len());
-                for mem_grid in &grid.ensemble_members {
-                    let mem_case = resolved_case.join("ens_members").join(&mem_grid.member_id);
-                    let child_grid = grid.member_as_grid(mem_grid);
-                    let mem_colm = colm_forecast::run_regional_colm(
-                        &mem_case,
-                        &site_name,
-                        &child_grid,
-                        landtype,
-                        &expected_epochs,
-                        expected_t0_epoch,
-                        init_mode,
-                        physics_overrides,
-                        restart_path,
-                        sidecar_dir.as_deref(),
-                        rawdata_dir,
-                        model_exec_opts,
-                        source_attr,
-                        history_attr,
-                    )?;
-                    let mem_rep = colm_forecast::build_regional_forecast_report_with_chain(
-                        &child_grid,
-                        &site_name,
-                        &mem_grid.member_id,
-                        &mem_grid.member_id,
-                        past_days,
-                        forecast_days,
-                        &destination.display().to_string(),
-                        Some(&mem_colm),
-                        hydro_coupled,
-                        warm_channel_storage.as_deref(),
-                        init_mode,
-                    )?;
-                    member_reports.push((mem_grid.member_id.clone(), mem_grid.weight, mem_rep));
+                for chunk in grid.ensemble_members.chunks(max_workers) {
+                    let chunk_res: Vec<Result<(String, f64, colm_forecast::ForecastReport)>> =
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = chunk
+                                .iter()
+                                .map(|mem_grid| {
+                                    let child_grid = grid.member_as_grid(mem_grid);
+                                    let mem_case =
+                                        resolved_case.join("ens_members").join(&mem_grid.member_id);
+                                    let site_ref = site_name.as_str();
+                                    let dest_ref = dest_str.as_str();
+                                    let epochs_ref = expected_epochs.as_slice();
+                                    let warm_ref = warm_channel_storage.as_deref();
+                                    let sidecar_ref = sidecar_dir.as_deref();
+                                    scope.spawn(move || -> Result<(String, f64, colm_forecast::ForecastReport)> {
+                                        let mem_colm = colm_forecast::run_regional_colm(
+                                            &mem_case,
+                                            site_ref,
+                                            &child_grid,
+                                            landtype,
+                                            epochs_ref,
+                                            expected_t0_epoch,
+                                            init_mode,
+                                            physics_overrides,
+                                            restart_path,
+                                            sidecar_ref,
+                                            rawdata_dir,
+                                            model_exec_opts,
+                                            source_attr,
+                                            history_attr,
+                                        )?;
+                                        let mem_rep =
+                                            colm_forecast::build_regional_forecast_report_with_chain(
+                                                &child_grid,
+                                                site_ref,
+                                                &mem_grid.member_id,
+                                                &mem_grid.member_id,
+                                                past_days,
+                                                forecast_days,
+                                                dest_ref,
+                                                Some(&mem_colm),
+                                                hydro_coupled,
+                                                warm_ref,
+                                                init_mode,
+                                            )?;
+                                        Ok((mem_grid.member_id.clone(), mem_grid.weight, mem_rep))
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|h| match h.join() {
+                                    Ok(res) => res,
+                                    Err(_) => Err(anyhow::anyhow!(
+                                        "Regional ensemble member worker thread panicked"
+                                    )),
+                                })
+                                .collect()
+                        });
+                    for item in chunk_res {
+                        member_reports.push(item?);
+                    }
                 }
                 Ok(member_reports)
             })();
@@ -9450,6 +9572,10 @@ fn cmd_forecast_fetch(
                     ) {
                         report.hydro_ensemble = Some(spread);
                     }
+                    colm_forecast::populate_regional_cell_ensemble_metrics(
+                        &mut report,
+                        &member_reports,
+                    );
                 }
                 Err(err) => {
                     eprintln!(
@@ -9499,13 +9625,14 @@ fn cmd_forecast_fetch(
     if !json_mode {
         println!("[*] Fetching forecast source '{source_id}'...");
     }
-    let (hourly, source_attr, history_attr) = colm_forecast::fetch_hourly_for_source(
+    let (mut hourly, source_attr, history_attr) = colm_forecast::fetch_hourly_for_source(
         &source_id,
         latitude,
         longitude,
         past_days,
         forecast_days,
     )?;
+    colm_forecast::apply_stress_to_hourly(&mut hourly, past_days, stress_spec);
     emit_forecast_stage(
         progress_stderr,
         2,
@@ -9614,67 +9741,105 @@ fn cmd_forecast_fetch(
         colm_outputs.as_ref(),
     )?;
     if hydro_coupled {
-        colm_forecast::apply_point_hydro_coupling(&mut report);
+        colm_forecast::apply_point_hydro_coupling_with_soil(
+            &mut report,
+            hourly.elevation_m,
+            colm_outputs.as_ref().and_then(|c| c.soil_hydraulics.as_ref()),
+        );
     }
     if run_model && hourly.ensemble_members.len() >= 2 {
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4);
         let ens_res: Result<Vec<(String, f64, colm_forecast::ForecastReport)>> = (|| {
             let mut member_reports = Vec::with_capacity(hourly.ensemble_members.len());
-            for mem in &hourly.ensemble_members {
-                let mut mh = mem.hourly.clone();
-                mh.ensemble_members.clear();
-                let mem_case = resolved_case.join("ens_members").join(&mem.member_id);
-                std::fs::create_dir_all(&mem_case)?;
-                let mem_nc = mem_case.join("forcing.nc");
-                colm_forecast::write_point_forcing_nc_with_meta(
-                    &mh,
-                    latitude as f32,
-                    longitude as f32,
-                    &mem_nc,
-                    source_attr,
-                    history_attr,
-                )?;
-                let mem_epochs = colm_forecast::epochs_from_hourly(&mh);
-                let mem_t0_idx = mh
-                    .t0_index_hint
-                    .unwrap_or_else(|| (past_days as usize) * 24)
-                    .min(mem_epochs.len().saturating_sub(1));
-                let mem_t0_epoch = mem_epochs.get(mem_t0_idx).copied();
-                let mem_soil = colm_forecast::initial_soil_profile(&mh);
-                let mem_colm =
-                    colm_forecast::run_single_point_colm(&colm_forecast::ColmRunRequest {
-                        case_dir: &mem_case,
-                        site_name: &site_name,
-                        latitude,
-                        longitude,
-                        elevation_m: mh.elevation_m,
-                        landtype,
-                        forcing_nc: &mem_nc,
-                        expected_epochs_s: &mem_epochs,
-                        target_t0_epoch_s: mem_t0_epoch,
-                        init_mode,
-                        physics_overrides,
-                        initial_soil: Some(mem_soil),
-                        restart_path,
-                        sidecar_dir: sidecar_dir.as_deref(),
-                        rawdata_dir,
-                        model_exec: model_exec_opts,
-                    })?;
-                let mut mem_rep = colm_forecast::build_forecast_report_with_model(
-                    &mh,
-                    &site_name,
-                    &mem.member_id,
-                    &mem.member_id,
-                    latitude,
-                    longitude,
-                    past_days,
-                    forecast_days,
-                    &mem_nc.display().to_string(),
-                    Some(&mem_colm),
-                )?;
-                if hydro_coupled {
-                    colm_forecast::apply_point_hydro_coupling(&mut mem_rep);
+            for chunk in hourly.ensemble_members.chunks(max_workers) {
+                let chunk_res: Vec<Result<(String, f64, colm_forecast::ForecastReport)>> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|mem| {
+                                let site_ref = site_name.as_str();
+                                let sidecar_ref = sidecar_dir.as_deref();
+                                scope.spawn(move || -> Result<(String, f64, colm_forecast::ForecastReport)> {
+                                    let mut mh = mem.hourly.clone();
+                                    mh.ensemble_members.clear();
+                                    let mem_case =
+                                        resolved_case.join("ens_members").join(&mem.member_id);
+                                    std::fs::create_dir_all(&mem_case)?;
+                                    let mem_nc = mem_case.join("forcing.nc");
+                                    colm_forecast::write_point_forcing_nc_with_meta(
+                                        &mh,
+                                        latitude as f32,
+                                        longitude as f32,
+                                        &mem_nc,
+                                        source_attr,
+                                        history_attr,
+                                    )?;
+                                    let mem_epochs = colm_forecast::epochs_from_hourly(&mh);
+                                    let mem_t0_idx = mh
+                                        .t0_index_hint
+                                        .unwrap_or_else(|| (past_days as usize) * 24)
+                                        .min(mem_epochs.len().saturating_sub(1));
+                                    let mem_t0_epoch = mem_epochs.get(mem_t0_idx).copied();
+                                    let mem_soil = colm_forecast::initial_soil_profile(&mh);
+                                    let mem_colm = colm_forecast::run_single_point_colm(
+                                        &colm_forecast::ColmRunRequest {
+                                            case_dir: &mem_case,
+                                            site_name: site_ref,
+                                            latitude,
+                                            longitude,
+                                            elevation_m: mh.elevation_m,
+                                            landtype,
+                                            forcing_nc: &mem_nc,
+                                            expected_epochs_s: &mem_epochs,
+                                            target_t0_epoch_s: mem_t0_epoch,
+                                            init_mode,
+                                            physics_overrides,
+                                            initial_soil: Some(mem_soil),
+                                            restart_path,
+                                            sidecar_dir: sidecar_ref,
+                                            rawdata_dir,
+                                            model_exec: model_exec_opts,
+                                        },
+                                    )?;
+                                    let mut mem_rep = colm_forecast::build_forecast_report_with_model(
+                                        &mh,
+                                        site_ref,
+                                        &mem.member_id,
+                                        &mem.member_id,
+                                        latitude,
+                                        longitude,
+                                        past_days,
+                                        forecast_days,
+                                        &mem_nc.display().to_string(),
+                                        Some(&mem_colm),
+                                    )?;
+                                    if hydro_coupled {
+                                        colm_forecast::apply_point_hydro_coupling_with_soil(
+                                            &mut mem_rep,
+                                            mh.elevation_m,
+                                            mem_colm.soil_hydraulics.as_ref(),
+                                        );
+                                    }
+                                    Ok((mem.member_id.clone(), mem.weight, mem_rep))
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| match h.join() {
+                                Ok(res) => res,
+                                Err(_) => Err(anyhow::anyhow!(
+                                    "Point ensemble member worker thread panicked"
+                                )),
+                            })
+                            .collect()
+                    });
+                for item in chunk_res {
+                    member_reports.push(item?);
                 }
-                member_reports.push((mem.member_id.clone(), mem.weight, mem_rep));
             }
             Ok(member_reports)
         })();

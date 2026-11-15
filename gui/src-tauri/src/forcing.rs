@@ -986,6 +986,9 @@ pub async fn run_forecast_analysis(
     grid_step_deg: Option<f64>,
     hydro_coupled: Option<bool>,
     run_model: Option<bool>,
+    precip_multiplier: Option<f64>,
+    sat_offset_pct: Option<f64>,
+    storm_shift_hours: Option<i32>,
 ) -> Result<serde_json::Value, String> {
     let src_id = source_id.unwrap_or_else(|| "ecmwf_ifs025".to_string());
     let past = past_days.unwrap_or(5);
@@ -1209,6 +1212,18 @@ pub async fn run_forecast_analysis(
 
     args.push("--hydro-coupled".into());
     args.push(if hydro_coupled.unwrap_or(true) { "1" } else { "0" }.into());
+    if let Some(mult) = precip_multiplier.filter(|v| v.is_finite()) {
+        args.push("--precip-multiplier".into());
+        args.push(format!("{mult:.3}"));
+    }
+    if let Some(sat) = sat_offset_pct.filter(|v| v.is_finite()) {
+        args.push("--sat-offset-pct".into());
+        args.push(format!("{sat:.2}"));
+    }
+    if let Some(shift) = storm_shift_hours {
+        args.push("--storm-shift-hours".into());
+        args.push(shift.to_string());
+    }
 
     let json = crate::sidecar::capture_forecast_async(app, args)
         .await
@@ -1362,6 +1377,18 @@ pub async fn forecast_schedule_save(
     let json = res.map_err(|error| format!("保存定时起报配置失败：{error}"))?;
     serde_json::from_str(&json)
         .map_err(|error| format!("保存定时起报配置返回 JSON 解析失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn forecast_schedule_trigger(
+    runs_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mut args = vec!["forecast-schedule-trigger".to_string()];
+    push_optional_runs_dir(&mut args, runs_dir);
+    let json = crate::sidecar::capture_preparation_async(args)
+        .await
+        .map_err(|error| format!("触发定时预报失败：{error}"))?;
+    serde_json::from_str(&json).map_err(|error| format!("触发定时预报返回 JSON 解析失败：{error}"))
 }
 
 #[tauri::command]

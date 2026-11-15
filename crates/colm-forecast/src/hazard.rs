@@ -320,6 +320,25 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+fn round_q(v: f64) -> f64 {
+    if v.abs() < 10.0 {
+        round3(v)
+    } else {
+        round2(v)
+    }
+}
+
+fn fmt_q(v: f64) -> String {
+    let a = v.abs();
+    if a < 0.1 {
+        format!("{v:.3}")
+    } else if a < 10.0 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.1}")
+    }
+}
+
 fn format_utc_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2129,7 +2148,11 @@ pub fn build_forecast_report_with_model(
                 forecast_days,
                 forcing_nc_path,
             )?;
-            apply_point_hydro_coupling(&mut m_rep);
+            apply_point_hydro_coupling_with_soil(
+                &mut m_rep,
+                mh.elevation_m.or(data.elevation_m),
+                colm_outputs.and_then(|c| c.soil_hydraulics.as_ref()),
+            );
             member_reports.push((mem.member_id.clone(), mem.weight, m_rep));
         }
         build_hydro_ensemble_spread("grid_riverlake_nonlinear", &member_reports)
@@ -2273,9 +2296,9 @@ pub fn build_hydro_ensemble_spread(
             .zip(norm_weights.iter())
             .filter_map(|((_, _, r), &w)| r.series.routed_discharge_m3s.get(t).copied().map(|v| (v, w)))
             .collect();
-        discharge_p10_m3s.push(weighted_quantile(&q_samples, 0.10).map(round2));
-        discharge_p50_m3s.push(weighted_quantile(&q_samples, 0.50).map(round2));
-        discharge_p90_m3s.push(weighted_quantile(&q_samples, 0.90).map(round2));
+        discharge_p10_m3s.push(weighted_quantile(&q_samples, 0.10).map(round_q));
+        discharge_p50_m3s.push(weighted_quantile(&q_samples, 0.50).map(round_q));
+        discharge_p90_m3s.push(weighted_quantile(&q_samples, 0.90).map(round_q));
 
         let r_samples: Vec<(f64, f64)> = member_reports
             .iter()
@@ -2315,7 +2338,7 @@ pub fn build_hydro_ensemble_spread(
                 .fold(0.0_f64, f64::max);
             let peak = dom_peak.max(reg.outlet_discharge_peak_m3s);
             if reg.hydro_coupled || peak > 0.0 {
-                Some(round2(peak))
+                Some(round_q(peak))
             } else {
                 None
             }
@@ -2325,7 +2348,7 @@ pub fn build_hydro_ensemble_spread(
                 .iter()
                 .copied()
                 .fold(0.0_f64, f64::max);
-            Some(round2(r.summary.routed_discharge_peak_m3s.max(series_peak)))
+            Some(round_q(r.summary.routed_discharge_peak_m3s.max(series_peak)))
         } else {
             None
         };
@@ -2367,9 +2390,9 @@ pub fn build_hydro_ensemble_spread(
 
     let peak_discharge_quantiles_m3s = if !peak_q_samples.is_empty() {
         Some([
-            round2(weighted_quantile(&peak_q_samples, 0.10)?),
-            round2(weighted_quantile(&peak_q_samples, 0.50)?),
-            round2(weighted_quantile(&peak_q_samples, 0.90)?),
+            round_q(weighted_quantile(&peak_q_samples, 0.10)?),
+            round_q(weighted_quantile(&peak_q_samples, 0.50)?),
+            round_q(weighted_quantile(&peak_q_samples, 0.90)?),
         ])
     } else {
         None
@@ -2426,6 +2449,16 @@ fn level_from_score(score: f64) -> &'static str {
 /// Apply single-point 1-unit-catchment routing (`m^3/s`) and `FloodplainCurve` inundation
 /// using native CoLM `GridRiverLakeFlow` over a representative ~0.25° catchment element.
 pub fn apply_point_hydro_coupling(report: &mut ForecastReport) {
+    apply_point_hydro_coupling_with_soil(report, None, None);
+}
+
+/// Apply single-point `GridRiverLakeFlow` routing and coupled disaster-chain analysis
+/// using explicit DEM elevation and materialized CoLM soil/slope hydraulics when available.
+pub fn apply_point_hydro_coupling_with_soil(
+    report: &mut ForecastReport,
+    elevation_m_opt: Option<f64>,
+    soil_hydraulics: Option<&crate::model_run::MaterializedSoilHydraulics>,
+) {
     let n = report.series.epoch_s.len();
     if n == 0 {
         return;
@@ -2437,27 +2470,36 @@ pub fn apply_point_hydro_coupling(report: &mut ForecastReport) {
         report.series.runoff_proxy_mm_h.clone()
     };
 
-    let slope_deg = derive_point_surface_spec(
-        report.latitude,
-        report.longitude,
-        None,
-        None,
-        None,
-        report.summary.colm_landtype,
-    )
-    .sloperatio
-    .atan()
-    .to_degrees()
-    .clamp(0.2, 25.0);
+    let elev_m = soil_hydraulics
+        .and_then(|s| s.elevation_m)
+        .or(elevation_m_opt)
+        .unwrap_or(50.0);
+    let slope_deg = soil_hydraulics
+        .and_then(|s| s.sloperatio)
+        .map(|sr| sr.atan().to_degrees().clamp(0.2, 35.0))
+        .unwrap_or_else(|| {
+            derive_point_surface_spec(
+                report.latitude,
+                report.longitude,
+                Some(elev_m),
+                soil_hydraulics.and_then(|s| s.elvstd_m),
+                None,
+                report.summary.colm_landtype,
+            )
+            .sloperatio
+            .atan()
+            .to_degrees()
+            .clamp(0.2, 25.0)
+        });
     let rl = crate::grid_riverlake::solve_point_grid_riverlake(
         report.latitude,
-        50.0,
+        elev_m,
         slope_deg,
         &rnof_vec,
     );
     let t0 = report.summary.t0_index.min(n);
 
-    let q_series: Vec<f64> = rl.discharge_m3s.iter().map(|&v| round2(v)).collect();
+    let q_series: Vec<f64> = rl.discharge_m3s.iter().map(|&v| round_q(v)).collect();
     let fd_series: Vec<f64> = rl.flood_depth_m.iter().map(|&v| round3(v)).collect();
     let mut q_peak = 0.0_f64;
     let mut q_peak_time = None;
@@ -2483,7 +2525,7 @@ pub fn apply_point_hydro_coupling(report: &mut ForecastReport) {
     report.series.routed_discharge_m3s = q_series;
     report.series.flood_depth_m = fd_series;
     report.summary.hydro_coupled = true;
-    report.summary.routed_discharge_peak_m3s = round2(q_peak);
+    report.summary.routed_discharge_peak_m3s = round_q(q_peak);
     report.summary.routed_discharge_peak_time = q_peak_time;
 
     let init_mode_hint = report
@@ -2504,8 +2546,8 @@ pub fn apply_point_hydro_coupling(report: &mut ForecastReport) {
         &report.hazards,
         report.latitude,
         report.longitude,
-        50.0,
-        None,
+        elev_m,
+        soil_hydraulics,
         &init_mode_hint,
         q_peak,
         max_fd,
@@ -2517,13 +2559,12 @@ pub fn apply_point_hydro_coupling(report: &mut ForecastReport) {
     report.summary.min_slope_fos_time = report.summary.colm_soil_sat_peak_time.clone();
     report.disaster_chain = Some(updated_chain);
     if let Some(flood) = report.hazards.iter_mut().find(|h| h.id == "flood") {
+        let q_txt = fmt_q(q_peak);
         flood.detail_zh.push_str(&format!(
-            " CoLM GridRiverLakeFlow 单单元河湖流演算峰值流量 {:.1} m³/s，最大漫滩水深 {:.2} m（切换至区域/流域模式可启用多河系二维网格河湖流）。",
-            q_peak, max_fd
+            " CoLM GridRiverLakeFlow 单单元河湖流演算峰值流量 {q_txt} m³/s，最大漫滩水深 {max_fd:.2} m（切换至区域/流域模式可启用多河系二维网格河湖流）。",
         ));
         flood.detail_en.push_str(&format!(
-            " CoLM GridRiverLakeFlow 1-cell HLL routed peak {:.1} m3/s, max floodplain depth {:.2} m (switch to BBox/Watershed for multi-basin network routing).",
-            q_peak, max_fd
+            " CoLM GridRiverLakeFlow 1-cell HLL routed peak {q_txt} m3/s, max floodplain depth {max_fd:.2} m (switch to BBox/Watershed for multi-basin network routing).",
         ));
     }
 }
@@ -2619,11 +2660,13 @@ pub fn build_regional_forecast_report_with_chain(
     )?;
 
     let hydro_sol = if hydro_coupled {
-        Some(crate::grid_riverlake::solve_regional_grid_riverlake_with_warm(
+        let runtime_dir_opt = report.summary.runtime_path.as_deref().map(std::path::Path::new);
+        Some(crate::grid_riverlake::solve_regional_grid_riverlake_with_runtime(
             grid,
             regional_colm,
             report.summary.t0_index,
             warm_channel_storage_m3,
+            runtime_dir_opt,
         ))
     } else {
         None
@@ -2806,7 +2849,7 @@ pub fn build_regional_forecast_report_with_chain(
         ) = if let Some(ref sol) = hydro_sol {
             let slp = round2(sol.slopes_deg[flat_idx]);
             let da = round1(sol.drainage_area_km2[flat_idx]);
-            let q_pk = round2(sol.routed_discharge_peak_m3s[flat_idx]);
+            let q_pk = round_q(sol.routed_discharge_peak_m3s[flat_idx]);
             let sr_pk = round2(sol.peak_stage_ratio[flat_idx]);
             let fd_pk = round2(sol.peak_flood_depth_m[flat_idx]);
             let to_iy = sol.flow_to_iy[flat_idx];
@@ -2910,7 +2953,7 @@ pub fn build_regional_forecast_report_with_chain(
             let q_vec = sol
                 .cell_routed_discharge_m3s
                 .get(flat_idx)
-                .map(|v| v.iter().map(|&q| round2(q)).collect())
+                .map(|v| v.iter().map(|&q| round_q(q)).collect())
                 .unwrap_or_default();
             let fd_vec = sol
                 .cell_flood_depth_m
@@ -3128,6 +3171,9 @@ pub fn build_regional_forecast_report_with_chain(
             ensemble_precip_p90_mm: hourly.total_precip_quantiles_mm.map(|v| round1(v.2)),
             prob_24h_ge25_pct: hourly.prob_24h_ge25_pct.map(round1),
             prob_24h_ge50_pct: hourly.prob_24h_ge50_pct.map(round1),
+            ensemble_discharge_p10_m3s: None,
+            ensemble_discharge_p90_m3s: None,
+            prob_hydro_exceed_pct: None,
             landtype: cell_report.summary.colm_landtype,
             hazards: cell_hazards,
             cell_series: Some(RegionalCellSeries {
@@ -3234,7 +3280,7 @@ pub fn build_regional_forecast_report_with_chain(
         t0_channel_storage_m3,
         domain_peak_outflow_m3s,
     ) = if let Some(ref sol) = hydro_sol {
-        let outlet_peak_q = round2(sol.outlet_discharge_peak_m3s);
+        let outlet_peak_q = round_q(sol.outlet_discharge_peak_m3s);
         let domain_min_fos = round2(
             domain_fos_min
                 .min(slide_peak.metric),
@@ -3248,7 +3294,7 @@ pub fn build_regional_forecast_report_with_chain(
         report.series.routed_discharge_m3s = sol
             .outlet_discharge_m3s
             .iter()
-            .map(|&v| round2(v))
+            .map(|&v| round_q(v))
             .collect();
         report.series.min_slope_fos = domain_min_slope_fos
             .iter()
@@ -3277,13 +3323,14 @@ pub fn build_regional_forecast_report_with_chain(
                     flood.level = lvl.to_string();
                 }
             }
+            let q_txt = fmt_q(outlet_peak_q);
             flood.detail_zh.push_str(&format!(
-                " CoLM GridRiverLakeFlow 原生河湖流主出口 ({:.2}°N, {:.2}°E) 峰值流量 {:.1} m³/s，多流域口门 {} 个，最大漫滩淹没 {:.2} m。",
-                sol.outlet_lat, sol.outlet_lon, outlet_peak_q, sol.outlets.len(), max_inundation_depth_m
+                " CoLM GridRiverLakeFlow 原生河湖流主出口 ({:.2}°N, {:.2}°E) 峰值流量 {q_txt} m³/s，多流域口门 {} 个，最大漫滩淹没 {:.2} m。",
+                sol.outlet_lat, sol.outlet_lon, sol.outlets.len(), max_inundation_depth_m
             ));
             flood.detail_en.push_str(&format!(
-                " CoLM GridRiverLakeFlow outlet ({:.2}N, {:.2}E) peak Q {:.1} m3/s across {} outlets; max inundation {:.2} m.",
-                sol.outlet_lat, sol.outlet_lon, outlet_peak_q, sol.outlets.len(), max_inundation_depth_m
+                " CoLM GridRiverLakeFlow outlet ({:.2}N, {:.2}E) peak Q {q_txt} m3/s across {} outlets; max inundation {:.2} m.",
+                sol.outlet_lat, sol.outlet_lon, sol.outlets.len(), max_inundation_depth_m
             ));
         }
         if let Some(slide) = report.hazards.iter_mut().find(|h| h.id == "landslide") {
@@ -3337,9 +3384,9 @@ pub fn build_regional_forecast_report_with_chain(
         let total_outflow: Vec<f64> = sol
             .domain_total_outflow_m3s
             .iter()
-            .map(|&v| round2(v))
+            .map(|&v| round_q(v))
             .collect();
-        let peak_total_q = round2(
+        let peak_total_q = round_q(
             total_outflow
                 .get(t0_idx..)
                 .unwrap_or(&total_outflow)
@@ -3469,9 +3516,80 @@ pub fn build_regional_forecast_report_with_chain(
         }
         report.hydro_ensemble =
             build_hydro_ensemble_spread("grid_riverlake_nonlinear", &member_reports);
+        populate_regional_cell_ensemble_metrics(&mut report, &member_reports);
     }
 
     Ok(report)
+}
+
+/// Populate per-grid-cell ensemble discharge quantiles (`P10`/`P90`) and
+/// hydrological warning exceedance probabilities from member regional reports.
+pub fn populate_regional_cell_ensemble_metrics(
+    report: &mut ForecastReport,
+    member_reports: &[(String, f64, ForecastReport)],
+) {
+    if member_reports.len() < 2 {
+        return;
+    }
+    let Some(reg) = report.regional.as_mut() else {
+        return;
+    };
+    let raw_w_sum: f64 = member_reports
+        .iter()
+        .map(|(_, w, _)| if w.is_finite() && *w > 0.0 { *w } else { 0.0 })
+        .sum();
+    let n_mem = member_reports.len();
+    let norm_weights: Vec<f64> = member_reports
+        .iter()
+        .map(|(_, w, _)| {
+            if raw_w_sum > 0.0 && w.is_finite() && *w > 0.0 {
+                *w / raw_w_sum
+            } else {
+                1.0 / (n_mem as f64)
+            }
+        })
+        .collect();
+
+    for cell in &mut reg.cells {
+        let mut q_samples = Vec::new();
+        let mut w_exceed = 0.0_f64;
+        let mut w_cov = 0.0_f64;
+        for ((_, _, m_rep), &w) in member_reports.iter().zip(norm_weights.iter()) {
+            let Some(m_reg) = m_rep.regional.as_ref() else {
+                continue;
+            };
+            let Some(mc) = m_reg
+                .cells
+                .iter()
+                .find(|c| c.iy == cell.iy && c.ix == cell.ix)
+            else {
+                continue;
+            };
+            w_cov += w;
+            let qv = if reg.hydro_coupled || mc.routed_discharge_peak_m3s > 0.0 {
+                mc.routed_discharge_peak_m3s
+            } else {
+                mc.colm_runoff_peak_mm_h
+            };
+            if qv.is_finite() {
+                q_samples.push((qv, w));
+            }
+            if risk_rank(&mc.overall_level) >= 2
+                || mc.flood_score >= 45.0
+                || mc.peak_flood_depth_m >= 0.05
+            {
+                w_exceed += w;
+            }
+        }
+        if !q_samples.is_empty() {
+            cell.ensemble_discharge_p10_m3s = weighted_quantile(&q_samples, 0.10).map(round_q);
+            cell.ensemble_discharge_p90_m3s = weighted_quantile(&q_samples, 0.90).map(round_q);
+        }
+        if w_cov > 0.0 {
+            cell.prob_hydro_exceed_pct =
+                Some(round1((w_exceed / w_cov * 100.0).clamp(0.0, 100.0)));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4537,5 +4655,11 @@ mod tests {
             reg_spread.prob_warning_or_higher_pct >= 25.0,
             "extreme 28mm/h storm member must raise warning+ exceedance >= 25%"
         );
+        let reg_cell = &reg_rep.regional.as_ref().unwrap().cells[0];
+        assert!(
+            reg_cell.ensemble_discharge_p90_m3s.unwrap() > reg_cell.ensemble_discharge_p10_m3s.unwrap(),
+            "cell-level ensemble P90 discharge must exceed P10"
+        );
+        assert!(reg_cell.prob_hydro_exceed_pct.unwrap() >= 25.0);
     }
 }

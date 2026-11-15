@@ -193,6 +193,7 @@ pub fn run() {
             forecast_run_delete,
             forecast_schedule_get,
             forecast_schedule_save,
+            forecast_schedule_trigger,
             forecast_alerts_ack,
             forecast_exposures_get,
             forecast_exposures_save,

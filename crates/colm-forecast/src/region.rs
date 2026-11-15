@@ -715,6 +715,26 @@ impl RegionalHourlyGrid {
     }
 }
 
+/// Apply `ForcingStressSpec` consistently to every active grid cell and coherent
+/// regional ensemble member grid before CoLM-rs NetCDF output & model execution.
+pub fn apply_stress_to_regional_grid(
+    grid: &mut RegionalHourlyGrid,
+    past_days: u32,
+    spec: crate::client::ForcingStressSpec,
+) {
+    if !spec.is_active() {
+        return;
+    }
+    for cell in grid.cell_data.iter_mut().flatten() {
+        crate::client::apply_stress_to_hourly(cell, past_days, spec);
+    }
+    for mem in &mut grid.ensemble_members {
+        for cell in mem.cell_data.iter_mut().flatten() {
+            crate::client::apply_stress_to_hourly(cell, past_days, spec);
+        }
+    }
+}
+
 const MAX_ZIP_ENTRIES: usize = 128;
 const MAX_ZIP_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
@@ -939,6 +959,12 @@ pub struct RegionalCellSummary {
     pub prob_24h_ge25_pct: Option<f64>,
     #[serde(default)]
     pub prob_24h_ge50_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ensemble_discharge_p10_m3s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ensemble_discharge_p90_m3s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prob_hydro_exceed_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landtype: Option<i32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

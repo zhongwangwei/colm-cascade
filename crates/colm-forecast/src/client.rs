@@ -94,6 +94,134 @@ pub struct EnsembleMemberForcing {
     pub hourly: HourlyData,
 }
 
+/// Perturbation parameters applied to meteorological forcing before CoLM-rs
+/// NetCDF rendering & simulation ("What-If Stress Sandbox -> Exact Physics Run").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ForcingStressSpec {
+    pub precip_multiplier: f64,
+    pub sat_offset_pct: f64,
+    pub storm_shift_hours: i32,
+}
+
+impl Default for ForcingStressSpec {
+    fn default() -> Self {
+        Self {
+            precip_multiplier: 1.0,
+            sat_offset_pct: 0.0,
+            storm_shift_hours: 0,
+        }
+    }
+}
+
+impl ForcingStressSpec {
+    pub fn is_active(self) -> bool {
+        (self.precip_multiplier - 1.0).abs() > 1e-4
+            || self.sat_offset_pct.abs() > 1e-4
+            || self.storm_shift_hours != 0
+    }
+}
+
+fn shift_post_t0_opt_series(values: &mut [Option<f64>], t0: usize, n: usize, shift_h: i32) {
+    if shift_h == 0 || t0 >= n || values.len() < n {
+        return;
+    }
+    let orig = values.to_owned();
+    for (idx, item) in values.iter_mut().enumerate().take(n).skip(t0) {
+        let src = (idx as isize) - (shift_h as isize);
+        *item = if src >= (t0 as isize) && (src as usize) < n {
+            orig[src as usize]
+        } else {
+            Some(0.0)
+        };
+    }
+}
+
+/// Perturb single-point (and embedded coherent ensemble members') hourly forcing
+/// cleanly in place before CoLM-rs NetCDF generation and `GridRiverLakeFlow` execution.
+pub fn apply_stress_to_hourly(data: &mut HourlyData, past_days: u32, spec: ForcingStressSpec) {
+    if !spec.is_active() || data.time.is_empty() {
+        return;
+    }
+    let mult = spec.precip_multiplier.clamp(0.2, 5.0);
+    let sat_off = spec.sat_offset_pct.clamp(-25.0, 35.0);
+    let shift = spec.storm_shift_hours.clamp(-24, 24);
+    let n = data.time.len();
+    let t0 = data
+        .t0_index_hint
+        .unwrap_or_else(|| (past_days as usize) * 24)
+        .min(n.saturating_sub(1));
+
+    // 1. Pre-T0 spin-up wetness perturbation: scale antecedent rain and add/remove a gentle
+    // pre-storm soaking pulse when antecedent rainfall alone is sparse.
+    if sat_off.abs() > 1e-4 && t0 > 0 {
+        let pre_scale = (1.0 + sat_off / 25.0).clamp(0.15, 2.8);
+        let mut pre_sum = 0.0_f64;
+        for v in data.precipitation.iter_mut().take(t0) {
+            if let Some(val) = v.as_mut() {
+                *val = (*val * pre_scale).max(0.0);
+                pre_sum += *val;
+            }
+        }
+        if sat_off > 0.0 && pre_sum < 5.0 {
+            let start_w = t0.saturating_sub(14);
+            let end_w = t0.saturating_sub(2).max(start_w + 1).min(t0);
+            let pulse_h = ((end_w - start_w) as f64).max(1.0);
+            let add_rate = (sat_off * 0.8) / pulse_h;
+            for idx in start_w..end_w {
+                if let Some(slot) = data.precipitation.get_mut(idx) {
+                    *slot = Some(slot.unwrap_or(0.0) + add_rate);
+                }
+            }
+        }
+        // Shift NWP surface/root initial soil wetness consistently so step-0 profile tracks sat_off
+        let dtheta = sat_off * 0.0022;
+        for sm_vec in [
+            &mut data.soil_moisture_0_to_7cm,
+            &mut data.soil_moisture_7_to_28cm,
+            &mut data.soil_moisture_28_to_100cm,
+        ] {
+            for slot in sm_vec.iter_mut() {
+                if let Some(v) = slot.as_mut() {
+                    *v = (*v + dtheta).clamp(0.04, 0.48);
+                }
+            }
+        }
+    }
+
+    // 2. Post-T0 storm timing shift
+    if shift != 0 {
+        shift_post_t0_opt_series(&mut data.precipitation, t0, n, shift);
+        shift_post_t0_opt_series(&mut data.precip_p10, t0, n, shift);
+        shift_post_t0_opt_series(&mut data.precip_p50, t0, n, shift);
+        shift_post_t0_opt_series(&mut data.precip_p90, t0, n, shift);
+    }
+
+    // 3. Post-T0 precipitation intensity multiplier
+    if (mult - 1.0).abs() > 1e-4 {
+        for vec_opt in [
+            &mut data.precipitation,
+            &mut data.precip_p10,
+            &mut data.precip_p50,
+            &mut data.precip_p90,
+        ] {
+            for v in vec_opt.iter_mut().skip(t0) {
+                if let Some(val) = v.as_mut() {
+                    *val = (*val * mult).max(0.0);
+                }
+            }
+        }
+        if let Some((p10, p50, p90)) = data.total_precip_quantiles_mm.as_mut() {
+            *p10 *= mult;
+            *p50 *= mult;
+            *p90 *= mult;
+        }
+    }
+
+    for mem in &mut data.ensemble_members {
+        apply_stress_to_hourly(&mut mem.hourly, past_days, spec);
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ApiResponse {
     #[serde(default)]
@@ -437,5 +565,32 @@ mod tests {
         assert!(req.starts_with("POST /alert "));
         assert!(req.to_ascii_lowercase().contains("application/json"));
         assert!(req.contains("al_1"));
+    }
+
+    #[test]
+    fn stress_spec_perturbs_post_t0_precip_timing_and_pre_t0_soil_moisture() {
+        let mut h = HourlyData {
+            time: (0..48).map(|i| format!("2026-11-12T{:02}:00", i % 24)).collect(),
+            precipitation: (0..48).map(|i| Some(if i == 30 { 10.0 } else { 0.0 })).collect(),
+            soil_moisture_0_to_7cm: vec![Some(0.22); 48],
+            t0_index_hint: Some(24),
+            ..Default::default()
+        };
+        apply_stress_to_hourly(
+            &mut h,
+            1,
+            ForcingStressSpec {
+                precip_multiplier: 1.5,
+                sat_offset_pct: 15.0,
+                storm_shift_hours: 3,
+            },
+        );
+        // Storm at idx 30 shifts to idx 33 and multiplies by 1.5 -> 15.0 mm/h
+        assert!((h.precipitation[30].unwrap() - 0.0).abs() < 1e-6);
+        assert!((h.precipitation[33].unwrap() - 15.0).abs() < 1e-6);
+        // Pre-T0 soaking pulse adds positive rain before idx 24 and boosts soil moisture
+        let pre_rain: f64 = h.precipitation[..24].iter().filter_map(|&v| v).sum();
+        assert!(pre_rain > 10.0);
+        assert!(h.soil_moisture_0_to_7cm[0].unwrap() > 0.24);
     }
 }

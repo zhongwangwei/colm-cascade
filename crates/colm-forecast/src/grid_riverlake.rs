@@ -1452,14 +1452,33 @@ pub fn try_solve_regional_with_unitcatchment_file(
 /// antecedent warm-restarted channel storage hydration (`m^3`) at `T0`.
 ///
 /// Prefers an external official `DEF_UnitCatchment_file` when discovered via
-/// `resolve_unitcatchment_file`, and otherwise derives a Priority-Flood D8 network.
+/// `resolve_unitcatchment_file(None)`, and otherwise derives a Priority-Flood D8 network.
 pub fn solve_regional_grid_riverlake_with_warm(
     grid: &RegionalHourlyGrid,
     regional_colm: Option<&RegionalColmOutputs>,
     t0_index: usize,
     warm_channel_storage_m3: Option<&[f64]>,
 ) -> RegionalRiverLakeSolution {
-    if let Some(uc_path) = resolve_unitcatchment_file(None) {
+    solve_regional_grid_riverlake_with_runtime(
+        grid,
+        regional_colm,
+        t0_index,
+        warm_channel_storage_m3,
+        None,
+    )
+}
+
+/// Runtime-aware variant of `solve_regional_grid_riverlake_with_warm` that checks
+/// `runtime_dir` (when configured) for an official `DEF_UnitCatchment_file`
+/// before falling back to automated Priority-Flood D8 conditioning.
+pub fn solve_regional_grid_riverlake_with_runtime(
+    grid: &RegionalHourlyGrid,
+    regional_colm: Option<&RegionalColmOutputs>,
+    t0_index: usize,
+    warm_channel_storage_m3: Option<&[f64]>,
+    runtime_dir: Option<&Path>,
+) -> RegionalRiverLakeSolution {
+    if let Some(uc_path) = resolve_unitcatchment_file(runtime_dir) {
         if let Ok(Some(solution)) = try_solve_regional_with_unitcatchment_file(
             &uc_path,
             grid,

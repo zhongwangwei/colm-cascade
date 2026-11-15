@@ -24,8 +24,9 @@ pub use cds_era5::{
     load_cds_api_config_at, CdsApiConfig,
 };
 pub use client::{
-    fetch_open_meteo_ifs, fetch_open_meteo_ifs_grid, parse_open_meteo_response,
-    post_alert_webhook_json, vector_mean_wind_dir_deg, EnsembleMemberForcing, HourlyData,
+    apply_stress_to_hourly, fetch_open_meteo_ifs, fetch_open_meteo_ifs_grid,
+    parse_open_meteo_response, post_alert_webhook_json, vector_mean_wind_dir_deg,
+    EnsembleMemberForcing, ForcingStressSpec, HourlyData,
 };
 pub use ecmwf_open_data::{
     fetch_ecmwf_aifs_025, fetch_ecmwf_aifs_025_grid, fetch_ecmwf_open_data_ifs,
@@ -34,16 +35,17 @@ pub use ecmwf_open_data::{
 pub use ensemble::{fetch_multi_model_ensemble, fetch_multi_model_ensemble_grid};
 pub use grid_riverlake::{
     load_official_unitcatchment_network, resolve_unitcatchment_file, solve_point_grid_riverlake,
-    solve_regional_grid_riverlake, solve_regional_grid_riverlake_with_warm,
-    solve_regional_hydro_coupling, solve_regional_hydro_coupling_with_warm,
-    try_solve_regional_with_unitcatchment_file, PointRiverLakeOutput, RegionalHydroSolution,
-    RegionalRiverLakeSolution, RiverOutletSummary,
+    solve_regional_grid_riverlake, solve_regional_grid_riverlake_with_runtime,
+    solve_regional_grid_riverlake_with_warm, solve_regional_hydro_coupling,
+    solve_regional_hydro_coupling_with_warm, try_solve_regional_with_unitcatchment_file,
+    PointRiverLakeOutput, RegionalHydroSolution, RegionalRiverLakeSolution, RiverOutletSummary,
 };
 pub use hazard::{
-    apply_point_hydro_coupling, build_forecast_report, build_forecast_report_with_model,
-    build_hydro_ensemble_spread, build_regional_forecast_report,
-    build_regional_forecast_report_with_chain, build_regional_forecast_report_with_options,
-    compute_infinite_slope_fos, DisasterChainSummary, ForecastReport, ForecastSeries,
+    apply_point_hydro_coupling, apply_point_hydro_coupling_with_soil, build_forecast_report,
+    build_forecast_report_with_model, build_hydro_ensemble_spread,
+    build_regional_forecast_report, build_regional_forecast_report_with_chain,
+    build_regional_forecast_report_with_options, compute_infinite_slope_fos,
+    populate_regional_cell_ensemble_metrics, DisasterChainSummary, ForecastReport, ForecastSeries,
     ForecastSummary, HazardAssessment, HydroEnsembleMemberSummary, HydroEnsembleSpread, RiskWindow,
     SubHazardAssessment,
 };
@@ -71,8 +73,8 @@ pub use pipeline::{
 };
 pub use radiation::{calculate_forcing_step, ForcingStep};
 pub use region::{
-    decimate_polygon_lat_lon, extract_zip_boundary_files, find_primary_boundary_file,
-    parse_geojson_polygon_lat_lon, point_in_polygon, BoundingBox, RegionalCellSeries,
-    RegionalCellSummary, RegionalEnsembleMemberGrid, RegionalGridSpec, RegionalHourlyGrid,
-    RegionalSummary, SpatialDomainKind,
+    apply_stress_to_regional_grid, decimate_polygon_lat_lon, extract_zip_boundary_files,
+    find_primary_boundary_file, parse_geojson_polygon_lat_lon, point_in_polygon, BoundingBox,
+    RegionalCellSeries, RegionalCellSummary, RegionalEnsembleMemberGrid, RegionalGridSpec,
+    RegionalHourlyGrid, RegionalSummary, SpatialDomainKind,
 };

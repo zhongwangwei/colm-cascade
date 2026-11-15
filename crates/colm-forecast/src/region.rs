@@ -574,135 +574,132 @@ fn domain_mean_cells(
     if weighted.is_empty() {
         bail!("Cannot compute domain mean from empty active grid");
     }
-        let template = weighted[0].0;
-        let n_t = template.time.len();
-        let mut out = HourlyData {
-            time: template.time.clone(),
-            elevation_m: None,
-            ensemble_member_count: weighted
-                .iter()
-                .filter_map(|(h, _)| h.ensemble_member_count)
-                .max(),
-            t0_index_hint: template.t0_index_hint,
-            ..Default::default()
-        };
+    let template = weighted[0].0;
+    let n_t = template.time.len();
+    let mut out = HourlyData {
+        time: template.time.clone(),
+        elevation_m: None,
+        ensemble_member_count: weighted
+            .iter()
+            .filter_map(|(h, _)| h.ensemble_member_count)
+            .max(),
+        t0_index_hint: template.t0_index_hint,
+        ..Default::default()
+    };
 
-        let mut elev_num = 0.0;
-        let mut elev_den = 0.0;
-        for &(h, w) in &weighted {
-            if let Some(el) = h.elevation_m.filter(|v| v.is_finite()) {
-                elev_num += w * el;
-                elev_den += w;
-            }
+    let mut elev_num = 0.0;
+    let mut elev_den = 0.0;
+    for &(h, w) in &weighted {
+        if let Some(el) = h.elevation_m.filter(|v| v.is_finite()) {
+            elev_num += w * el;
+            elev_den += w;
         }
-        if elev_den > 0.0 {
-            out.elevation_m = Some(elev_num / elev_den);
-        }
+    }
+    if elev_den > 0.0 {
+        out.elevation_m = Some(elev_num / elev_den);
+    }
 
-        for t in 0..n_t {
-            out.temperature_2m
-                .push(mean_opt_slice(&weighted, |h| &h.temperature_2m, t));
-            out.dew_point_2m
-                .push(mean_opt_slice(&weighted, |h| &h.dew_point_2m, t));
-            out.surface_pressure
-                .push(mean_opt_slice(&weighted, |h| &h.surface_pressure, t));
-            out.precipitation
-                .push(mean_opt_slice(&weighted, |h| &h.precipitation, t));
-            out.wind_speed_10m
-                .push(mean_opt_slice(&weighted, |h| &h.wind_speed_10m, t));
-            let dir_samples: Vec<(f64, f64, f64)> = weighted
-                .iter()
-                .filter_map(|&(h, w)| {
-                    let dir = h.wind_direction_10m.get(t).copied().flatten()?;
-                    let spd = h.wind_speed_10m.get(t).copied().flatten().unwrap_or(2.0);
-                    Some((spd, dir, w))
-                })
-                .collect();
-            out.wind_direction_10m
-                .push(crate::client::vector_mean_wind_dir_deg(&dir_samples));
-            out.shortwave_radiation
-                .push(mean_opt_slice(&weighted, |h| &h.shortwave_radiation, t));
-            out.cloud_cover
-                .push(mean_opt_slice(&weighted, |h| &h.cloud_cover, t));
-            out.longwave_radiation
-                .push(mean_opt_slice(&weighted, |h| &h.longwave_radiation, t));
-            out.soil_temperature_0_to_7cm.push(mean_opt_slice(
+    for t in 0..n_t {
+        out.temperature_2m
+            .push(mean_opt_slice(&weighted, |h| &h.temperature_2m, t));
+        out.dew_point_2m
+            .push(mean_opt_slice(&weighted, |h| &h.dew_point_2m, t));
+        out.surface_pressure
+            .push(mean_opt_slice(&weighted, |h| &h.surface_pressure, t));
+        out.precipitation
+            .push(mean_opt_slice(&weighted, |h| &h.precipitation, t));
+        out.wind_speed_10m
+            .push(mean_opt_slice(&weighted, |h| &h.wind_speed_10m, t));
+        let dir_samples: Vec<(f64, f64, f64)> = weighted
+            .iter()
+            .filter_map(|&(h, w)| {
+                let dir = h.wind_direction_10m.get(t).copied().flatten()?;
+                let spd = h.wind_speed_10m.get(t).copied().flatten().unwrap_or(2.0);
+                Some((spd, dir, w))
+            })
+            .collect();
+        out.wind_direction_10m
+            .push(crate::client::vector_mean_wind_dir_deg(&dir_samples));
+        out.shortwave_radiation
+            .push(mean_opt_slice(&weighted, |h| &h.shortwave_radiation, t));
+        out.cloud_cover
+            .push(mean_opt_slice(&weighted, |h| &h.cloud_cover, t));
+        out.longwave_radiation
+            .push(mean_opt_slice(&weighted, |h| &h.longwave_radiation, t));
+        out.soil_temperature_0_to_7cm.push(mean_opt_slice(
+            &weighted,
+            |h| &h.soil_temperature_0_to_7cm,
+            t,
+        ));
+        out.soil_temperature_7_to_28cm.push(mean_opt_slice(
+            &weighted,
+            |h| &h.soil_temperature_7_to_28cm,
+            t,
+        ));
+        out.soil_temperature_28_to_100cm.push(mean_opt_slice(
+            &weighted,
+            |h| &h.soil_temperature_28_to_100cm,
+            t,
+        ));
+        out.soil_temperature_100_to_289cm.push(mean_opt_slice(
+            &weighted,
+            |h| &h.soil_temperature_100_to_289cm,
+            t,
+        ));
+        out.soil_moisture_0_to_7cm.push(mean_opt_slice(
+            &weighted,
+            |h| &h.soil_moisture_0_to_7cm,
+            t,
+        ));
+        out.soil_moisture_7_to_28cm.push(mean_opt_slice(
+            &weighted,
+            |h| &h.soil_moisture_7_to_28cm,
+            t,
+        ));
+        out.soil_moisture_28_to_100cm.push(mean_opt_slice(
+            &weighted,
+            |h| &h.soil_moisture_28_to_100cm,
+            t,
+        ));
+        out.soil_moisture_100_to_289cm.push(mean_opt_slice(
+            &weighted,
+            |h| &h.soil_moisture_100_to_289cm,
+            t,
+        ));
+        out.snow_depth
+            .push(mean_opt_slice(&weighted, |h| &h.snow_depth, t));
+        if out.ensemble_member_count.is_some() {
+            out.precip_p10
+                .push(mean_opt_slice(&weighted, |h| &h.precip_p10, t));
+            out.precip_p50
+                .push(mean_opt_slice(&weighted, |h| &h.precip_p50, t));
+            out.precip_p90
+                .push(mean_opt_slice(&weighted, |h| &h.precip_p90, t));
+            out.temp_p10
+                .push(mean_opt_slice(&weighted, |h| &h.temp_p10, t));
+            out.temp_p90
+                .push(mean_opt_slice(&weighted, |h| &h.temp_p90, t));
+            out.precip_prob_ge3_pct
+                .push(mean_opt_slice(&weighted, |h| &h.precip_prob_ge3_pct, t));
+            out.precip_prob_ge10_pct.push(mean_opt_slice(
                 &weighted,
-                |h| &h.soil_temperature_0_to_7cm,
+                |h| &h.precip_prob_ge10_pct,
                 t,
             ));
-            out.soil_temperature_7_to_28cm.push(mean_opt_slice(
-                &weighted,
-                |h| &h.soil_temperature_7_to_28cm,
-                t,
-            ));
-            out.soil_temperature_28_to_100cm.push(mean_opt_slice(
-                &weighted,
-                |h| &h.soil_temperature_28_to_100cm,
-                t,
-            ));
-            out.soil_temperature_100_to_289cm.push(mean_opt_slice(
-                &weighted,
-                |h| &h.soil_temperature_100_to_289cm,
-                t,
-            ));
-            out.soil_moisture_0_to_7cm.push(mean_opt_slice(
-                &weighted,
-                |h| &h.soil_moisture_0_to_7cm,
-                t,
-            ));
-            out.soil_moisture_7_to_28cm.push(mean_opt_slice(
-                &weighted,
-                |h| &h.soil_moisture_7_to_28cm,
-                t,
-            ));
-            out.soil_moisture_28_to_100cm.push(mean_opt_slice(
-                &weighted,
-                |h| &h.soil_moisture_28_to_100cm,
-                t,
-            ));
-            out.soil_moisture_100_to_289cm.push(mean_opt_slice(
-                &weighted,
-                |h| &h.soil_moisture_100_to_289cm,
-                t,
-            ));
-            out.snow_depth
-                .push(mean_opt_slice(&weighted, |h| &h.snow_depth, t));
-            if out.ensemble_member_count.is_some() {
-                out.precip_p10
-                    .push(mean_opt_slice(&weighted, |h| &h.precip_p10, t));
-                out.precip_p50
-                    .push(mean_opt_slice(&weighted, |h| &h.precip_p50, t));
-                out.precip_p90
-                    .push(mean_opt_slice(&weighted, |h| &h.precip_p90, t));
-                out.temp_p10
-                    .push(mean_opt_slice(&weighted, |h| &h.temp_p10, t));
-                out.temp_p90
-                    .push(mean_opt_slice(&weighted, |h| &h.temp_p90, t));
-                out.precip_prob_ge3_pct.push(mean_opt_slice(
-                    &weighted,
-                    |h| &h.precip_prob_ge3_pct,
-                    t,
-                ));
-                out.precip_prob_ge10_pct.push(mean_opt_slice(
-                    &weighted,
-                    |h| &h.precip_prob_ge10_pct,
-                    t,
-                ));
-            }
         }
+    }
 
-        if let (Some(q10), Some(q50), Some(q90)) = (
-            mean_opt_scalar(&weighted, |h| h.total_precip_quantiles_mm.map(|v| v.0)),
-            mean_opt_scalar(&weighted, |h| h.total_precip_quantiles_mm.map(|v| v.1)),
-            mean_opt_scalar(&weighted, |h| h.total_precip_quantiles_mm.map(|v| v.2)),
-        ) {
-            out.total_precip_quantiles_mm = Some((q10, q50, q90));
-        }
-        out.prob_24h_ge25_pct = mean_opt_scalar(&weighted, |h| h.prob_24h_ge25_pct);
-        out.prob_24h_ge50_pct = mean_opt_scalar(&weighted, |h| h.prob_24h_ge50_pct);
+    if let (Some(q10), Some(q50), Some(q90)) = (
+        mean_opt_scalar(&weighted, |h| h.total_precip_quantiles_mm.map(|v| v.0)),
+        mean_opt_scalar(&weighted, |h| h.total_precip_quantiles_mm.map(|v| v.1)),
+        mean_opt_scalar(&weighted, |h| h.total_precip_quantiles_mm.map(|v| v.2)),
+    ) {
+        out.total_precip_quantiles_mm = Some((q10, q50, q90));
+    }
+    out.prob_24h_ge25_pct = mean_opt_scalar(&weighted, |h| h.prob_24h_ge25_pct);
+    out.prob_24h_ge50_pct = mean_opt_scalar(&weighted, |h| h.prob_24h_ge50_pct);
 
-        Ok(out)
+    Ok(out)
 }
 
 impl RegionalHourlyGrid {

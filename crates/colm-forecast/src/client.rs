@@ -519,9 +519,8 @@ mod tests {
                     Ok(n) => {
                         accumulated.extend_from_slice(&chunk[..n]);
                         if expected_total.is_none() {
-                            if let Some(hdr_end) = accumulated
-                                .windows(4)
-                                .position(|w| w == b"\r\n\r\n")
+                            if let Some(hdr_end) =
+                                accumulated.windows(4).position(|w| w == b"\r\n\r\n")
                             {
                                 let hdr = String::from_utf8_lossy(&accumulated[..hdr_end]);
                                 let content_len = hdr
@@ -570,8 +569,12 @@ mod tests {
     #[test]
     fn stress_spec_perturbs_post_t0_precip_timing_and_pre_t0_soil_moisture() {
         let mut h = HourlyData {
-            time: (0..48).map(|i| format!("2026-11-12T{:02}:00", i % 24)).collect(),
-            precipitation: (0..48).map(|i| Some(if i == 30 { 10.0 } else { 0.0 })).collect(),
+            time: (0..48)
+                .map(|i| format!("2026-11-12T{:02}:00", i % 24))
+                .collect(),
+            precipitation: (0..48)
+                .map(|i| Some(if i == 30 { 10.0 } else { 0.0 }))
+                .collect(),
             soil_moisture_0_to_7cm: vec![Some(0.22); 48],
             t0_index_hint: Some(24),
             ..Default::default()

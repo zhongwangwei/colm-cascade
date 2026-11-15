@@ -3425,7 +3425,6 @@
   border-color: rgba(56, 189, 248, 0.65);
 }
 
-
 .wf-sandbox-exact-box {
   margin-top: 8px;
   padding-top: 8px;
@@ -3485,7 +3484,10 @@
   font-size: 0.7rem;
   font-weight: 600;
   cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    color 0.15s ease,
+    background 0.15s ease;
 }
 
 .wf-verify-var-btn:hover {

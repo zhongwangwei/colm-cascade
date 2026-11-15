@@ -604,7 +604,8 @@ mod tests {
 
     #[test]
     fn test_write_point_forcing_nc_uses_vector_wind_when_direction_present() {
-        let dir = std::env::temp_dir().join(format!("colm_forecast_nc_vecw_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("colm_forecast_nc_vecw_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let nc_path = dir.join("test_vector_wind.nc");
         let data = HourlyData {

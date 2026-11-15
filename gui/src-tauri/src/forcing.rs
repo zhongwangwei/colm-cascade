@@ -1220,17 +1220,32 @@ pub async fn run_forecast_analysis(
         args.push("--model-revision".into());
         args.push(mrev.to_string());
     }
-    if let Some(ov) = overlay_json.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ov) = overlay_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.push("--overlay-json".into());
         args.push(ov.to_string());
     }
-    if let Some(rt) = runtime_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(rt) = runtime_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.push("--runtime".into());
         args.push(rt.to_string());
     }
 
     args.push("--hydro-coupled".into());
-    args.push(if hydro_coupled.unwrap_or(true) { "1" } else { "0" }.into());
+    args.push(
+        if hydro_coupled.unwrap_or(true) {
+            "1"
+        } else {
+            "0"
+        }
+        .into(),
+    );
     if let Some(mult) = precip_multiplier.filter(|v| v.is_finite()) {
         args.push("--precip-multiplier".into());
         args.push(format!("{mult:.3}"));
@@ -1359,9 +1374,7 @@ fn push_optional_runs_dir(args: &mut Vec<String>, runs_dir: Option<String>) {
 }
 
 #[tauri::command]
-pub async fn forecast_schedule_get(
-    runs_dir: Option<String>,
-) -> Result<serde_json::Value, String> {
+pub async fn forecast_schedule_get(runs_dir: Option<String>) -> Result<serde_json::Value, String> {
     let mut args = vec!["forecast-schedule-get".to_string()];
     push_optional_runs_dir(&mut args, runs_dir);
     let json = crate::sidecar::capture_preparation_async(args)

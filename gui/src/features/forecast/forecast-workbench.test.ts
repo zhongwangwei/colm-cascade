@@ -1319,7 +1319,6 @@ test('hydro_ensemble formatters, sandbox propagation, briefing export, and SSR v
   assert.match(dashHtml, /全成员 CoLM \+ 河湖流非线性传播/);
 });
 
-
 test('discharge adaptive precision, 5-member ensemble labels, spatial ensemble layers, and gauge verification', () => {
   assert.equal(formatDischargeM3s(0), '0');
   assert.equal(formatDischargeM3s(0.03), '0.030');
@@ -1369,11 +1368,17 @@ test('discharge adaptive precision, 5-member ensemble labels, spatial ensemble l
   const obsPoints = parseObservationCsv(demoCsv);
   assert.equal(obsPoints.length, report.series.time_iso.length);
 
-  const ver = computeHydroVerification(report.series.time_iso, report.series.epoch_s, simQ, obsPoints, {
-    p10: simQ.map((v) => v * 0.8),
-    p50: simQ,
-    p90: simQ.map((v) => v * 1.25),
-  });
+  const ver = computeHydroVerification(
+    report.series.time_iso,
+    report.series.epoch_s,
+    simQ,
+    obsPoints,
+    {
+      p10: simQ.map((v) => v * 0.8),
+      p50: simQ,
+      p90: simQ.map((v) => v * 1.25),
+    },
+  );
   assert.equal(ver.matchedCount, report.series.time_iso.length);
   assert.ok((ver.nse ?? 0) > 0.8, `expected NSE > 0.8, got ${ver.nse}`);
   assert.ok((ver.kge ?? 0) > 0.8, `expected KGE > 0.8, got ${ver.kge}`);

@@ -629,20 +629,20 @@ fn route_api(
                 "OK",
                 cors,
                 &json!({
-                    "ok": true,
-                    "runtime": "web",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "authRequired": state.token.is_some(),
-                    "runsDir": state.runs_dir.display().to_string(),
-                    "hasWebDir": state.web_dir.is_some(),
-                    "activeJobs": state.active_job_count(),
-                    "scheduleEnabled": sched_state.schedule.enabled,
-                    "nextRunAtIso": sched_state.schedule.next_run_at_iso,
-                    "lastScheduledRunId": sched_state.schedule.last_run_id,
-                    "unreadAlertCount": sched_state.unread_alert_count,
-        "rawdataAvailable": colm_forecast::resolve_rawdata_dir(None).is_some(),
-        "rawdataDir": colm_forecast::resolve_rawdata_dir(None).map(|p| p.display().to_string()),
-                }),
+                            "ok": true,
+                            "runtime": "web",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "authRequired": state.token.is_some(),
+                            "runsDir": state.runs_dir.display().to_string(),
+                            "hasWebDir": state.web_dir.is_some(),
+                            "activeJobs": state.active_job_count(),
+                            "scheduleEnabled": sched_state.schedule.enabled,
+                            "nextRunAtIso": sched_state.schedule.next_run_at_iso,
+                            "lastScheduledRunId": sched_state.schedule.last_run_id,
+                            "unreadAlertCount": sched_state.unread_alert_count,
+                "rawdataAvailable": colm_forecast::resolve_rawdata_dir(None).is_some(),
+                "rawdataDir": colm_forecast::resolve_rawdata_dir(None).map(|p| p.display().to_string()),
+                        }),
             );
         }
         ("GET", "/api/forecast/models") => {
@@ -1271,7 +1271,12 @@ fn start_forecast_job_with_kind(
         if state.model_root.is_dir() {
             cmd.arg("--model-root").arg(&state.model_root);
         }
-        if let Some(mid) = req.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(mid) = req
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             cmd.arg("--model-id").arg(mid);
         }
         if let Some(mrev) = req.model_revision.filter(|&r| r > 0) {

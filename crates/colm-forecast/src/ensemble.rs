@@ -164,10 +164,8 @@ pub fn fetch_multi_model_ensemble_grid(
         );
     }
 
-    let active_refs: Vec<(&str, f64, &RegionalHourlyGrid)> = active_grids
-        .iter()
-        .map(|(id, w, g)| (*id, *w, g))
-        .collect();
+    let active_refs: Vec<(&str, f64, &RegionalHourlyGrid)> =
+        active_grids.iter().map(|(id, w, g)| (*id, *w, g)).collect();
     assemble_multi_model_ensemble_grid(spec, &active_refs, past_days)
 }
 
@@ -521,10 +519,7 @@ pub(crate) fn blend_hourly_members_with_past(
             })
             .collect::<Vec<Option<f64>>>()
     };
-    let total_weight: f64 = members
-        .iter()
-        .map(|(_, w, _)| (*w).max(0.0))
-        .sum();
+    let total_weight: f64 = members.iter().map(|(_, w, _)| (*w).max(0.0)).sum();
     let ensemble_members: Vec<EnsembleMemberForcing> = members
         .iter()
         .enumerate()
@@ -548,14 +543,38 @@ pub(crate) fn blend_hourly_members_with_past(
                     wind_direction_10m: slice_field(&data.wind_direction_10m, tmap, false),
                     shortwave_radiation: slice_field(&data.shortwave_radiation, tmap, true),
                     cloud_cover: slice_field(&data.cloud_cover, tmap, true),
-                    soil_temperature_0_to_7cm: slice_field(&data.soil_temperature_0_to_7cm, tmap, false),
-                    soil_temperature_7_to_28cm: slice_field(&data.soil_temperature_7_to_28cm, tmap, false),
-                    soil_temperature_28_to_100cm: slice_field(&data.soil_temperature_28_to_100cm, tmap, false),
-                    soil_temperature_100_to_289cm: slice_field(&data.soil_temperature_100_to_289cm, tmap, false),
+                    soil_temperature_0_to_7cm: slice_field(
+                        &data.soil_temperature_0_to_7cm,
+                        tmap,
+                        false,
+                    ),
+                    soil_temperature_7_to_28cm: slice_field(
+                        &data.soil_temperature_7_to_28cm,
+                        tmap,
+                        false,
+                    ),
+                    soil_temperature_28_to_100cm: slice_field(
+                        &data.soil_temperature_28_to_100cm,
+                        tmap,
+                        false,
+                    ),
+                    soil_temperature_100_to_289cm: slice_field(
+                        &data.soil_temperature_100_to_289cm,
+                        tmap,
+                        false,
+                    ),
                     soil_moisture_0_to_7cm: slice_field(&data.soil_moisture_0_to_7cm, tmap, true),
                     soil_moisture_7_to_28cm: slice_field(&data.soil_moisture_7_to_28cm, tmap, true),
-                    soil_moisture_28_to_100cm: slice_field(&data.soil_moisture_28_to_100cm, tmap, true),
-                    soil_moisture_100_to_289cm: slice_field(&data.soil_moisture_100_to_289cm, tmap, true),
+                    soil_moisture_28_to_100cm: slice_field(
+                        &data.soil_moisture_28_to_100cm,
+                        tmap,
+                        true,
+                    ),
+                    soil_moisture_100_to_289cm: slice_field(
+                        &data.soil_moisture_100_to_289cm,
+                        tmap,
+                        true,
+                    ),
                     snow_depth: slice_field(&data.snow_depth, tmap, true),
                     longwave_radiation: slice_field(&data.longwave_radiation, tmap, true),
                     elevation_m: data.elevation_m,
@@ -793,12 +812,18 @@ mod tests {
         .unwrap();
         let assembled = assemble_multi_model_ensemble_grid(
             &spec,
-            &[("ecmwf_ifs_official", 0.45, &g_ifs), ("noaa_gfs", 0.25, &g_gfs)],
+            &[
+                ("ecmwf_ifs_official", 0.45, &g_ifs),
+                ("noaa_gfs", 0.25, &g_gfs),
+            ],
             0,
         )
         .unwrap();
         assert_eq!(assembled.ensemble_members.len(), 2);
-        assert_eq!(assembled.ensemble_members[0].member_id, "ecmwf_ifs_official");
+        assert_eq!(
+            assembled.ensemble_members[0].member_id,
+            "ecmwf_ifs_official"
+        );
         assert_eq!(assembled.ensemble_members[1].member_id, "noaa_gfs");
         let ifs_c0 = assembled.ensemble_members[0].cell_data[0].as_ref().unwrap();
         let ifs_c1 = assembled.ensemble_members[0].cell_data[1].as_ref().unwrap();

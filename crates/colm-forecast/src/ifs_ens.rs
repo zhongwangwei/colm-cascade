@@ -352,8 +352,11 @@ fn extract_coherent_series(
             .push(member_or_mean_at(&loc.soil_t7_28, member_idx, t));
         out.soil_temperature_28_to_100cm
             .push(member_or_mean_at(&loc.soil_t28_100, member_idx, t));
-        out.soil_temperature_100_to_289cm
-            .push(member_or_mean_at(&loc.soil_t100_289, member_idx, t));
+        out.soil_temperature_100_to_289cm.push(member_or_mean_at(
+            &loc.soil_t100_289,
+            member_idx,
+            t,
+        ));
         out.soil_moisture_0_to_7cm
             .push(member_or_mean_at(&loc.soil_m0_7, member_idx, t));
         out.soil_moisture_7_to_28cm
@@ -687,7 +690,8 @@ fn build_ifs_ens_grid_from_raw(
         for (member_id, weight, selected_mi) in pick_quantile_member_specs(&ranked_indices, 3) {
             let mut cell_data = vec![None; ny * nx];
             for (loc, &(iy, ix, _, _)) in all_raw.iter().zip(active.iter()) {
-                let series = extract_coherent_series(loc, start, end, t0_idx, None, Some(selected_mi));
+                let series =
+                    extract_coherent_series(loc, start, end, t0_idx, None, Some(selected_mi));
                 cell_data[iy * nx + ix] = Some(series);
             }
             grid.ensemble_members.push(RegionalEnsembleMemberGrid {

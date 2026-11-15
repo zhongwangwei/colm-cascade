@@ -132,17 +132,12 @@ function findSavedObservationForStation(
   allowCoordFallback: boolean,
 ): ForecastObservationRecord | null {
   const candidateKeys = new Set(
-    VERIFY_VARIABLE_OPTIONS.map((v) =>
-      buildObservationStationKey(siteName, lat, lon, v.id),
-    ),
+    VERIFY_VARIABLE_OPTIONS.map((v) => buildObservationStationKey(siteName, lat, lon, v.id)),
   );
   const byKey = savedObservations.find((o) => candidateKeys.has(o.stationKey));
   if (byKey) return byKey;
   if (!allowCoordFallback) return null;
-  return (
-    savedObservations.find((o) => Math.hypot(o.lat - lat, o.lon - lon) <= 0.05) ??
-    null
-  );
+  return savedObservations.find((o) => Math.hypot(o.lat - lat, o.lon - lon) <= 0.05) ?? null;
 }
 
 const EMPTY_SAVED_OBSERVATIONS: ForecastObservationRecord[] = [];
@@ -175,8 +170,8 @@ export default function ForecastSpotDrawer({
   onVerificationChange,
 }: ForecastSpotDrawerProps) {
   const [hoveredIdPoint, setHoveredIdPoint] = useState<CriticalIdPoint | null>(null);
-  const [chartTab, setChartTab] = useState<SpotChartTab>(() =>
-    initialChartTab ?? (transectProfile ? 'transect' : 'hydro'),
+  const [chartTab, setChartTab] = useState<SpotChartTab>(
+    () => initialChartTab ?? (transectProfile ? 'transect' : 'hydro'),
   );
   const [targetMode, setTargetMode] = useState<SpotTargetKind>(selectedCell ? 'cell' : 'domain');
   const [soilHeatmapMode, setSoilHeatmapMode] = useState<'moisture' | 'temp'>('moisture');
@@ -289,16 +284,14 @@ export default function ForecastSpotDrawer({
   const hydroEns = report.hydro_ensemble ?? null;
   const hasHydroEns = Boolean(
     hydroEns &&
-      hydroEns.member_count >= 2 &&
-      (hydroEns.runoff_p90_mm_h.length === targetSeries.epoch_s.length ||
-        hydroEns.discharge_p90_m3s.length === targetSeries.epoch_s.length),
+    hydroEns.member_count >= 2 &&
+    (hydroEns.runoff_p90_mm_h.length === targetSeries.epoch_s.length ||
+      hydroEns.discharge_p90_m3s.length === targetSeries.epoch_s.length),
   );
 
   const targetStationName = useMemo(
     () =>
-      targetCell
-        ? `${report.site_name}_cell_${targetCell.iy}_${targetCell.ix}`
-        : report.site_name,
+      targetCell ? `${report.site_name}_cell_${targetCell.iy}_${targetCell.ix}` : report.site_name,
     [report.site_name, targetCell],
   );
   const targetStationLat = targetCell?.lat ?? report.latitude;
@@ -363,8 +356,8 @@ export default function ForecastSpotDrawer({
   );
   const isCurrentObsSaved = Boolean(
     savedCurrentObs &&
-      obsCsvText.trim().length > 0 &&
-      savedCurrentObs.csvText.trim() === obsCsvText.trim(),
+    obsCsvText.trim().length > 0 &&
+    savedCurrentObs.csvText.trim() === obsCsvText.trim(),
   );
 
   const simVerifySeries = useMemo<(number | null)[]>(
@@ -1412,9 +1405,10 @@ export default function ForecastSpotDrawer({
                 [
                   ['hydro', en ? 'Hydrology & Runoff' : '水文产汇流'],
                   ...(hasHydroEns
-                    ? ([
-                        ['hydro_ens', en ? 'Hydro Plume P10–P90' : '集合洪峰包络'],
-                      ] as [SpotChartTab, string][])
+                    ? ([['hydro_ens', en ? 'Hydro Plume P10–P90' : '集合洪峰包络']] as [
+                        SpotChartTab,
+                        string,
+                      ][])
                     : []),
                   ...(targetSeries.epoch_s.length > 0
                     ? ([['verify', en ? 'Station Verify' : '实测水文检验']] as [

@@ -436,12 +436,7 @@ fn assemble_river_systems(next: &[i32]) -> (Vec<Vec<usize>>, Vec<usize>, usize, 
     (upstream, river_system, system_of_mouth.len(), systems)
 }
 
-fn build_one_to_one_routing(
-    x: &[i32],
-    y: &[i32],
-    nlon: usize,
-    area: &[f64],
-) -> RunoffRouting {
+fn build_one_to_one_routing(x: &[i32], y: &[i32], nlon: usize, area: &[f64]) -> RunoffRouting {
     let n = x.len();
     let grids: Vec<i64> = (0..n)
         .map(|u| (i64::from(y[u]) - 1) * nlon as i64 + i64::from(x[u]))
@@ -474,20 +469,50 @@ const GLOBAL_OUTLET_BOXES: &[(f64, f64, f64, f64, &str)] = &[
     (21.4, 22.2, 111.5, 112.6, "Moyangjiang Estuary (漠阳江口)"),
     (20.8, 21.6, 110.1, 111.4, "Jianjiang Estuary (鉴江口)"),
     (20.1, 20.95, 109.6, 110.6, "Leizhou Coast (雷州湾岸)"),
-    (22.4, 23.1, 114.3, 116.1, "Eastern Guangdong Coast (粤东海岸)"),
+    (
+        22.4,
+        23.1,
+        114.3,
+        116.1,
+        "Eastern Guangdong Coast (粤东海岸)",
+    ),
     (25.7, 26.4, 119.3, 120.1, "Minjiang Estuary (闽江口)"),
-    (29.8, 30.8, 120.5, 122.2, "Qiantang / Hangzhou Bay (钱塘江口)"),
+    (
+        29.8,
+        30.8,
+        120.5,
+        122.2,
+        "Qiantang / Hangzhou Bay (钱塘江口)",
+    ),
     (30.8, 32.1, 121.0, 122.4, "Yangtze River Estuary (长江口)"),
-    (33.6, 34.8, 119.4, 120.8, "Huaihe / Subei Coast (淮河入海水道)"),
+    (
+        33.6,
+        34.8,
+        119.4,
+        120.8,
+        "Huaihe / Subei Coast (淮河入海水道)",
+    ),
     (37.3, 38.3, 118.4, 119.7, "Yellow River Delta (黄河口)"),
     (38.6, 39.4, 117.4, 118.2, "Haihe Estuary (海河口)"),
     (40.5, 41.2, 121.5, 122.4, "Liaohe Estuary (辽河口)"),
-    (52.2, 53.6, 140.4, 141.8, "Amur / Heilongjiang Estuary (黑龙江口)"),
+    (
+        52.2,
+        53.6,
+        140.4,
+        141.8,
+        "Amur / Heilongjiang Estuary (黑龙江口)",
+    ),
     // Southeast, South & West Asia
     (20.0, 21.1, 106.0, 107.0, "Red River Delta (红河口)"),
     (9.2, 10.6, 105.6, 107.0, "Mekong Delta (湄公河口)"),
     (15.5, 16.9, 94.5, 96.8, "Irrawaddy Delta (伊洛瓦底江口)"),
-    (21.4, 23.2, 88.8, 91.8, "Ganges-Brahmaputra Delta (恒河—布拉马普特拉河口)"),
+    (
+        21.4,
+        23.2,
+        88.8,
+        91.8,
+        "Ganges-Brahmaputra Delta (恒河—布拉马普特拉河口)",
+    ),
     (23.6, 24.9, 67.2, 68.5, "Indus Delta (印度河口)"),
     (29.7, 30.6, 48.0, 49.0, "Shatt al-Arab Estuary (阿拉伯河口)"),
     // Africa
@@ -508,15 +533,51 @@ const GLOBAL_OUTLET_BOXES: &[(f64, f64, f64, f64, &str)] = &[
     (70.8, 72.5, 81.5, 84.5, "Yenisei Estuary (叶尼塞河口)"),
     (71.8, 73.9, 123.0, 129.5, "Lena Delta (勒拿河口)"),
     // Americas & Oceania
-    (28.8, 29.7, -90.0, -88.8, "Mississippi River Delta (密西西比河口)"),
-    (47.2, 49.3, -69.5, -66.0, "St. Lawrence Estuary (圣劳伦斯河口)"),
-    (46.0, 46.5, -124.2, -123.5, "Columbia River Estuary (哥伦比亚河口)"),
+    (
+        28.8,
+        29.7,
+        -90.0,
+        -88.8,
+        "Mississippi River Delta (密西西比河口)",
+    ),
+    (
+        47.2,
+        49.3,
+        -69.5,
+        -66.0,
+        "St. Lawrence Estuary (圣劳伦斯河口)",
+    ),
+    (
+        46.0,
+        46.5,
+        -124.2,
+        -123.5,
+        "Columbia River Estuary (哥伦比亚河口)",
+    ),
     (68.4, 69.6, -137.0, -133.5, "Mackenzie Delta (马更些河口)"),
     (8.4, 9.9, -62.2, -60.5, "Orinoco Delta (奥里诺科河口)"),
     (-1.6, 1.2, -51.2, -48.2, "Amazon River Estuary (亚马孙河口)"),
-    (-36.0, -34.0, -58.5, -55.0, "Rio de la Plata Estuary (拉普拉塔河口)"),
-    (-10.7, -10.2, -36.6, -36.1, "Sao Francisco Estuary (圣弗朗西斯科河口)"),
-    (-35.8, -35.2, 138.6, 139.2, "Murray-Darling Mouth (墨累—达令河口)"),
+    (
+        -36.0,
+        -34.0,
+        -58.5,
+        -55.0,
+        "Rio de la Plata Estuary (拉普拉塔河口)",
+    ),
+    (
+        -10.7,
+        -10.2,
+        -36.6,
+        -36.1,
+        "Sao Francisco Estuary (圣弗朗西斯科河口)",
+    ),
+    (
+        -35.8,
+        -35.2,
+        138.6,
+        139.2,
+        "Murray-Darling Mouth (墨累—达令河口)",
+    ),
 ];
 
 fn classify_outlet_basin_name(lat: f64, lon: f64, rank: usize) -> String {
@@ -563,14 +624,17 @@ pub fn solve_point_grid_riverlake_with_warm(
     warm_channel_storage_m3: Option<f64>,
 ) -> PointRiverLakeOutput {
     let n = runoff_mm_h.len();
-    let cell_area_m2 =
-        625.0_f64 * 1_000_000.0 * latitude.to_radians().cos().abs().max(0.2);
+    let cell_area_m2 = 625.0_f64 * 1_000_000.0 * latitude.to_radians().cos().abs().max(0.2);
     let cell_area_km2 = cell_area_m2 / 1_000_000.0;
     let rivlen_m = cell_area_m2.sqrt().max(MIN_POINT_REACH_LEN_M);
     let (rivwth_m, rivhgt_m, rivman) = channel_dimensions(cell_area_km2, slope_deg);
-    let bed_slope = slope_deg.clamp(0.05, 30.0).to_radians().tan().clamp(2.0e-4, 0.05);
-    let bankfull_q = ((1.0 / rivman) * rivwth_m * rivhgt_m.powf(5.0 / 3.0) * bed_slope.sqrt())
-        .max(1.0);
+    let bed_slope = slope_deg
+        .clamp(0.05, 30.0)
+        .to_radians()
+        .tan()
+        .clamp(2.0e-4, 0.05);
+    let bankfull_q =
+        ((1.0 / rivman) * rivwth_m * rivhgt_m.powf(5.0 / 3.0) * bed_slope.sqrt()).max(1.0);
 
     if n == 0 {
         return PointRiverLakeOutput {
@@ -867,8 +931,7 @@ fn step_and_summarize_regional_river_model(
         if seq_next[u] >= 0 {
             spin_acc_m3s[seq_next[u] as usize] += spin_total;
         }
-        let eq_vol =
-            (spin_total * network.rivlen[u] / 1.6).clamp(0.0, network.rivstomax[u] * 0.85);
+        let eq_vol = (spin_total * network.rivlen[u] / 1.6).clamp(0.0, network.rivstomax[u] * 0.85);
         let init_vol = if eval_start == 0 {
             warm_channel_storage_m3
                 .and_then(|arr| arr.get(active_flat[u]).copied())
@@ -1628,10 +1691,7 @@ pub fn solve_regional_grid_riverlake_with_runtime(
     });
 
     // Normalize cell areas so active cell areas match `grid.spec.active_area_km2()`
-    let raw_total_m2: f64 = active_flat
-        .iter()
-        .map(|&idx| dx_m[idx / nx] * dy_m)
-        .sum();
+    let raw_total_m2: f64 = active_flat.iter().map(|&idx| dx_m[idx / nx] * dy_m).sum();
     let target_active_m2 = grid.spec.active_area_km2() * 1_000_000.0;
     let area_scale = if raw_total_m2 > 0.0 && target_active_m2 > 0.0 {
         target_active_m2 / raw_total_m2
@@ -1673,7 +1733,8 @@ pub fn solve_regional_grid_riverlake_with_runtime(
             .map(|(_, d)| d)
             .unwrap_or_else(|| uc_area_m2[u].sqrt())
             .max(MIN_REACH_LEN_M);
-        let (w_bf, h_bf, man) = channel_dimensions(drainage_area_km2[flat_idx], slopes_deg[flat_idx]);
+        let (w_bf, h_bf, man) =
+            channel_dimensions(drainage_area_km2[flat_idx], slopes_deg[flat_idx]);
         rivlen[u] = len_m;
         rivwth[u] = w_bf;
         rivhgt[u] = h_bf;
@@ -2006,7 +2067,9 @@ mod tests {
         let rivlen = vec![15_000.0_f64; nseq];
         let rivman = vec![0.032_f64; nseq];
         let rivwth = vec![65.0_f64; nseq];
-        let rivstomax: Vec<f64> = (0..nseq).map(|i| rivlen[i] * rivwth[i] * rivhgt[i]).collect();
+        let rivstomax: Vec<f64> = (0..nseq)
+            .map(|i| rivlen[i] * rivwth[i] * rivhgt[i])
+            .collect();
         let area = vec![6.25e8_f64; nseq];
         let mut fldhgt = Vec::with_capacity(nseq * nlfp);
         for _ in 0..nseq {
@@ -2016,10 +2079,8 @@ mod tests {
         }
         let inp_area = area.clone();
 
-        let tmp = std::env::temp_dir().join(format!(
-            "colm_uc_subgraph_test_{}.nc",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("colm_uc_subgraph_test_{}.nc", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         crate::nc_writer::with_netcdf_lock(|| {
             let mut file = netcdf::create(&tmp)?;

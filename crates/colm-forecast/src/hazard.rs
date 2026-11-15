@@ -652,8 +652,16 @@ pub fn compute_infinite_slope_fos_with_hydraulics(
     zwt_m: f64,
     qinfl_mm_h: f64,
 ) -> f64 {
-    let slope_ratio = hyd.sloperatio.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(sloperatio).max(0.0);
-    let elvstd = hyd.elvstd_m.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(elvstd_m).max(0.0);
+    let slope_ratio = hyd
+        .sloperatio
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(sloperatio)
+        .max(0.0);
+    let elvstd = hyd
+        .elvstd_m
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(elvstd_m)
+        .max(0.0);
     let tan_beta = slope_ratio
         .max(0.02 + 0.0011 * elvstd.clamp(0.0, 350.0))
         .clamp(0.005, 1.15);
@@ -689,15 +697,28 @@ pub fn compute_infinite_slope_fos_with_hydraulics(
         let tr_lo = hyd.theta_r[s_lo].clamp(0.0, 0.35);
         let ts_lo = hyd.theta_s[s_lo].max(tr_lo + 0.05);
 
-        let fallback_th = soil_moist_10_or_root.first().copied().filter(|v| v.is_finite()).unwrap_or(0.28);
-        let th_up = soil_moist_10_or_root.get(up_l).copied().filter(|v| v.is_finite()).unwrap_or(fallback_th).clamp(tr_up, ts_up);
-        let th_lo = soil_moist_10_or_root.get(lo_l).copied().filter(|v| v.is_finite()).unwrap_or(th_up).clamp(tr_lo, ts_lo);
+        let fallback_th = soil_moist_10_or_root
+            .first()
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.28);
+        let th_up = soil_moist_10_or_root
+            .get(up_l)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(fallback_th)
+            .clamp(tr_up, ts_up);
+        let th_lo = soil_moist_10_or_root
+            .get(lo_l)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(th_up)
+            .clamp(tr_lo, ts_lo);
 
         let se_up = ((th_up - tr_up) / (ts_up - tr_up)).clamp(0.02, 0.999);
         let se_lo = ((th_lo - tr_lo) / (ts_lo - tr_lo)).clamp(0.02, 0.999);
 
-        let gamma_s = ((hyd.bd_all_kg_m3[s_up].clamp(900.0, 2100.0) + 1000.0 * th_up)
-            * 9.80616
+        let gamma_s = ((hyd.bd_all_kg_m3[s_up].clamp(900.0, 2100.0) + 1000.0 * th_up) * 9.80616
             / 1000.0)
             .clamp(15.5, 22.8);
 
@@ -722,8 +743,8 @@ pub fn compute_infinite_slope_fos_with_hydraulics(
         };
 
         let eff_normal = (gamma_s * z_f * cos2_b - u_w + suction_term).max(0.0);
-        let fos_z = ((c_kpa + eff_normal * phi.tan()) / (gamma_s * z_f * sin_cos_b))
-            .clamp(0.4, FOS_CAP);
+        let fos_z =
+            ((c_kpa + eff_normal * phi.tan()) / (gamma_s * z_f * sin_cos_b)).clamp(0.4, FOS_CAP);
         if fos_z < min_fos {
             min_fos = fos_z;
         }
@@ -778,7 +799,10 @@ fn compute_wetting_front_fos_series(
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| {
             if macro_slope_deg.is_finite() && macro_slope_deg >= 0.25 {
-                (6.0 + 5.5 * macro_slope_deg).clamp(6.0, 42.0).to_radians().tan()
+                (6.0 + 5.5 * macro_slope_deg)
+                    .clamp(6.0, 42.0)
+                    .to_radians()
+                    .tan()
             } else {
                 0.01
             }
@@ -787,7 +811,9 @@ fn compute_wetting_front_fos_series(
     let tan_beta = sloperatio
         .max(0.02 + 0.0011 * elvstd_m.clamp(0.0, 350.0))
         .clamp(0.005, 1.15);
-    if tan_beta < 0.08 && elvstd_m < 15.0 && (!macro_slope_deg.is_finite() || macro_slope_deg < 0.25)
+    if tan_beta < 0.08
+        && elvstd_m < 15.0
+        && (!macro_slope_deg.is_finite() || macro_slope_deg < 0.25)
     {
         return (vec![5.0; n], caine_max_ratio);
     }
@@ -796,7 +822,11 @@ fn compute_wetting_front_fos_series(
     let mut out = Vec::with_capacity(n);
     let mut profile = Vec::with_capacity(10);
     for t in 0..n {
-        let sat = soil_sat_pct.get(t).copied().unwrap_or(45.0).clamp(5.0, 100.0);
+        let sat = soil_sat_pct
+            .get(t)
+            .copied()
+            .unwrap_or(45.0)
+            .clamp(5.0, 100.0);
         let zwt_m = zwt_series_m
             .get(t)
             .copied()
@@ -812,13 +842,7 @@ fn compute_wetting_front_fos_series(
             profile.push(theta_s_root * (sat / 100.0));
         }
         let fos_t = compute_infinite_slope_fos_with_hydraulics(
-            &hyd,
-            soil_class,
-            sloperatio,
-            elvstd_m,
-            &profile,
-            zwt_m,
-            qinfl,
+            &hyd, soil_class, sloperatio, elvstd_m, &profile, zwt_m, qinfl,
         );
         out.push(round2(fos_t));
     }
@@ -844,9 +868,9 @@ fn compute_cell_paw_and_drought(
     if n == 0 || t0_idx >= n {
         return (1.0, 0.0);
     }
-    let hyd = soil_hyd
-        .copied()
-        .unwrap_or_else(|| MaterializedSoilHydraulics::from_soil_class(soil_class, None, None, None, 0.0));
+    let hyd = soil_hyd.copied().unwrap_or_else(|| {
+        MaterializedSoilHydraulics::from_soil_class(soil_class, None, None, None, 0.0)
+    });
     let (theta_s, theta_fc, theta_wp) = hyd.root_zone_theta_s_fc_wp();
 
     let mut paw_min = 1.2_f64;
@@ -1188,11 +1212,15 @@ fn compute_point_disaster_chain(
             wdsrf_peak_m = wdsrf_peak_m.max((wd_mm / 1000.0).max(0.0));
         }
         if series.colm_rsur_ie_mm_h.len() == n {
-            let ie3: f64 = series.colm_rsur_ie_mm_h[t.saturating_sub(2)..=t].iter().sum();
+            let ie3: f64 = series.colm_rsur_ie_mm_h[t.saturating_sub(2)..=t]
+                .iter()
+                .sum();
             rsur_ie_3h_max = rsur_ie_3h_max.max(ie3);
         }
         if series.colm_rsur_se_mm_h.len() == n {
-            let se6: f64 = series.colm_rsur_se_mm_h[t.saturating_sub(5)..=t].iter().sum();
+            let se6: f64 = series.colm_rsur_se_mm_h[t.saturating_sub(5)..=t]
+                .iter()
+                .sum();
             rsur_se_6h_max = rsur_se_6h_max.max(se6);
         }
         if let Some(&f_sat) = series.colm_frcsat.get(t) {
@@ -1235,9 +1263,7 @@ fn compute_point_disaster_chain(
         (base_score("flood") * 0.5).clamp(0.0, 100.0)
     };
     let urban_s = if has_native_pond_vars {
-        ((wdsrf_peak_m * 180.0)
-            + (rsur_ie_3h_max * (1.2 + 1.5 * impervious))
-            + (max_depth * 24.0))
+        ((wdsrf_peak_m * 180.0) + (rsur_ie_3h_max * (1.2 + 1.5 * impervious)) + (max_depth * 24.0))
             .clamp(0.0, 100.0)
     } else {
         ((excess_3h * (0.8 + 1.2 * impervious))
@@ -1254,12 +1280,7 @@ fn compute_point_disaster_chain(
     let drought_s = base_score("drought").max(paw_drought_score);
     let snow_s = base_score("snowmelt");
 
-    let has_4layer = series
-        .soil_layer_depths_cm
-        .last()
-        .copied()
-        .unwrap_or(0.0)
-        > 150.0;
+    let has_4layer = series.soil_layer_depths_cm.last().copied().unwrap_or(0.0) > 150.0;
     let init_diagnostics = ForecastInitDiagnostics {
         init_mode: init_mode.to_string(),
         source_kind: if summary.colm_executed {
@@ -1297,7 +1318,10 @@ fn compute_point_disaster_chain(
             score: river_s,
             metric: max_depth,
             cell_id: cell_ref.clone(),
-            peak_time: summary.routed_discharge_peak_time.clone().or_else(|| max_6h_time.clone()),
+            peak_time: summary
+                .routed_discharge_peak_time
+                .clone()
+                .or_else(|| max_6h_time.clone()),
         },
         &PeakTrack {
             score: urban_s,
@@ -2297,7 +2321,13 @@ pub fn build_hydro_ensemble_spread(
         let q_samples: Vec<(f64, f64)> = member_reports
             .iter()
             .zip(norm_weights.iter())
-            .filter_map(|((_, _, r), &w)| r.series.routed_discharge_m3s.get(t).copied().map(|v| (v, w)))
+            .filter_map(|((_, _, r), &w)| {
+                r.series
+                    .routed_discharge_m3s
+                    .get(t)
+                    .copied()
+                    .map(|v| (v, w))
+            })
             .collect();
         discharge_p10_m3s.push(weighted_quantile(&q_samples, 0.10).map(round_q));
         discharge_p50_m3s.push(weighted_quantile(&q_samples, 0.50).map(round_q));
@@ -2351,7 +2381,9 @@ pub fn build_hydro_ensemble_spread(
                 .iter()
                 .copied()
                 .fold(0.0_f64, f64::max);
-            Some(round_q(r.summary.routed_discharge_peak_m3s.max(series_peak)))
+            Some(round_q(
+                r.summary.routed_discharge_peak_m3s.max(series_peak),
+            ))
         } else {
             None
         };
@@ -2678,14 +2710,20 @@ pub fn build_regional_forecast_report_with_chain(
     )?;
 
     let hydro_sol = if hydro_coupled {
-        let runtime_dir_opt = report.summary.runtime_path.as_deref().map(std::path::Path::new);
-        Some(crate::grid_riverlake::solve_regional_grid_riverlake_with_runtime(
-            grid,
-            regional_colm,
-            report.summary.t0_index,
-            warm_channel_storage_m3,
-            runtime_dir_opt,
-        ))
+        let runtime_dir_opt = report
+            .summary
+            .runtime_path
+            .as_deref()
+            .map(std::path::Path::new);
+        Some(
+            crate::grid_riverlake::solve_regional_grid_riverlake_with_runtime(
+                grid,
+                regional_colm,
+                report.summary.t0_index,
+                warm_channel_storage_m3,
+                runtime_dir_opt,
+            ),
+        )
     } else {
         None
     };
@@ -2702,12 +2740,42 @@ pub fn build_regional_forecast_report_with_chain(
     let mut hotspot_score = -1.0_f64;
 
     // Track 6 sub-hazard peaks across the spatial domain
-    let mut flash_peak = PeakTrack { score: 0.0, metric: 0.0, cell_id: None, peak_time: None };
-    let mut river_peak = PeakTrack { score: 0.0, metric: 0.0, cell_id: None, peak_time: None };
-    let mut urban_peak = PeakTrack { score: 0.0, metric: 0.0, cell_id: None, peak_time: None };
-    let mut slide_peak = PeakTrack { score: 0.0, metric: 5.0, cell_id: None, peak_time: None };
-    let mut drought_peak = PeakTrack { score: 0.0, metric: 1.0, cell_id: None, peak_time: None };
-    let mut snow_peak = PeakTrack { score: 0.0, metric: 0.0, cell_id: None, peak_time: None };
+    let mut flash_peak = PeakTrack {
+        score: 0.0,
+        metric: 0.0,
+        cell_id: None,
+        peak_time: None,
+    };
+    let mut river_peak = PeakTrack {
+        score: 0.0,
+        metric: 0.0,
+        cell_id: None,
+        peak_time: None,
+    };
+    let mut urban_peak = PeakTrack {
+        score: 0.0,
+        metric: 0.0,
+        cell_id: None,
+        peak_time: None,
+    };
+    let mut slide_peak = PeakTrack {
+        score: 0.0,
+        metric: 5.0,
+        cell_id: None,
+        peak_time: None,
+    };
+    let mut drought_peak = PeakTrack {
+        score: 0.0,
+        metric: 1.0,
+        cell_id: None,
+        peak_time: None,
+    };
+    let mut snow_peak = PeakTrack {
+        score: 0.0,
+        metric: 0.0,
+        cell_id: None,
+        peak_time: None,
+    };
     let mut max_caine_domain = 0.0_f64;
     let mut domain_min_slope_fos = vec![FOS_CAP; report.series.time_iso.len()];
     let mut domain_fos_min = FOS_CAP;
@@ -2720,13 +2788,11 @@ pub fn build_regional_forecast_report_with_chain(
             .as_ref()
             .expect("active cell has hourly data");
         let cell_colm = regional_colm.and_then(|rc| rc.cell_outputs[flat_idx].as_ref());
-        let cell_surface = regional_colm
-            .and_then(|rc| rc.cell_surfaces.get(flat_idx).and_then(|s| *s));
-        let soil_class = cell_surface
-            .map(|s| s.soil_class)
-            .unwrap_or_else(|| {
-                classify_soil_physiographic(lat, hourly.elevation_m.unwrap_or(50.0))
-            });
+        let cell_surface =
+            regional_colm.and_then(|rc| rc.cell_surfaces.get(flat_idx).and_then(|s| *s));
+        let soil_class = cell_surface.map(|s| s.soil_class).unwrap_or_else(|| {
+            classify_soil_physiographic(lat, hourly.elevation_m.unwrap_or(50.0))
+        });
 
         let cell_report = build_forecast_report_with_model(
             hourly,
@@ -2764,13 +2830,12 @@ pub fn build_regional_forecast_report_with_chain(
             } else {
                 cell_series_src.runoff_proxy_mm_h.clone()
             };
-        let cell_sat_series: Vec<f64> = if cell_report.summary.colm_executed
-            && !cell_series_src.colm_soil_sat_pct.is_empty()
-        {
-            cell_series_src.colm_soil_sat_pct.clone()
-        } else {
-            cell_series_src.saturation_proxy_pct.clone()
-        };
+        let cell_sat_series: Vec<f64> =
+            if cell_report.summary.colm_executed && !cell_series_src.colm_soil_sat_pct.is_empty() {
+                cell_series_src.colm_soil_sat_pct.clone()
+            } else {
+                cell_series_src.saturation_proxy_pct.clone()
+            };
 
         let eff_hyd = cell_surface
             .as_ref()
@@ -2804,8 +2869,12 @@ pub fn build_regional_forecast_report_with_chain(
                 || !cell_series_src.colm_rsur_se_mm_h.is_empty());
         let mut max_1h_time = cell_report.summary.max_precip_1h_time.clone();
         for t in eval_t0..n_steps {
-            let s3: f64 = cell_series_src.precip_mm_h[t.saturating_sub(2)..=t].iter().sum();
-            let s6: f64 = cell_series_src.precip_mm_h[t.saturating_sub(5)..=t].iter().sum();
+            let s3: f64 = cell_series_src.precip_mm_h[t.saturating_sub(2)..=t]
+                .iter()
+                .sum();
+            let s6: f64 = cell_series_src.precip_mm_h[t.saturating_sub(5)..=t]
+                .iter()
+                .sum();
             if s3 > max_3h_rain_mm {
                 max_3h_rain_mm = s3;
                 if max_1h_time.is_none() {
@@ -2899,10 +2968,7 @@ pub fn build_regional_forecast_report_with_chain(
                     domain_fos_min_time_idx = Some(t);
                 }
             }
-            let min_wet_fos = fos_vec[eval_t0..]
-                .iter()
-                .copied()
-                .fold(FOS_CAP, f64::min);
+            let min_wet_fos = fos_vec[eval_t0..].iter().copied().fold(FOS_CAP, f64::min);
             let fos = round2(min_wet_fos);
 
             let norm_area = (avg_cell_area_km2 * da.max(avg_cell_area_km2))
@@ -3060,7 +3126,11 @@ pub fn build_regional_forecast_report_with_chain(
             if landslide_score >= slide_peak.score {
                 slide_peak.score = landslide_score;
                 slide_peak.cell_id = Some(cell_id.clone());
-                slide_peak.peak_time = cell_report.summary.colm_soil_sat_peak_time.clone().or_else(|| max_1h_time.clone());
+                slide_peak.peak_time = cell_report
+                    .summary
+                    .colm_soil_sat_peak_time
+                    .clone()
+                    .or_else(|| max_1h_time.clone());
             }
             if slope_fos_min < slide_peak.metric {
                 slide_peak.metric = slope_fos_min;
@@ -3299,25 +3369,19 @@ pub fn build_regional_forecast_report_with_chain(
         domain_peak_outflow_m3s,
     ) = if let Some(ref sol) = hydro_sol {
         let outlet_peak_q = round_q(sol.outlet_discharge_peak_m3s);
-        let domain_min_fos = round2(
-            domain_fos_min
-                .min(slide_peak.metric),
-        );
+        let domain_min_fos = round2(domain_fos_min.min(slide_peak.metric));
         let q_peak_time = sol
             .outlet_discharge_peak_time_idx
             .and_then(|idx| report.series.time_iso.get(idx).cloned());
-        let fos_min_time = domain_fos_min_time_idx
-            .and_then(|idx| report.series.time_iso.get(idx).cloned());
+        let fos_min_time =
+            domain_fos_min_time_idx.and_then(|idx| report.series.time_iso.get(idx).cloned());
 
         report.series.routed_discharge_m3s = sol
             .outlet_discharge_m3s
             .iter()
             .map(|&v| round_q(v))
             .collect();
-        report.series.min_slope_fos = domain_min_slope_fos
-            .iter()
-            .map(|&v| round2(v))
-            .collect();
+        report.series.min_slope_fos = domain_min_slope_fos.iter().map(|&v| round2(v)).collect();
         report.summary.hydro_coupled = true;
         report.summary.routed_discharge_peak_m3s = outlet_peak_q;
         report.summary.routed_discharge_peak_time = q_peak_time.clone();
@@ -3424,14 +3488,29 @@ pub fn build_regional_forecast_report_with_chain(
             peak_total_q.max(outlet_peak_q),
         )
     } else {
-        (None, None, 0.0, None, Vec::new(), Vec::new(), Vec::new(), 0.0)
+        (
+            None,
+            None,
+            0.0,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0.0,
+        )
     };
 
     let init_diagnostics = if let Some(rc) = regional_colm {
         rc.init_diagnostics.clone()
     } else {
         let has_4 = !report.series.soil_layer_depths_cm.is_empty()
-            && report.series.soil_layer_depths_cm.last().copied().unwrap_or(0.0) > 150.0;
+            && report
+                .series
+                .soil_layer_depths_cm
+                .last()
+                .copied()
+                .unwrap_or(0.0)
+                > 150.0;
         ForecastInitDiagnostics {
             init_mode: init_mode_hint.to_string(),
             source_kind: "nwp_fast_proxy".to_string(),
@@ -3604,8 +3683,7 @@ pub fn populate_regional_cell_ensemble_metrics(
             cell.ensemble_discharge_p90_m3s = weighted_quantile(&q_samples, 0.90).map(round_q);
         }
         if w_cov > 0.0 {
-            cell.prob_hydro_exceed_pct =
-                Some(round1((w_exceed / w_cov * 100.0).clamp(0.0, 100.0)));
+            cell.prob_hydro_exceed_pct = Some(round1((w_exceed / w_cov * 100.0).clamp(0.0, 100.0)));
         }
     }
 }
@@ -4136,7 +4214,9 @@ mod tests {
                     vec![base; n_hours]
                 })
                 .collect();
-            let temp_layers: Vec<Vec<f64>> = (0..10).map(|l| vec![20.0 - l as f64 * 0.2; n_hours]).collect();
+            let temp_layers: Vec<Vec<f64>> = (0..10)
+                .map(|l| vec![20.0 - l as f64 * 0.2; n_hours])
+                .collect();
             cell_outputs.push(Some(ColmHourlyOutputs {
                 metadata: crate::model_run::ColmRunMetadata {
                     case_dir: "/tmp/gd".into(),
@@ -4198,7 +4278,8 @@ mod tests {
             }));
         }
 
-        let grid = crate::region::RegionalHourlyGrid::from_active_series(spec, active_series).unwrap();
+        let grid =
+            crate::region::RegionalHourlyGrid::from_active_series(spec, active_series).unwrap();
         let regional_colm = RegionalColmOutputs {
             domain_mean: cell_outputs[40].clone().unwrap(),
             cell_outputs,
@@ -4236,7 +4317,9 @@ mod tests {
         )
         .expect("regional chain report succeeds");
 
-        let chain = report.disaster_chain.expect("regional disaster_chain present");
+        let chain = report
+            .disaster_chain
+            .expect("regional disaster_chain present");
         assert_eq!(chain.sub_hazards.len(), 6);
         assert!(chain.min_wetting_fos < 5.0);
         assert!((0.0..=1.2).contains(&chain.min_paw_fraction));
@@ -4602,7 +4685,9 @@ mod tests {
         assert!(pq[0] <= pq[1] && pq[1] <= pq[2]);
         let fos_q = spread.min_fos_quantiles.unwrap();
         assert!(fos_q[0] <= fos_q[1] && fos_q[1] <= fos_q[2]);
-        assert!(spread.prob_warning_or_higher_pct >= 0.0 && spread.prob_warning_or_higher_pct <= 100.0);
+        assert!(
+            spread.prob_warning_or_higher_pct >= 0.0 && spread.prob_warning_or_higher_pct <= 100.0
+        );
         for t in 0..mean_data.time.len() {
             let p10 = spread.discharge_p10_m3s[t].unwrap();
             let p50 = spread.discharge_p50_m3s[t].unwrap();
@@ -4625,11 +4710,9 @@ mod tests {
             active_mask: vec![true; 4],
             polygon: Vec::new(),
         };
-        let mut grid = RegionalHourlyGrid::from_active_series(
-            spec.clone(),
-            vec![mean_data.clone(); 4],
-        )
-        .unwrap();
+        let mut grid =
+            RegionalHourlyGrid::from_active_series(spec.clone(), vec![mean_data.clone(); 4])
+                .unwrap();
         grid.ensemble_members = vec![
             crate::region::RegionalEnsembleMemberGrid {
                 member_id: "ifs_ens_p10".to_string(),
@@ -4668,14 +4751,18 @@ mod tests {
         assert_eq!(reg_spread.propagation_mode, "grid_riverlake_nonlinear");
         assert_eq!(reg_spread.member_count, 3);
         let rpq = reg_spread.peak_discharge_quantiles_m3s.unwrap();
-        assert!(rpq[0] < rpq[2], "extreme member must yield strictly higher outlet peak Q: {rpq:?}");
+        assert!(
+            rpq[0] < rpq[2],
+            "extreme member must yield strictly higher outlet peak Q: {rpq:?}"
+        );
         assert!(
             reg_spread.prob_warning_or_higher_pct >= 25.0,
             "extreme 28mm/h storm member must raise warning+ exceedance >= 25%"
         );
         let reg_cell = &reg_rep.regional.as_ref().unwrap().cells[0];
         assert!(
-            reg_cell.ensemble_discharge_p90_m3s.unwrap() > reg_cell.ensemble_discharge_p10_m3s.unwrap(),
+            reg_cell.ensemble_discharge_p90_m3s.unwrap()
+                > reg_cell.ensemble_discharge_p10_m3s.unwrap(),
             "cell-level ensemble P90 discharge must exceed P10"
         );
         assert!(reg_cell.prob_hydro_exceed_pct.unwrap() >= 25.0);

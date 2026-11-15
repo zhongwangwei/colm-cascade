@@ -1531,7 +1531,9 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
             let job_spec = sched
                 .job
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Scheduled forecast job configuration is not set yet"))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Scheduled forecast job configuration is not set yet")
+                })?
                 .clone();
             let job_id = format!("desktop_sched_{}", forecast_store::now_epoch_s());
             let _ = forecast_store::update_schedule_runtime(&runs_dir, |s| {
@@ -1579,8 +1581,7 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 .get("--runs-dir")
                 .map(PathBuf::from)
                 .unwrap_or_else(forecast_store::default_runs_dir);
-            let input_arg =
-                opts.positional_at(0, "an exposure pins JSON path or '-' for stdin")?;
+            let input_arg = opts.positional_at(0, "an exposure pins JSON path or '-' for stdin")?;
             let raw = if input_arg.as_os_str() == "-" {
                 use std::io::Read;
                 let mut s = String::new();
@@ -9290,8 +9291,8 @@ fn resolve_forecast_model_exec(
                             let ws_base = crate::provenance::workspace_root(workspace_root_opt);
                             if let Ok(ws) = colm_workspace::Workspace::open(&ws_base, ws_name) {
                                 let bin_dir = ws.bin();
-                                let colm_exe =
-                                    bin_dir.join(format!("colm-rs{}", std::env::consts::EXE_SUFFIX));
+                                let colm_exe = bin_dir
+                                    .join(format!("colm-rs{}", std::env::consts::EXE_SUFFIX));
                                 if colm_exe.is_file() {
                                     custom_sidecar_dir = Some(bin_dir);
                                 }
@@ -9622,7 +9623,8 @@ fn cmd_forecast_fetch(
                     }
                 }
                 Ok(member_reports)
-            })();
+            })(
+            );
             match ens_res {
                 Ok(member_reports) => {
                     if let Some(spread) = colm_forecast::build_hydro_ensemble_spread(
@@ -9828,7 +9830,9 @@ fn cmd_forecast_fetch(
         colm_forecast::apply_point_hydro_coupling_with_state(
             &mut report,
             hourly.elevation_m,
-            colm_outputs.as_ref().and_then(|c| c.soil_hydraulics.as_ref()),
+            colm_outputs
+                .as_ref()
+                .and_then(|c| c.soil_hydraulics.as_ref()),
             warm_point_ch_stor,
         );
     }

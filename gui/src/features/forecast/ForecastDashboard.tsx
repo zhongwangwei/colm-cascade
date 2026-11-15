@@ -186,9 +186,9 @@ export default function ForecastDashboard({
   const hydroEns = report.hydro_ensemble ?? null;
   const hasHydroEns = Boolean(
     hydroEns &&
-      hydroEns.member_count >= 2 &&
-      (hydroEns.runoff_p90_mm_h.length === s.epoch_s.length ||
-        hydroEns.discharge_p90_m3s.length === s.epoch_s.length),
+    hydroEns.member_count >= 2 &&
+    (hydroEns.runoff_p90_mm_h.length === s.epoch_s.length ||
+      hydroEns.discharge_p90_m3s.length === s.epoch_s.length),
   );
 
   const cellDrilldownChart = useMemo<{
@@ -1263,7 +1263,9 @@ export default function ForecastDashboard({
                         ? 'Nonlinear Hydrological Ensemble Propagation'
                         : '集合水文非线性传播与成员洪峰矩阵'}
                     </strong>
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <div
+                      style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}
+                    >
                       <span className={`forecast-badge ${propBadge.tone}`}>{propBadge.label}</span>
                       <span
                         className={`forecast-badge ${
@@ -1299,7 +1301,9 @@ export default function ForecastDashboard({
                       )}
                       {fosSpan && (
                         <span>
-                          {en ? 'Min Slope FoS (P10 / P50 / P90)' : '最小边坡 FoS (P10 / P50 / P90)'}
+                          {en
+                            ? 'Min Slope FoS (P10 / P50 / P90)'
+                            : '最小边坡 FoS (P10 / P50 / P90)'}
                           :{' '}
                           <strong>
                             {fosSpan[0].toFixed(2)} / {fosSpan[1].toFixed(2)} /{' '}
@@ -1523,7 +1527,9 @@ export default function ForecastDashboard({
                       <td className="forecast-mono">
                         <strong>{formatDischargeM3s(o.peak_discharge_m3s)}</strong>
                       </td>
-                      <td className="forecast-mono">{formatDischargeM3s(o.bankfull_discharge_m3s)}</td>
+                      <td className="forecast-mono">
+                        {formatDischargeM3s(o.bankfull_discharge_m3s)}
+                      </td>
                       <td className="forecast-mono">{o.peak_stage_ratio.toFixed(2)}×</td>
                       <td className="forecast-mono">{o.peak_flood_depth_m.toFixed(2)} m</td>
                     </tr>
@@ -1604,9 +1610,10 @@ export default function ForecastDashboard({
                           ][])
                         : []),
                       ...(hasHydroEns
-                        ? ([
-                            ['hydro_ens', en ? 'Hydro Plume P10–P90' : '集合洪峰包络'],
-                          ] as [OverviewChartMode, string][])
+                        ? ([['hydro_ens', en ? 'Hydro Plume P10–P90' : '集合洪峰包络']] as [
+                            OverviewChartMode,
+                            string,
+                          ][])
                         : []),
                       ...(hasHydro
                         ? ([['routing', en ? 'RiverLake Routing & FoS' : '汇流洪峰与 FoS']] as [

@@ -3152,10 +3152,7 @@ export function regionalCellValueAtHour(
       case 'ens_spread':
         return cell.ensemble_discharge_p90_m3s != null && cell.ensemble_discharge_p10_m3s != null
           ? Math.max(0, cell.ensemble_discharge_p90_m3s - cell.ensemble_discharge_p10_m3s)
-          : Math.max(
-              0,
-              (cell.ensemble_precip_p90_mm ?? 0) - (cell.ensemble_precip_p10_mm ?? 0),
-            );
+          : Math.max(0, (cell.ensemble_precip_p90_mm ?? 0) - (cell.ensemble_precip_p10_mm ?? 0));
     }
   }
 
@@ -3195,20 +3192,14 @@ export function regionalCellValueAtHour(
       return scv ?? cell.colm_scv_peak_mm ?? 0;
     case 'ens_prob':
       return (
-        cs.precip_prob_ge3_pct?.[idx] ??
-        cell.prob_hydro_exceed_pct ??
-        cell.prob_24h_ge25_pct ??
-        0
+        cs.precip_prob_ge3_pct?.[idx] ?? cell.prob_hydro_exceed_pct ?? cell.prob_24h_ge25_pct ?? 0
       );
     case 'ens_spread':
       return cs.precip_p90_mm_h?.[idx] != null && cs.precip_p10_mm_h?.[idx] != null
         ? Math.max(0, (cs.precip_p90_mm_h[idx] ?? 0) - (cs.precip_p10_mm_h[idx] ?? 0))
         : cell.ensemble_discharge_p90_m3s != null && cell.ensemble_discharge_p10_m3s != null
           ? Math.max(0, cell.ensemble_discharge_p90_m3s - cell.ensemble_discharge_p10_m3s)
-          : Math.max(
-              0,
-              (cell.ensemble_precip_p90_mm ?? 0) - (cell.ensemble_precip_p10_mm ?? 0),
-            );
+          : Math.max(0, (cell.ensemble_precip_p90_mm ?? 0) - (cell.ensemble_precip_p10_mm ?? 0));
   }
 }
 
@@ -6127,8 +6118,9 @@ export function applyStormSandboxScenario(
             ? Math.round(m.peak_discharge_m3s * qGain * 100) / 100
             : null,
         peak_soil_sat_pct:
-          Math.round(clampNumber(m.peak_soil_sat_pct + satOffset * 0.65 + (mult - 1) * 12, 0, 100) * 10) /
-          10,
+          Math.round(
+            clampNumber(m.peak_soil_sat_pct + satOffset * 0.65 + (mult - 1) * 12, 0, 100) * 10,
+          ) / 10,
         min_slope_fos:
           m.min_slope_fos != null
             ? Math.round(clampNumber(m.min_slope_fos + fosDelta, 0.4, 5.0) * 100) / 100
@@ -7036,7 +7028,6 @@ export function formatExposuresCsv(assessments: ExposureImpactAssessment[]): str
   return `${header}\n${rows.join('\n')}\n`;
 }
 
-
 export type VerifyVariableId = 'discharge' | 'runoff' | 'soil_moisture' | 'swe' | 'temp';
 
 export type ForecastObservationRecord = {
@@ -7318,9 +7309,7 @@ function empiricalWeightedCrps(samples: { value: number; weight: number }[], obs
     term1 += samples[i].weight * Math.abs(samples[i].value - obs);
     for (let j = 0; j < samples.length; j += 1) {
       term2 +=
-        samples[i].weight *
-        samples[j].weight *
-        Math.abs(samples[i].value - samples[j].value);
+        samples[i].weight * samples[j].weight * Math.abs(samples[i].value - samples[j].value);
     }
   }
   return Math.max(0, term1 - 0.5 * term2);

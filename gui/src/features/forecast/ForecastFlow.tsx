@@ -570,14 +570,14 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     const reg = nextReport.regional;
     const hasEnsembleSpatial = Boolean(
       (nextReport.summary.ensemble_member_count ?? 0) >= 2 ||
-        nextReport.summary.prob_24h_ge25_pct != null ||
-        reg?.cells.some(
-          (c) =>
-            c.prob_hydro_exceed_pct != null ||
-            c.prob_24h_ge25_pct != null ||
-            c.ensemble_discharge_p90_m3s != null ||
-            c.ensemble_precip_p90_mm != null,
-        ),
+      nextReport.summary.prob_24h_ge25_pct != null ||
+      reg?.cells.some(
+        (c) =>
+          c.prob_hydro_exceed_pct != null ||
+          c.prob_24h_ge25_pct != null ||
+          c.ensemble_discharge_p90_m3s != null ||
+          c.ensemble_precip_p90_mm != null,
+      ),
     );
     if (!hasEnsembleSpatial && (activeLayer === 'ens_prob' || activeLayer === 'ens_spread')) {
       setActiveLayer(reg?.hydro_coupled ? 'discharge' : 'precip');
@@ -2204,7 +2204,9 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                               className="wf-hydro-ens-open-btn"
                               onClick={() => setSpotExpanded(true)}
                             >
-                              {en ? 'Open P10–P90 Hydro Plume Drawer ▸' : '展开底栏查看集合洪峰包络曲线 ▸'}
+                              {en
+                                ? 'Open P10–P90 Hydro Plume Drawer ▸'
+                                : '展开底栏查看集合洪峰包络曲线 ▸'}
                             </button>
                           )}
                         </div>

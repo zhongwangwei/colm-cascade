@@ -224,7 +224,10 @@ pub fn archive_warm_snapshot_for_run(runs_dir: &Path, id: &str, report: &Forecas
 fn archive_warm_snapshot_unlocked(runs_dir: &Path, id: &str, report: &ForecastReport) {
     let mut candidates = vec![
         runs_dir.join(id).join("t0_state_snapshot.json"),
-        runs_dir.join("jobs").join(id).join("t0_state_snapshot.json"),
+        runs_dir
+            .join("jobs")
+            .join(id)
+            .join("t0_state_snapshot.json"),
     ];
     let nc_trimmed = report.forcing_nc_path.trim();
     if !nc_trimmed.is_empty() {
@@ -927,10 +930,9 @@ pub fn evaluate_exposure_breaches(
             let Some(cell) = nearest else {
                 continue;
             };
-            let mut peak_q: Option<f64> = (cell.routed_discharge_peak_m3s > 0.0)
-                .then_some(cell.routed_discharge_peak_m3s);
-            let mut min_fos: Option<f64> =
-                (cell.slope_fos_min > 0.0).then_some(cell.slope_fos_min);
+            let mut peak_q: Option<f64> =
+                (cell.routed_discharge_peak_m3s > 0.0).then_some(cell.routed_discharge_peak_m3s);
+            let mut min_fos: Option<f64> = (cell.slope_fos_min > 0.0).then_some(cell.slope_fos_min);
             let mut max_p = cell.max_precip_1h_mm;
             let mut best_level = "normal";
             let mut best_driver = "none";
@@ -941,7 +943,11 @@ pub fn evaluate_exposure_breaches(
                 let n = cs.precip_mm_h.len();
                 let start = t0.min(n);
                 for idx in start..n {
-                    let qv = cs.routed_discharge_m3s.get(idx).copied().filter(|v| *v > 0.0);
+                    let qv = cs
+                        .routed_discharge_m3s
+                        .get(idx)
+                        .copied()
+                        .filter(|v| *v > 0.0);
                     let fv = cs.slope_fos.get(idx).copied().filter(|v| *v > 0.0);
                     let pv = cs.precip_mm_h[idx];
                     if let Some(q) = qv {
@@ -976,7 +982,8 @@ pub fn evaluate_exposure_breaches(
                 } else {
                     watch_lead
                 };
-                let (reason_zh, reason_en) = format_breach_reason(best_driver, peak_q, min_fos, max_p, pin);
+                let (reason_zh, reason_en) =
+                    format_breach_reason(best_driver, peak_q, min_fos, max_p, pin);
                 breaches.push(ExposureAlertBreach {
                     exposure_id: pin.id.clone(),
                     name: pin.name.clone(),
@@ -1041,7 +1048,8 @@ pub fn evaluate_exposure_breaches(
             }
             if n == 0 || start >= n {
                 max_p = report.summary.max_precip_1h_mm;
-                let (lvl, drv) = breach_level_for_step(None, report.summary.min_slope_fos, max_p, pin);
+                let (lvl, drv) =
+                    breach_level_for_step(None, report.summary.min_slope_fos, max_p, pin);
                 best_level = lvl;
                 best_driver = drv;
             }
@@ -1052,7 +1060,8 @@ pub fn evaluate_exposure_breaches(
                 } else {
                     watch_lead
                 };
-                let (reason_zh, reason_en) = format_breach_reason(best_driver, peak_q, min_fos, max_p, pin);
+                let (reason_zh, reason_en) =
+                    format_breach_reason(best_driver, peak_q, min_fos, max_p, pin);
                 breaches.push(ExposureAlertBreach {
                     exposure_id: pin.id.clone(),
                     name: pin.name.clone(),
@@ -1174,10 +1183,7 @@ pub fn evaluate_and_record_alert(
                     "{} 灾害风险预警 ({:.0})",
                     summary.site_name, summary.peak_score
                 ),
-                format!(
-                    "{} 最高风险等级达到 {}",
-                    summary.site_name, effective_level
-                ),
+                format!("{} 最高风险等级达到 {}", summary.site_name, effective_level),
             ),
         };
         if let Some(first_exp) = exposure_breaches.first() {
@@ -1199,10 +1205,7 @@ pub fn evaluate_and_record_alert(
                 .iter()
                 .take(3)
                 .map(|b| {
-                    let lead = b
-                        .lead_hours
-                        .map(|h| format!(" T+{h}h"))
-                        .unwrap_or_default();
+                    let lead = b.lead_hours.map(|h| format!(" T+{h}h")).unwrap_or_default();
                     format!("{}({}{})", b.name, b.reason_zh, lead)
                 })
                 .collect();
@@ -1731,7 +1734,7 @@ mod tests {
         // Acknowledge alert and verify unread count drops to 0
         let state_before = get_schedule_state(&dir);
         assert_eq!(state_before.unread_alert_count, 1);
-        acknowledge_alerts(&dir, Some(&[alert.id.clone()])).unwrap();
+        acknowledge_alerts(&dir, Some(std::slice::from_ref(&alert.id))).unwrap();
         let state_after = get_schedule_state(&dir);
         assert_eq!(state_after.unread_alert_count, 0);
 
@@ -1894,7 +1897,8 @@ mod tests {
     }
 
     #[test]
-    fn observations_roundtrip_ignored_by_index_and_pruning_cleans_artifacts_preserving_warm_state() {
+    fn observations_roundtrip_ignored_by_index_and_pruning_cleans_artifacts_preserving_warm_state()
+    {
         let dir = temp_runs_dir("obs_and_cleanup");
         let rep1 = sample_report("CN-Cng");
         // Create fake work dirs and warm state snapshot for desktop_sched_1

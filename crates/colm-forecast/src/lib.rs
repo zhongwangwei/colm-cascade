@@ -43,13 +43,12 @@ pub use grid_riverlake::{
 };
 pub use hazard::{
     apply_point_hydro_coupling, apply_point_hydro_coupling_with_soil,
-    apply_point_hydro_coupling_with_state, build_forecast_report,
-    build_forecast_report_with_model, build_hydro_ensemble_spread,
-    build_regional_forecast_report, build_regional_forecast_report_with_chain,
-    build_regional_forecast_report_with_options, compute_infinite_slope_fos,
-    populate_regional_cell_ensemble_metrics, DisasterChainSummary, ForecastReport, ForecastSeries,
-    ForecastSummary, HazardAssessment, HydroEnsembleMemberSummary, HydroEnsembleSpread, RiskWindow,
-    SubHazardAssessment,
+    apply_point_hydro_coupling_with_state, build_forecast_report, build_forecast_report_with_model,
+    build_hydro_ensemble_spread, build_regional_forecast_report,
+    build_regional_forecast_report_with_chain, build_regional_forecast_report_with_options,
+    compute_infinite_slope_fos, populate_regional_cell_ensemble_metrics, DisasterChainSummary,
+    ForecastReport, ForecastSeries, ForecastSummary, HazardAssessment, HydroEnsembleMemberSummary,
+    HydroEnsembleSpread, RiskWindow, SubHazardAssessment,
 };
 pub use ifs_ens::{
     fetch_ecmwf_ifs_ens, fetch_ecmwf_ifs_ens_grid, parse_ifs_ens_batch_response,

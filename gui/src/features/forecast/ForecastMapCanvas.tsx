@@ -643,22 +643,21 @@ export default function ForecastMapCanvas({
   const hasHydro = Boolean(report?.summary.hydro_coupled || reg?.hydro_coupled);
   const hasEnsembleSpatial = Boolean(
     (report?.summary.ensemble_member_count ?? 0) >= 2 ||
-      report?.summary.prob_24h_ge25_pct != null ||
-      reg?.cells.some(
-        (c) =>
-          c.prob_hydro_exceed_pct != null ||
-          c.prob_24h_ge25_pct != null ||
-          c.ensemble_discharge_p90_m3s != null ||
-          c.ensemble_precip_p90_mm != null,
-      ),
+    report?.summary.prob_24h_ge25_pct != null ||
+    reg?.cells.some(
+      (c) =>
+        c.prob_hydro_exceed_pct != null ||
+        c.prob_24h_ge25_pct != null ||
+        c.ensemble_discharge_p90_m3s != null ||
+        c.ensemble_precip_p90_mm != null,
+    ),
   );
 
   const isDeltaActive = Boolean(compareReport && report && showDeltaChoropleth);
   const visibleLayers = useMemo(
     () =>
       SPATIAL_LAYER_OPTIONS.filter(
-        (opt) =>
-          (!opt.requiresHydro || hasHydro) && (!opt.requiresEnsemble || hasEnsembleSpatial),
+        (opt) => (!opt.requiresHydro || hasHydro) && (!opt.requiresEnsemble || hasEnsembleSpatial),
       ),
     [hasHydro, hasEnsembleSpatial],
   );

@@ -1832,6 +1832,11 @@ export type BriefingMarkdownExtras = {
   sandbox?: StormSandboxSpec | null;
   exposureAssessments?: ExposureImpactAssessment[] | null;
   criticalId?: CriticalRainfallIdAnalysis | null;
+  verification?: {
+    variable: VerifyVariableId;
+    stationKey?: string;
+    summary: HydroVerificationSummary;
+  } | null;
 };
 
 export function surfaceSourceLabel(source: string | null | undefined, en: boolean): string {
@@ -2110,6 +2115,43 @@ export function formatBriefingMarkdown(
         const fosStr = item.minSlopeFos != null ? `, min FoS ${item.minSlopeFos.toFixed(2)}` : '';
         return `- **${meta.icon} ${item.exposure.name}** [${meta.label} · ${severityLabel(item.peakLevel, en)}]: ${lead} (P1h ${item.peakPrecip1hMmH.toFixed(1)} mm/h${qStr}${fosStr})`;
       }),
+    );
+  }
+  if (extras?.verification && extras.verification.summary.matchedCount > 0) {
+    const ver = extras.verification.summary;
+    const varMeta =
+      VERIFY_VARIABLE_OPTIONS.find((v) => v.id === extras.verification?.variable) ??
+      VERIFY_VARIABLE_OPTIONS[0];
+    const fmtVal = (v: number | null) => {
+      if (v == null || !Number.isFinite(v)) return '—';
+      if (varMeta.id === 'soil_moisture') return v.toFixed(4);
+      if (varMeta.id === 'temp' || varMeta.id === 'swe') return v.toFixed(2);
+      return formatDischargeM3s(v);
+    };
+    const metricBits = [
+      `NSE=${ver.nse != null ? ver.nse.toFixed(3) : '—'}`,
+      `KGE=${ver.kge != null ? ver.kge.toFixed(3) : '—'}`,
+      `RMSE=${fmtVal(ver.rmseM3s)} ${varMeta.unit}`,
+    ];
+    if (varMeta.id === 'temp') {
+      metricBits.push(
+        `Bias=${ver.meanBias != null ? `${ver.meanBias >= 0 ? '+' : ''}${ver.meanBias.toFixed(2)} ${varMeta.unit}` : '—'}`,
+        `MAE=${fmtVal(ver.mae)} ${varMeta.unit}`,
+      );
+    } else {
+      metricBits.push(
+        `PBIAS=${ver.pbiasPct != null ? `${ver.pbiasPct >= 0 ? '+' : ''}${ver.pbiasPct.toFixed(1)}%` : '—'}`,
+        `Δt Peak=${ver.peakTimingDeltaHours != null ? `${ver.peakTimingDeltaHours >= 0 ? '+' : ''}${ver.peakTimingDeltaHours.toFixed(0)}h` : '—'}`,
+      );
+    }
+    if (ver.meanCrpsM3s != null) {
+      metricBits.push(`CRPS=${fmtVal(ver.meanCrpsM3s)} ${varMeta.unit}`);
+    }
+    lines.push(
+      '',
+      en ? '## Station Observation Verification' : '## 实测站点检验评估',
+      `- **${en ? 'Variable' : '检验要素'}**：${en ? varMeta.labelEn : varMeta.labelZh} (${varMeta.unit})${extras.verification.stationKey ? ` · \`${extras.verification.stationKey}\`` : ''}`,
+      `- **${en ? 'Aligned Steps & Metrics' : '对齐步数与指标'}**：n=${ver.matchedCount} · ${metricBits.join(' · ')}`,
     );
   }
   return `${lines.join('\n')}\n`;
@@ -3985,6 +4027,19 @@ export type ForecastScheduleConfig = {
   lastError?: string | null;
 };
 
+export type ForecastExposureAlertBreach = {
+  exposureId: string;
+  name: string;
+  category: ExposureCategory | string;
+  level: RiskLevel | string;
+  leadHours?: number | null;
+  peakDischargeM3s?: number | null;
+  minFos?: number | null;
+  maxPrecipMmH: number;
+  reasonZh: string;
+  reasonEn: string;
+};
+
 export type ForecastAlertRecord = {
   id: string;
   createdAtIso: string;
@@ -4000,6 +4055,7 @@ export type ForecastAlertRecord = {
   webhookDelivered: boolean;
   webhookError?: string | null;
   acknowledged: boolean;
+  exposureBreaches?: ForecastExposureAlertBreach[];
 };
 
 export type ForecastScheduleState = {
@@ -6981,6 +7037,169 @@ export function formatExposuresCsv(assessments: ExposureImpactAssessment[]): str
 }
 
 
+export type VerifyVariableId = 'discharge' | 'runoff' | 'soil_moisture' | 'swe' | 'temp';
+
+export type ForecastObservationRecord = {
+  stationKey: string;
+  siteName: string;
+  lat: number;
+  lon: number;
+  variable: VerifyVariableId;
+  csvText: string;
+  updatedAtIso?: string;
+};
+
+export const VERIFY_VARIABLE_OPTIONS: {
+  id: VerifyVariableId;
+  labelZh: string;
+  labelEn: string;
+  unit: string;
+  csvCol: string;
+}[] = [
+  {
+    id: 'discharge',
+    labelZh: '流量 Q',
+    labelEn: 'Discharge Q',
+    unit: 'm³/s',
+    csvCol: 'obs_discharge_m3s',
+  },
+  {
+    id: 'runoff',
+    labelZh: '产流 R',
+    labelEn: 'Runoff R',
+    unit: 'mm/h',
+    csvCol: 'obs_runoff_mm_h',
+  },
+  {
+    id: 'soil_moisture',
+    labelZh: '表层含水率 θ',
+    labelEn: 'Soil θ',
+    unit: 'm³/m³',
+    csvCol: 'obs_soil_moisture_m3m3',
+  },
+  {
+    id: 'swe',
+    labelZh: '雪水当量 SWE',
+    labelEn: 'SWE',
+    unit: 'mm',
+    csvCol: 'obs_swe_mm',
+  },
+  {
+    id: 'temp',
+    labelZh: '气温 / 地温 T',
+    labelEn: 'Temp T',
+    unit: '°C',
+    csvCol: 'obs_temp_c',
+  },
+];
+
+function slugObservationToken(raw: string): string {
+  let out = '';
+  let prevDash = false;
+  for (const ch of raw.trim()) {
+    if (/^[a-zA-Z0-9]$/.test(ch)) {
+      out += ch.toLowerCase();
+      prevDash = false;
+    } else if (!prevDash && out.length > 0) {
+      out += '-';
+      prevDash = true;
+    }
+  }
+  const trimmed = out.replace(/^-+|-+$/g, '').slice(0, 48);
+  return trimmed || 'site';
+}
+
+export function buildObservationStationKey(
+  siteName: string,
+  lat: number,
+  lon: number,
+  variable: VerifyVariableId,
+): string {
+  const siteClean = (siteName || '').trim() || `${lat.toFixed(2)},${lon.toFixed(2)}`;
+  return `${slugObservationToken(siteClean)}__${variable}`;
+}
+
+export function extractSimVerifySeries(
+  series: ForecastSeries,
+  variable: VerifyVariableId,
+  hasColm = false,
+): (number | null)[] {
+  const n = series.epoch_s.length;
+  switch (variable) {
+    case 'discharge':
+      return series.routed_discharge_m3s && series.routed_discharge_m3s.length === n
+        ? series.routed_discharge_m3s
+        : [];
+    case 'runoff':
+      if (hasColm && series.colm_rnof_mm_h && series.colm_rnof_mm_h.length === n) {
+        return series.colm_rnof_mm_h;
+      }
+      return series.runoff_proxy_mm_h ?? [];
+    case 'soil_moisture':
+      if (series.colm_h2osoi_surf_m3m3 && series.colm_h2osoi_surf_m3m3.length === n) {
+        return series.colm_h2osoi_surf_m3m3;
+      }
+      return (series.saturation_proxy_pct ?? []).map((v) =>
+        Number.isFinite(v) ? Number((v * 0.0045).toFixed(4)) : null,
+      );
+    case 'swe':
+      if (series.colm_scv_mm && series.colm_scv_mm.length === n) {
+        return series.colm_scv_mm;
+      }
+      return new Array<number>(n).fill(0);
+    case 'temp':
+      if (series.colm_t_grnd_c && series.colm_t_grnd_c.length === n) {
+        return series.colm_t_grnd_c;
+      }
+      return series.temp_c ?? [];
+  }
+}
+
+function seriesHasSignal(arr: (number | null)[], minMax: number, minSpread: number): boolean {
+  let lo = Infinity;
+  let hi = -Infinity;
+  let count = 0;
+  for (const v of arr) {
+    if (v != null && Number.isFinite(v)) {
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+      count += 1;
+    }
+  }
+  return count >= 2 && hi > minMax && hi - lo > minSpread;
+}
+
+export function selectDefaultVerifyVariable(
+  series: ForecastSeries,
+  hasColm = false,
+): VerifyVariableId {
+  const discharge = extractSimVerifySeries(series, 'discharge', hasColm);
+  if (discharge.length === series.epoch_s.length && seriesHasSignal(discharge, 1e-4, 1e-6)) {
+    return 'discharge';
+  }
+  const runoff = extractSimVerifySeries(series, 'runoff', hasColm);
+  if (runoff.length === series.epoch_s.length && seriesHasSignal(runoff, 1e-3, 1e-5)) {
+    return 'runoff';
+  }
+  const swe = extractSimVerifySeries(series, 'swe', hasColm);
+  if (
+    series.colm_scv_mm &&
+    series.colm_scv_mm.length === series.epoch_s.length &&
+    seriesHasSignal(swe, 0.2, 1e-3)
+  ) {
+    return 'swe';
+  }
+  const sm = extractSimVerifySeries(series, 'soil_moisture', hasColm);
+  if (
+    series.colm_h2osoi_surf_m3m3 &&
+    series.colm_h2osoi_surf_m3m3.length === series.epoch_s.length &&
+    seriesHasSignal(sm, 1e-3, 1e-4)
+  ) {
+    return 'soil_moisture';
+  }
+  return 'temp';
+}
+
 export type ObservedHydroPoint = {
   timeLabel: string;
   epochS: number;
@@ -6988,10 +7207,13 @@ export type ObservedHydroPoint = {
 };
 
 export type HydroVerificationSummary = {
+  variable: VerifyVariableId;
   matchedCount: number;
   nse: number | null;
   kge: number | null;
   rmseM3s: number | null;
+  mae: number | null;
+  meanBias: number | null;
   pbiasPct: number | null;
   obsPeakM3s: number | null;
   simPeakM3s: number | null;
@@ -7022,7 +7244,11 @@ function parseCsvTimestampEpochS(raw: string): number | null {
   return parsed / 1000;
 }
 
-export function parseObservationCsv(csvText: string): ObservedHydroPoint[] {
+export function parseObservationCsv(
+  csvText: string,
+  options?: { allowNegative?: boolean },
+): ObservedHydroPoint[] {
+  const allowNegative = options?.allowNegative ?? false;
   const byEpoch = new Map<number, ObservedHydroPoint>();
   const lines = csvText.split(/\r?\n/);
   for (const rawLine of lines) {
@@ -7031,7 +7257,12 @@ export function parseObservationCsv(csvText: string): ObservedHydroPoint[] {
     const cols = line.split(/[,\t;]+/).map((c) => c.trim().replace(/^["']|["']$/g, ''));
     if (cols.length < 2) continue;
     const q = Number(cols[1]);
-    if (!Number.isFinite(q) || q < 0) continue;
+    if (!Number.isFinite(q)) continue;
+    if (allowNegative) {
+      if (q < -120 || q > 120) continue;
+    } else if (q < 0) {
+      continue;
+    }
     const epochS = parseCsvTimestampEpochS(cols[0]);
     if (epochS == null || !Number.isFinite(epochS)) continue;
     byEpoch.set(Math.round(epochS), {
@@ -7046,18 +7277,36 @@ export function parseObservationCsv(csvText: string): ObservedHydroPoint[] {
 export function buildDemoObservationCsv(
   timeIso: string[],
   simDischarge: (number | null)[],
+  variable: VerifyVariableId = 'discharge',
 ): string {
-  const rows: string[] = ['time_iso,obs_discharge_m3s'];
+  const meta = VERIFY_VARIABLE_OPTIONS.find((v) => v.id === variable) ?? VERIFY_VARIABLE_OPTIONS[0];
+  const rows: string[] = [`time_iso,${meta.csvCol}`];
   const n = Math.min(timeIso.length, simDischarge.length);
   for (let i = 0; i < n; i += 1) {
     const prev = i > 0 ? simDischarge[i - 1] : null;
     const cur = simDischarge[i];
     const base = cur != null && Number.isFinite(cur) ? cur : prev;
     if (base == null || !Number.isFinite(base)) continue;
-    const lagged =
-      prev != null && Number.isFinite(prev) ? 0.65 * base + 0.35 * prev : base;
-    const obs = Math.max(0, lagged * (0.95 + 0.07 * Math.sin(i * 0.45)));
-    rows.push(`${timeIso[i]},${formatDischargeM3s(obs)}`);
+    const lagged = prev != null && Number.isFinite(prev) ? 0.65 * base + 0.35 * prev : base;
+    if (variable === 'temp') {
+      const obs = lagged + 0.85 * Math.sin(i * 0.45) - 0.35 * Math.cos(i * 0.25);
+      rows.push(`${timeIso[i]},${obs.toFixed(2)}`);
+    } else if (variable === 'soil_moisture') {
+      const obs = Math.max(
+        0.01,
+        Math.min(0.65, lagged * (0.96 + 0.04 * Math.sin(i * 0.45)) + 0.008 * Math.sin(i * 0.35)),
+      );
+      rows.push(`${timeIso[i]},${obs.toFixed(4)}`);
+    } else if (variable === 'swe') {
+      const obs = Math.max(
+        0,
+        lagged * (0.95 + 0.07 * Math.sin(i * 0.45)) + (lagged > 0.1 ? 0.2 * Math.sin(i * 0.35) : 0),
+      );
+      rows.push(`${timeIso[i]},${obs.toFixed(2)}`);
+    } else {
+      const obs = Math.max(0, lagged * (0.95 + 0.07 * Math.sin(i * 0.45)));
+      rows.push(`${timeIso[i]},${formatDischargeM3s(obs)}`);
+    }
   }
   return `${rows.join('\n')}\n`;
 }
@@ -7087,15 +7336,20 @@ export function computeHydroVerification(
     p50: (number | null)[];
     p90: (number | null)[];
   } | null,
+  options?: { variable?: VerifyVariableId },
 ): HydroVerificationSummary {
+  const variable: VerifyVariableId = options?.variable ?? 'discharge';
   const n = epochS.length;
   const alignedObsDischarge: (number | null)[] = new Array(n).fill(null);
   if (n === 0 || obsPoints.length === 0) {
     return {
+      variable,
       matchedCount: 0,
       nse: null,
       kge: null,
       rmseM3s: null,
+      mae: null,
+      meanBias: null,
       pbiasPct: null,
       obsPeakM3s: null,
       simPeakM3s: null,
@@ -7138,10 +7392,13 @@ export function computeHydroVerification(
 
   if (pairs.length === 0) {
     return {
+      variable,
       matchedCount: 0,
       nse: null,
       kge: null,
       rmseM3s: null,
+      mae: null,
+      meanBias: null,
       pbiasPct: null,
       obsPeakM3s: null,
       simPeakM3s: null,
@@ -7156,6 +7413,8 @@ export function computeHydroVerification(
   let obsSum = 0;
   let simSum = 0;
   let sse = 0;
+  let absErrSum = 0;
+  let signedBiasSum = 0;
   let obsPeakM3s = -Infinity;
   let obsPeakIdx = pairs[0].idx;
   let simPeakM3s = -Infinity;
@@ -7166,6 +7425,8 @@ export function computeHydroVerification(
     simSum += p.sim;
     const d = p.sim - p.obs;
     sse += d * d;
+    absErrSum += Math.abs(d);
+    signedBiasSum += d;
     if (p.obs > obsPeakM3s) {
       obsPeakM3s = p.obs;
       obsPeakIdx = p.idx;
@@ -7179,8 +7440,16 @@ export function computeHydroVerification(
   const obsMean = obsSum / m;
   const simMean = simSum / m;
   const rmseM3s = Math.sqrt(sse / m);
-  const pbiasPct =
-    obsSum > 1e-12 ? ((simSum - obsSum) / obsSum) * 100 : simMean === 0 ? 0 : null;
+  const mae = absErrSum / m;
+  const meanBias = signedBiasSum / m;
+  const isTemp = variable === 'temp';
+  const pbiasPct = isTemp
+    ? null
+    : obsSum > 1e-12
+      ? ((simSum - obsSum) / obsSum) * 100
+      : simMean === 0
+        ? 0
+        : null;
 
   let denomObs = 0;
   let denomSim = 0;
@@ -7197,15 +7466,24 @@ export function computeHydroVerification(
   const stdObs = Math.sqrt(denomObs / m);
   const stdSim = Math.sqrt(denomSim / m);
   let kge: number | null = null;
-  if (m >= 2 && stdObs > 1e-12 && stdSim > 1e-12 && obsMean > 1e-12) {
+  if (m >= 2 && stdObs > 1e-12 && stdSim > 1e-12) {
     const r = Math.max(-1, Math.min(1, cov / Math.sqrt(denomObs * denomSim)));
     const alpha = stdSim / stdObs;
-    const beta = simMean / obsMean;
-    kge = 1 - Math.sqrt((r - 1) ** 2 + (alpha - 1) ** 2 + (beta - 1) ** 2);
+    if (isTemp) {
+      const obsMeanK = obsMean + 273.15;
+      const simMeanK = simMean + 273.15;
+      if (Math.abs(obsMeanK) > 1e-6) {
+        const beta = simMeanK / obsMeanK;
+        kge = 1 - Math.sqrt((r - 1) ** 2 + (alpha - 1) ** 2 + (beta - 1) ** 2);
+      }
+    } else if (obsMean > 1e-12) {
+      const beta = simMean / obsMean;
+      kge = 1 - Math.sqrt((r - 1) ** 2 + (alpha - 1) ** 2 + (beta - 1) ** 2);
+    }
   }
 
   const peakRelErrorPct =
-    obsPeakM3s > 1e-9 ? ((simPeakM3s - obsPeakM3s) / obsPeakM3s) * 100 : null;
+    !isTemp && obsPeakM3s > 1e-9 ? ((simPeakM3s - obsPeakM3s) / obsPeakM3s) * 100 : null;
   const peakTimingDeltaHours = (epochS[simPeakIdx] - epochS[obsPeakIdx]) / 3600;
 
   let crpsSum = 0;
@@ -7237,10 +7515,13 @@ export function computeHydroVerification(
   }
 
   return {
+    variable,
     matchedCount: m,
     nse,
     kge,
     rmseM3s,
+    mae,
+    meanBias,
     pbiasPct,
     obsPeakM3s,
     simPeakM3s,

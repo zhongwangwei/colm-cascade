@@ -9,6 +9,7 @@ import {
   type ForecastConfigState,
   type ForecastExposurePoint,
   type ForecastModelOption,
+  type ForecastObservationRecord,
   type ForecastReport,
   type ForecastScheduleConfig,
   type ForecastScheduleJobSpec,
@@ -877,5 +878,112 @@ export async function saveForecastExposures(
     return exposures;
   } catch {
     return exposures;
+  }
+}
+
+const OBSERVATIONS_STORAGE_KEY = 'colm_forecast_observations_v1';
+
+export function loadLocalObservations(): ForecastObservationRecord[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(OBSERVATIONS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as ForecastObservationRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalObservations(items: ForecastObservationRecord[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(OBSERVATIONS_STORAGE_KEY, JSON.stringify(items.slice(0, 120)));
+  } catch {
+    // Ignore localStorage quota or SSR environments
+  }
+}
+
+export async function fetchForecastObservations(): Promise<ForecastObservationRecord[]> {
+  try {
+    if (hasBackend()) {
+      const items = await invoke<ForecastObservationRecord[]>('forecast_observations_get', {
+        runsDir: null,
+      });
+      if (Array.isArray(items) && items.length > 0) {
+        saveLocalObservations(items);
+        return items;
+      }
+      const local = loadLocalObservations();
+      if (local.length > 0) return local;
+      return Array.isArray(items) ? items : [];
+    }
+    const res = await fetchForecastApi('/api/forecast/observations');
+    const items = (await res.json()) as ForecastObservationRecord[];
+    if (Array.isArray(items)) {
+      saveLocalObservations(items);
+      return items;
+    }
+    return loadLocalObservations();
+  } catch {
+    return loadLocalObservations();
+  }
+}
+
+function upsertObservationCache(record: ForecastObservationRecord): ForecastObservationRecord[] {
+  const prev = loadLocalObservations().filter((o) => o.stationKey !== record.stationKey);
+  const next = [record, ...prev].slice(0, 120);
+  saveLocalObservations(next);
+  return next;
+}
+
+export async function saveForecastObservation(
+  record: ForecastObservationRecord,
+): Promise<ForecastObservationRecord> {
+  upsertObservationCache(record);
+  try {
+    if (hasBackend()) {
+      const saved = await invoke<ForecastObservationRecord>('forecast_observation_save', {
+        payloadJson: JSON.stringify(record),
+        runsDir: null,
+      });
+      if (saved && saved.stationKey) {
+        upsertObservationCache(saved);
+        return saved;
+      }
+      return record;
+    }
+    const res = await fetchForecastApi('/api/forecast/observations', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(record),
+    });
+    const saved = (await res.json()) as ForecastObservationRecord;
+    if (saved && saved.stationKey) {
+      upsertObservationCache(saved);
+      return saved;
+    }
+    return record;
+  } catch {
+    return record;
+  }
+}
+
+export async function deleteForecastObservation(stationKey: string): Promise<void> {
+  const next = loadLocalObservations().filter((o) => o.stationKey !== stationKey);
+  saveLocalObservations(next);
+  try {
+    if (hasBackend()) {
+      await invoke<boolean>('forecast_observation_delete', {
+        stationKey,
+        runsDir: null,
+      });
+      return;
+    }
+    await fetchForecastApi(`/api/forecast/observations/${encodeURIComponent(stationKey)}`, {
+      method: 'DELETE',
+    });
+  } catch {
+    // Ignore offline fallback delete error
   }
 }

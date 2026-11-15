@@ -10,9 +10,11 @@ import {
   alignBaselineSeriesToTarget,
   buildCellSpotSeries,
   buildDemoObservationCsv,
+  buildObservationStationKey,
   buildWindyStripColumns,
   computeCriticalRainfallIdAnalysis,
   computeHydroVerification,
+  extractSimVerifySeries,
   extractSpotSoilProfile,
   findOutletCell,
   formatCriticalIdCsv,
@@ -21,15 +23,20 @@ import {
   formatSignedDelta,
   igbpLandtypeLabel,
   parseObservationCsv,
+  selectDefaultVerifyVariable,
   severityLabel,
+  VERIFY_VARIABLE_OPTIONS,
   type ComparisonAlignMode,
   type CriticalIdPoint,
+  type ForecastObservationRecord,
   type ForecastReport,
   type ForecastSeries,
+  type HydroVerificationSummary,
   type RegionalCellSummary,
   type SpatialLayerId,
   type SpatialTransectProfile,
   type SpatialValueMode,
+  type VerifyVariableId,
   type WindyWeatherIcon,
 } from './forecast-model';
 import { exportForecastText } from './forecast-api';
@@ -104,7 +111,41 @@ export type ForecastSpotDrawerProps = {
   onRequestAutoTransect?: () => void;
   onStartDrawTransect?: () => void;
   onClearTransect?: () => void;
+  initialChartTab?: SpotChartTab;
+  savedObservations?: ForecastObservationRecord[];
+  onSaveObservation?: (record: ForecastObservationRecord) => void | Promise<void>;
+  onDeleteObservation?: (stationKey: string) => void | Promise<void>;
+  onVerificationChange?: (
+    payload: {
+      variable: VerifyVariableId;
+      stationKey: string;
+      summary: HydroVerificationSummary;
+    } | null,
+  ) => void;
 };
+
+function findSavedObservationForStation(
+  savedObservations: ForecastObservationRecord[],
+  siteName: string,
+  lat: number,
+  lon: number,
+  allowCoordFallback: boolean,
+): ForecastObservationRecord | null {
+  const candidateKeys = new Set(
+    VERIFY_VARIABLE_OPTIONS.map((v) =>
+      buildObservationStationKey(siteName, lat, lon, v.id),
+    ),
+  );
+  const byKey = savedObservations.find((o) => candidateKeys.has(o.stationKey));
+  if (byKey) return byKey;
+  if (!allowCoordFallback) return null;
+  return (
+    savedObservations.find((o) => Math.hypot(o.lat - lat, o.lon - lon) <= 0.05) ??
+    null
+  );
+}
+
+const EMPTY_SAVED_OBSERVATIONS: ForecastObservationRecord[] = [];
 
 export default function ForecastSpotDrawer({
   en,
@@ -127,10 +168,15 @@ export default function ForecastSpotDrawer({
   onRequestAutoTransect,
   onStartDrawTransect,
   onClearTransect,
+  initialChartTab,
+  savedObservations = EMPTY_SAVED_OBSERVATIONS,
+  onSaveObservation,
+  onDeleteObservation,
+  onVerificationChange,
 }: ForecastSpotDrawerProps) {
   const [hoveredIdPoint, setHoveredIdPoint] = useState<CriticalIdPoint | null>(null);
   const [chartTab, setChartTab] = useState<SpotChartTab>(() =>
-    transectProfile ? 'transect' : 'hydro',
+    initialChartTab ?? (transectProfile ? 'transect' : 'hydro'),
   );
   const [targetMode, setTargetMode] = useState<SpotTargetKind>(selectedCell ? 'cell' : 'domain');
   const [soilHeatmapMode, setSoilHeatmapMode] = useState<'moisture' | 'temp'>('moisture');
@@ -138,8 +184,27 @@ export default function ForecastSpotDrawer({
     layerIdx: number;
     hourIdx: number;
   } | null>(null);
-  const [obsCsvText, setObsCsvText] = useState('');
+  const initialSavedObs = findSavedObservationForStation(
+    savedObservations,
+    selectedCell
+      ? `${report.site_name}_cell_${selectedCell.iy}_${selectedCell.ix}`
+      : report.site_name,
+    selectedCell?.lat ?? report.latitude,
+    selectedCell?.lon ?? report.longitude,
+    !selectedCell,
+  );
+  const [verifyVar, setVerifyVar] = useState<VerifyVariableId>(
+    () =>
+      initialSavedObs?.variable ??
+      selectDefaultVerifyVariable(
+        report.series,
+        Boolean(report.summary.colm_executed || report.series.colm_rnof_mm_h?.length),
+      ),
+  );
+  const [obsCsvText, setObsCsvText] = useState(() => initialSavedObs?.csvText ?? '');
   const obsFileInputRef = useRef<HTMLInputElement | null>(null);
+  const manualVerifyEditRef = useRef(false);
+  const lastVerifyHydrateRef = useRef<{ sig: string; obsKey: string }>({ sig: '', obsKey: '' });
 
   const reg = report.regional ?? null;
   const outletCell = useMemo(() => (reg ? findOutletCell(reg) : null), [reg]);
@@ -229,17 +294,91 @@ export default function ForecastSpotDrawer({
         hydroEns.discharge_p90_m3s.length === targetSeries.epoch_s.length),
   );
 
-  const verifyUsesDischarge = routed.length === targetSeries.epoch_s.length;
-  const simVerifySeries = useMemo<(number | null)[]>(() => {
-    if (routed.length === targetSeries.epoch_s.length) return routed;
-    if (hasColm && colmRnof.length === targetSeries.epoch_s.length) return colmRnof;
-    return targetSeries.runoff_proxy_mm_h;
-  }, [routed, targetSeries, hasColm, colmRnof]);
-  const parsedObsPoints = useMemo(() => parseObservationCsv(obsCsvText), [obsCsvText]);
+  const targetStationName = useMemo(
+    () =>
+      targetCell
+        ? `${report.site_name}_cell_${targetCell.iy}_${targetCell.ix}`
+        : report.site_name,
+    [report.site_name, targetCell],
+  );
+  const targetStationLat = targetCell?.lat ?? report.latitude;
+  const targetStationLon = targetCell?.lon ?? report.longitude;
+  const targetVerifySig = `${report.generated_at_iso}|${targetStationName}|${targetStationLat.toFixed(3)}|${targetStationLon.toFixed(3)}`;
+
+  useEffect(() => {
+    const savedMatch = findSavedObservationForStation(
+      savedObservations,
+      targetStationName,
+      targetStationLat,
+      targetStationLon,
+      activeTargetKind !== 'cell',
+    );
+    const savedSig = savedMatch ? `${savedMatch.stationKey}:${savedMatch.updatedAtIso ?? ''}` : '';
+    if (targetVerifySig !== lastVerifyHydrateRef.current.sig) {
+      manualVerifyEditRef.current = false;
+      lastVerifyHydrateRef.current = { sig: targetVerifySig, obsKey: savedSig };
+      if (savedMatch) {
+        setVerifyVar(savedMatch.variable);
+        setObsCsvText(savedMatch.csvText);
+      } else {
+        setVerifyVar(selectDefaultVerifyVariable(targetSeries, hasColm));
+        setObsCsvText('');
+      }
+      return;
+    }
+    if (
+      !manualVerifyEditRef.current &&
+      obsCsvText.trim().length === 0 &&
+      savedMatch &&
+      savedSig !== lastVerifyHydrateRef.current.obsKey
+    ) {
+      lastVerifyHydrateRef.current = { sig: targetVerifySig, obsKey: savedSig };
+      setVerifyVar(savedMatch.variable);
+      setObsCsvText(savedMatch.csvText);
+    }
+  }, [
+    targetVerifySig,
+    savedObservations,
+    targetStationName,
+    targetStationLat,
+    targetStationLon,
+    activeTargetKind,
+    targetSeries,
+    hasColm,
+    obsCsvText,
+  ]);
+
+  const activeVerifyMeta = useMemo(
+    () => VERIFY_VARIABLE_OPTIONS.find((v) => v.id === verifyVar) ?? VERIFY_VARIABLE_OPTIONS[0],
+    [verifyVar],
+  );
+  const currentStationKey = useMemo(
+    () =>
+      buildObservationStationKey(targetStationName, targetStationLat, targetStationLon, verifyVar),
+    [targetStationName, targetStationLat, targetStationLon, verifyVar],
+  );
+  const savedCurrentObs = useMemo(
+    () => savedObservations.find((o) => o.stationKey === currentStationKey) ?? null,
+    [savedObservations, currentStationKey],
+  );
+  const isCurrentObsSaved = Boolean(
+    savedCurrentObs &&
+      obsCsvText.trim().length > 0 &&
+      savedCurrentObs.csvText.trim() === obsCsvText.trim(),
+  );
+
+  const simVerifySeries = useMemo<(number | null)[]>(
+    () => extractSimVerifySeries(targetSeries, verifyVar, hasColm),
+    [targetSeries, verifyVar, hasColm],
+  );
+  const parsedObsPoints = useMemo(
+    () => parseObservationCsv(obsCsvText, { allowNegative: verifyVar === 'temp' }),
+    [obsCsvText, verifyVar],
+  );
   const verifyEnsembleBands = useMemo(() => {
     if (!hydroEns) return null;
     if (
-      verifyUsesDischarge &&
+      verifyVar === 'discharge' &&
       hydroEns.discharge_p90_m3s.length === targetSeries.epoch_s.length &&
       hydroEns.discharge_p90_m3s.some((v) => v != null)
     ) {
@@ -250,7 +389,7 @@ export default function ForecastSpotDrawer({
       };
     }
     if (
-      !verifyUsesDischarge &&
+      verifyVar === 'runoff' &&
       hydroEns.runoff_p90_mm_h.length === targetSeries.epoch_s.length &&
       hydroEns.runoff_p90_mm_h.some((v) => v != null)
     ) {
@@ -261,7 +400,7 @@ export default function ForecastSpotDrawer({
       };
     }
     return null;
-  }, [hydroEns, verifyUsesDischarge, targetSeries.epoch_s.length]);
+  }, [hydroEns, verifyVar, targetSeries.epoch_s.length]);
   const verification = useMemo(
     () =>
       computeHydroVerification(
@@ -270,37 +409,78 @@ export default function ForecastSpotDrawer({
         simVerifySeries,
         parsedObsPoints,
         verifyEnsembleBands,
+        { variable: verifyVar },
       ),
-    [targetSeries.time_iso, targetSeries.epoch_s, simVerifySeries, parsedObsPoints, verifyEnsembleBands],
+    [
+      targetSeries.time_iso,
+      targetSeries.epoch_s,
+      simVerifySeries,
+      parsedObsPoints,
+      verifyEnsembleBands,
+      verifyVar,
+    ],
   );
+
+  const onVerificationChangeRef = useRef(onVerificationChange);
+  onVerificationChangeRef.current = onVerificationChange;
+  useEffect(() => {
+    if (verification.matchedCount > 0) {
+      onVerificationChangeRef.current?.({
+        variable: verifyVar,
+        stationKey: currentStationKey,
+        summary: verification,
+      });
+    } else {
+      onVerificationChangeRef.current?.(null);
+    }
+  }, [verifyVar, currentStationKey, verification]);
+
+  const formatVerifyMetricValue = (v: number | null | undefined) => {
+    if (v == null || !Number.isFinite(v)) return '—';
+    if (verifyVar === 'soil_moisture') return v.toFixed(4);
+    if (verifyVar === 'temp' || verifyVar === 'swe') return v.toFixed(2);
+    return formatDischargeM3s(v);
+  };
+
+  const handleSelectVerifyVar = (nextVar: VerifyVariableId) => {
+    setVerifyVar(nextVar);
+    manualVerifyEditRef.current = false;
+    const nextKey = buildObservationStationKey(
+      targetStationName,
+      targetStationLat,
+      targetStationLon,
+      nextVar,
+    );
+    const match = savedObservations.find((o) => o.stationKey === nextKey);
+    if (match) {
+      setObsCsvText(match.csvText);
+    } else if (nextVar !== verifyVar) {
+      setObsCsvText('');
+    }
+  };
+
   const verifyChart = useMemo<{
     data: uPlot.AlignedData;
     seriesSpecs: ForecastSeriesSpec[];
     bands?: ForecastBandSpec[];
     leftAxisLabel: string;
   }>(() => {
-    const unit = verifyUsesDischarge ? 'm³/s' : 'mm/h';
+    const unit = activeVerifyMeta.unit;
+    const simLabel = en
+      ? `CoLM ${activeVerifyMeta.labelEn} (${unit})`
+      : `CoLM 模拟${activeVerifyMeta.labelZh} (${unit})`;
+    const obsLabel = en
+      ? `Observed ${activeVerifyMeta.labelEn} (${unit})`
+      : `实测站点${activeVerifyMeta.labelZh} (${unit})`;
     const t = targetSeries.epoch_s;
     const specs: ForecastSeriesSpec[] = [
       {
-        label: verifyUsesDischarge
-          ? en
-            ? 'Simulated Q (m³/s)'
-            : 'CoLM 模拟流量 (m³/s)'
-          : en
-            ? 'Simulated Runoff (mm/h)'
-            : 'CoLM 模拟产流 (mm/h)',
+        label: simLabel,
         stroke: '#f59e0b',
         width: 2.0,
       },
       {
-        label: verifyUsesDischarge
-          ? en
-            ? 'Observed Gauge Q (m³/s)'
-            : '实测水文站流量 (m³/s)'
-          : en
-            ? 'Observed Runoff (mm/h)'
-            : '实测径流深 (mm/h)',
+        label: obsLabel,
         stroke: '#22d3ee',
         width: 2.2,
       },
@@ -333,7 +513,7 @@ export default function ForecastSpotDrawer({
       leftAxisLabel: unit,
     };
   }, [
-    verifyUsesDischarge,
+    activeVerifyMeta,
     targetSeries.epoch_s,
     en,
     simVerifySeries,
@@ -1236,8 +1416,8 @@ export default function ForecastSpotDrawer({
                         ['hydro_ens', en ? 'Hydro Plume P10–P90' : '集合洪峰包络'],
                       ] as [SpotChartTab, string][])
                     : []),
-                  ...(hasHydro || hasColm
-                    ? ([['verify', en ? 'Gauge Verify' : '实测水文检验']] as [
+                  ...(targetSeries.epoch_s.length > 0
+                    ? ([['verify', en ? 'Station Verify' : '实测水文检验']] as [
                         SpotChartTab,
                         string,
                       ][])
@@ -1278,25 +1458,70 @@ export default function ForecastSpotDrawer({
             <div className="wf-spot-uplot-wrap">
               {chartTab === 'verify' ? (
                 <div className="wf-verify-panel" data-testid="spot-verify-panel">
+                  <div className="wf-verify-vars" role="group" aria-label="Verify variable">
+                    {VERIFY_VARIABLE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`verify-var-${opt.id}`}
+                        className={`wf-verify-var-btn ${verifyVar === opt.id ? 'is-active' : ''}`}
+                        onClick={() => handleSelectVerifyVar(opt.id)}
+                      >
+                        {en ? opt.labelEn : opt.labelZh} ({opt.unit})
+                      </button>
+                    ))}
+                  </div>
                   <div className="wf-verify-toolbar">
                     <div className="wf-verify-actions">
                       <button
                         type="button"
                         className="wf-pill-btn"
                         data-testid="verify-load-sample-btn"
-                        onClick={() =>
-                          setObsCsvText(buildDemoObservationCsv(targetSeries.time_iso, simVerifySeries))
-                        }
+                        onClick={() => {
+                          manualVerifyEditRef.current = true;
+                          setObsCsvText(
+                            buildDemoObservationCsv(
+                              targetSeries.time_iso,
+                              simVerifySeries,
+                              verifyVar,
+                            ),
+                          );
+                        }}
                       >
-                        {en ? '📊 Load Sample Gauge' : '📊 载入示例水文站实测'}
+                        {en ? '📊 Load Sample Obs' : '📊 载入示例观测'}
                       </button>
                       <button
                         type="button"
                         className="wf-pill-btn"
                         onClick={() => obsFileInputRef.current?.click()}
                       >
-                        {en ? '📂 Upload Gauge CSV' : '📂 导入水文站 CSV'}
+                        {en ? '📂 Upload CSV' : '📂 导入实测 CSV'}
                       </button>
+                      <button
+                        type="button"
+                        className="wf-pill-btn"
+                        data-testid="verify-save-obs-btn"
+                        disabled={obsCsvText.trim().length === 0 || !onSaveObservation}
+                        onClick={() => {
+                          if (!onSaveObservation || obsCsvText.trim().length === 0) return;
+                          manualVerifyEditRef.current = false;
+                          void onSaveObservation({
+                            stationKey: currentStationKey,
+                            siteName: targetStationName,
+                            lat: targetStationLat,
+                            lon: targetStationLon,
+                            variable: verifyVar,
+                            csvText: obsCsvText,
+                          });
+                        }}
+                      >
+                        {en ? '💾 Save Obs' : '💾 保存实测'}
+                      </button>
+                      {isCurrentObsSaved && (
+                        <span className="wf-saved-pill" data-testid="verify-saved-badge">
+                          {en ? 'Saved ✓' : '已存档 ✓'}
+                        </span>
+                      )}
                       <input
                         ref={obsFileInputRef}
                         type="file"
@@ -1305,6 +1530,7 @@ export default function ForecastSpotDrawer({
                         onChange={(ev: ChangeEvent<HTMLInputElement>) => {
                           const file = ev.target.files?.[0];
                           if (!file) return;
+                          manualVerifyEditRef.current = true;
                           void file.text().then((txt) => setObsCsvText(txt));
                           ev.target.value = '';
                         }}
@@ -1313,7 +1539,14 @@ export default function ForecastSpotDrawer({
                         <button
                           type="button"
                           className="wf-btn-ghost"
-                          onClick={() => setObsCsvText('')}
+                          data-testid="verify-clear-obs-btn"
+                          onClick={() => {
+                            manualVerifyEditRef.current = true;
+                            setObsCsvText('');
+                            if (savedCurrentObs && onDeleteObservation) {
+                              void onDeleteObservation(currentStationKey);
+                            }
+                          }}
                         >
                           {en ? 'Clear' : '清空'}
                         </button>
@@ -1322,11 +1555,11 @@ export default function ForecastSpotDrawer({
                     <span className="wf-callout-meta">
                       {verification.matchedCount > 0
                         ? en
-                          ? `Matched ${verification.matchedCount} hourly steps`
-                          : `已对齐 ${verification.matchedCount} 个小时观测步`
+                          ? `Matched ${verification.matchedCount} hourly steps (${activeVerifyMeta.unit})`
+                          : `已对齐 ${verification.matchedCount} 个小时观测步 (${activeVerifyMeta.unit})`
                         : en
-                          ? 'Paste time_iso,obs_discharge_m3s CSV or load demo gauge'
-                          : '粘贴 time_iso,obs_discharge_m3s 实测序列或一键载入示例'}
+                          ? `Paste time_iso,${activeVerifyMeta.csvCol} CSV or load demo`
+                          : `粘贴 time_iso,${activeVerifyMeta.csvCol} 实测序列或载入示例`}
                     </span>
                   </div>
 
@@ -1336,9 +1569,12 @@ export default function ForecastSpotDrawer({
                         className="wf-verify-textarea"
                         data-testid="verify-csv-textarea"
                         spellCheck={false}
-                        placeholder={`time_iso,obs_discharge_m3s\n${targetSeries.time_iso[0] ?? '2026-07-01T00:00'},12.4`}
+                        placeholder={`time_iso,${activeVerifyMeta.csvCol}\n${targetSeries.time_iso[0] ?? '2026-07-01T00:00'},${verifyVar === 'temp' ? '-4.5' : verifyVar === 'soil_moisture' ? '0.2150' : '12.4'}`}
                         value={obsCsvText}
-                        onChange={(ev) => setObsCsvText(ev.target.value)}
+                        onChange={(ev) => {
+                          manualVerifyEditRef.current = true;
+                          setObsCsvText(ev.target.value);
+                        }}
                       />
                       <div className="wf-verify-kpis" data-testid="verify-kpis">
                         <div className="wf-verify-kpi">
@@ -1354,29 +1590,44 @@ export default function ForecastSpotDrawer({
                           </strong>
                         </div>
                         <div className="wf-verify-kpi">
-                          <span>RMSE</span>
-                          <strong>
-                            {verification.rmseM3s != null
-                              ? `${formatDischargeM3s(verification.rmseM3s)}`
-                              : '—'}
-                          </strong>
+                          <span>RMSE ({activeVerifyMeta.unit})</span>
+                          <strong>{formatVerifyMetricValue(verification.rmseM3s)}</strong>
                         </div>
-                        <div className="wf-verify-kpi">
-                          <span>PBIAS</span>
-                          <strong>
-                            {verification.pbiasPct != null
-                              ? `${verification.pbiasPct >= 0 ? '+' : ''}${verification.pbiasPct.toFixed(1)}%`
-                              : '—'}
-                          </strong>
-                        </div>
-                        <div className="wf-verify-kpi">
-                          <span>{en ? 'ΔQ Peak' : '洪峰偏差'}</span>
-                          <strong>
-                            {verification.peakRelErrorPct != null
-                              ? `${verification.peakRelErrorPct >= 0 ? '+' : ''}${verification.peakRelErrorPct.toFixed(1)}%`
-                              : '—'}
-                          </strong>
-                        </div>
+                        {verifyVar === 'temp' ? (
+                          <>
+                            <div className="wf-verify-kpi">
+                              <span>{en ? 'Bias (°C)' : '平均偏差 (°C)'}</span>
+                              <strong>
+                                {verification.meanBias != null
+                                  ? `${verification.meanBias >= 0 ? '+' : ''}${verification.meanBias.toFixed(2)}`
+                                  : '—'}
+                              </strong>
+                            </div>
+                            <div className="wf-verify-kpi">
+                              <span>MAE (°C)</span>
+                              <strong>{formatVerifyMetricValue(verification.mae)}</strong>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="wf-verify-kpi">
+                              <span>PBIAS</span>
+                              <strong>
+                                {verification.pbiasPct != null
+                                  ? `${verification.pbiasPct >= 0 ? '+' : ''}${verification.pbiasPct.toFixed(1)}%`
+                                  : '—'}
+                              </strong>
+                            </div>
+                            <div className="wf-verify-kpi">
+                              <span>{en ? 'ΔPeak' : '峰值偏差'}</span>
+                              <strong>
+                                {verification.peakRelErrorPct != null
+                                  ? `${verification.peakRelErrorPct >= 0 ? '+' : ''}${verification.peakRelErrorPct.toFixed(1)}%`
+                                  : '—'}
+                              </strong>
+                            </div>
+                          </>
+                        )}
                         <div className="wf-verify-kpi">
                           <span>{en ? 'Δt Peak' : '峰现时差'}</span>
                           <strong>
@@ -1387,8 +1638,8 @@ export default function ForecastSpotDrawer({
                         </div>
                         {verification.meanCrpsM3s != null && (
                           <div className="wf-verify-kpi">
-                            <span>CRPS</span>
-                            <strong>{formatDischargeM3s(verification.meanCrpsM3s)}</strong>
+                            <span>CRPS ({activeVerifyMeta.unit})</span>
+                            <strong>{formatVerifyMetricValue(verification.meanCrpsM3s)}</strong>
                           </div>
                         )}
                       </div>

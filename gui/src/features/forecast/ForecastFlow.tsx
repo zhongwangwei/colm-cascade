@@ -10,18 +10,22 @@ import ForecastWizard, { type WizardStep } from './ForecastWizard';
 import {
   acknowledgeForecastAlerts,
   cancelActiveForecastSimulation,
+  deleteForecastObservation,
   deletePersistedForecastRun,
   detectForecastRuntime,
   executeForecastSimulation,
   exportForecastText,
   fetchForecastExposures,
   fetchForecastModels,
+  fetchForecastObservations,
   fetchForecastScheduleState,
   getForecastAuthToken,
   listPersistedForecastRuns,
   loadLocalExposures,
+  loadLocalObservations,
   probeForecastWebBackend,
   saveForecastExposures,
+  saveForecastObservation,
   saveForecastScheduleConfig,
   setForecastAuthToken,
   triggerScheduledForecastNow,
@@ -76,10 +80,12 @@ import {
   type ForecastAlertRecord,
   type ForecastConfigState,
   type ForecastExposurePoint,
+  type ForecastObservationRecord,
   type ForecastReport,
   type ForecastScheduleConfig,
   type ForecastScheduleState,
   type HazardId,
+  type HydroVerificationSummary,
   type RegionalCellSummary,
   type RiskLevel,
   type SavedForecastRun,
@@ -87,6 +93,7 @@ import {
   type SpatialValueMode,
   type StormSandboxSpec,
   type TransectEndpoint,
+  type VerifyVariableId,
 } from './forecast-model';
 
 const STAGE_LABELS_ZH = ['拉取气象强迫', '写强迫 NetCDF', 'CoLM-rs / 水文演进', '风险评估与汇流'];
@@ -182,6 +189,14 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [sandboxSpec, setSandboxSpec] = useState<StormSandboxSpec>(DEFAULT_STORM_SANDBOX);
   const [exposures, setExposures] = useState<ForecastExposurePoint[]>(() => loadLocalExposures());
+  const [savedObservations, setSavedObservations] = useState<ForecastObservationRecord[]>(() =>
+    loadLocalObservations(),
+  );
+  const [activeVerification, setActiveVerification] = useState<{
+    variable: VerifyVariableId;
+    stationKey: string;
+    summary: HydroVerificationSummary;
+  } | null>(null);
   const [exposurePinMode, setExposurePinMode] = useState(false);
   const [selectedExposureId, setSelectedExposureId] = useState<string | null>(null);
   const [exposureDraft, setExposureDraft] = useState<{
@@ -282,6 +297,19 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     void saveForecastExposures(next);
   };
 
+  const handleSaveObservation = async (record: ForecastObservationRecord) => {
+    const saved = await saveForecastObservation(record);
+    setSavedObservations((prev) => [
+      saved,
+      ...prev.filter((item) => item.stationKey !== saved.stationKey),
+    ]);
+  };
+
+  const handleDeleteObservation = async (stationKey: string) => {
+    setSavedObservations((prev) => prev.filter((item) => item.stationKey !== stationKey));
+    await deleteForecastObservation(stationKey);
+  };
+
   const transectProfile = useMemo(() => {
     if (!effectiveReport || !transectEndpoints) return null;
     return buildSpatialTransect({
@@ -378,18 +406,20 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
     if (typeof window === 'undefined') return;
     let cancelled = false;
     void (async () => {
-      const [status, models, runs, sched, savedExp] = await Promise.all([
+      const [status, models, runs, sched, savedExp, savedObs] = await Promise.all([
         probeForecastWebBackend(),
         state.versions.length === 0 ? fetchForecastModels() : Promise.resolve([]),
         listPersistedForecastRuns(),
         fetchForecastScheduleState(),
         fetchForecastExposures(),
+        fetchForecastObservations(),
       ]);
       if (cancelled) return;
       if (status) setWebBackend(status);
       if (models.length > 0) setRemoteVersions(models);
       if (runs.length > 0) setSavedRuns(runs);
       setExposures(savedExp);
+      setSavedObservations(savedObs);
       setScheduleState(sched);
       syncSchedDraftFrom(sched.schedule);
       lastObservedSchedRunRef.current = sched.schedule.lastRunId ?? null;
@@ -882,6 +912,7 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
           sandbox: sandboxSpec,
           exposureAssessments,
           criticalId,
+          verification: activeVerification,
         }),
         mimeType: 'text/markdown;charset=utf-8',
         title: en ? 'Export Forecast Briefing Markdown' : '导出实时预报会商简报 Markdown',
@@ -1666,6 +1697,21 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                           </span>
                         </div>
                         <p className="wf-alert-detail">{al.detail}</p>
+                        {al.exposureBreaches && al.exposureBreaches.length > 0 && (
+                          <div className="wf-alert-exposures">
+                            {al.exposureBreaches.map((b) => (
+                              <span
+                                key={b.exposureId}
+                                className={`wf-exposure-breach-chip is-${b.level}`}
+                                data-testid="alert-exposure-chip"
+                              >
+                                📍 {b.name}
+                                {b.leadHours != null ? ` · T+${b.leadHours}h` : ''} ·{' '}
+                                {en ? b.reasonEn : b.reasonZh}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                         <div className="wf-history-sub">
                           <span>{al.sourceLabel}</span>
                           <span>{al.createdAtIso.slice(0, 16).replace('T', ' ')}</span>
@@ -2726,6 +2772,10 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
                 setTransectMode(true);
               }}
               onClearTransect={handleClearTransect}
+              savedObservations={savedObservations}
+              onSaveObservation={handleSaveObservation}
+              onDeleteObservation={handleDeleteObservation}
+              onVerificationChange={setActiveVerification}
             />
           )}
         </main>

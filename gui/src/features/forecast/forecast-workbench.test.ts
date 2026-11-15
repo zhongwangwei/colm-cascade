@@ -16,6 +16,7 @@ import {
   buildDefaultBasinExposures,
   buildDemoObservationCsv,
   buildForecastModelCatalog,
+  buildObservationStationKey,
   buildRegionalScalarField,
   buildScheduleJobSpecFromConfig,
   buildSpatialTransect,
@@ -31,6 +32,7 @@ import {
   deltaColorScale,
   evaluateExposureImpacts,
   extractIsoContours,
+  extractSimVerifySeries,
   extractSpotSoilProfile,
   findNearestActiveCell,
   findOutletCell,
@@ -49,9 +51,12 @@ import {
   parseObservationCsv,
   regionalCellValueAtHour,
   sampleSpatialWindAt,
+  selectDefaultVerifyVariable,
   SPATIAL_LAYER_OPTIONS,
   windCompassInfo,
+  type ForecastAlertRecord,
   type ForecastExposurePoint,
+  type ForecastObservationRecord,
   type ForecastReport,
   type HydroEnsembleSpread,
   type RegionalCellSummary,
@@ -1391,4 +1396,131 @@ test('discharge adaptive precision, 5-member ensemble labels, spatial ensemble l
   );
   assert.match(drawerHtml, /data-testid="spot-chart-tab-verify"/);
   assert.match(drawerHtml, /实测水文检验/);
+});
+
+test('multi-variable station verification auto-selects non-zero winter signal, handles negative temps, and persists in drawer/briefing', () => {
+  const { report } = makeSyntheticRegionalReport();
+  const n = report.series.epoch_s.length;
+  const winterReport: ForecastReport = {
+    ...report,
+    site_name: 'CN-Cng Dry Winter',
+    series: {
+      ...report.series,
+      routed_discharge_m3s: new Array(n).fill(0),
+      runoff_proxy_mm_h: new Array(n).fill(0),
+      colm_rnof_mm_h: new Array(n).fill(0),
+      colm_scv_mm: new Array(n).fill(0),
+      colm_h2osoi_surf_m3m3: new Array(n).fill(0.14),
+      colm_t_grnd_c: Array.from({ length: n }, (_, i) => -8.5 + 4.2 * Math.sin(i * 0.5)),
+    },
+  };
+
+  assert.equal(selectDefaultVerifyVariable(winterReport.series, true), 'temp');
+  assert.equal(
+    buildObservationStationKey('CN-Cng Dry Winter', 44.59, 123.51, 'temp'),
+    'cn-cng-dry-winter__temp',
+  );
+
+  const simTemp = extractSimVerifySeries(winterReport.series, 'temp', true);
+  const tempCsv = buildDemoObservationCsv(winterReport.series.time_iso, simTemp, 'temp');
+  assert.match(tempCsv, /^time_iso,obs_temp_c/);
+  assert.equal(parseObservationCsv(tempCsv, { allowNegative: false }).length, 0);
+  const tempObs = parseObservationCsv(tempCsv, { allowNegative: true });
+  assert.equal(tempObs.length, n);
+
+  const tempVer = computeHydroVerification(
+    winterReport.series.time_iso,
+    winterReport.series.epoch_s,
+    simTemp,
+    tempObs,
+    null,
+    { variable: 'temp' },
+  );
+  assert.equal(tempVer.matchedCount, n);
+  assert.ok((tempVer.nse ?? 0) > 0.7, `expected finite temp NSE > 0.7, got ${tempVer.nse}`);
+  assert.ok((tempVer.kge ?? 0) > 0.7, `expected Kelvin-beta KGE > 0.7, got ${tempVer.kge}`);
+  assert.ok(tempVer.mae != null && Number.isFinite(tempVer.mae));
+  assert.ok(tempVer.meanBias != null && Number.isFinite(tempVer.meanBias));
+  assert.equal(tempVer.pbiasPct, null);
+  assert.equal(tempVer.peakRelErrorPct, null);
+
+  const smReport: ForecastReport = {
+    ...winterReport,
+    series: {
+      ...winterReport.series,
+      colm_h2osoi_surf_m3m3: Array.from({ length: n }, (_, i) => 0.16 + 0.015 * Math.sin(i * 0.4)),
+    },
+  };
+  assert.equal(selectDefaultVerifyVariable(smReport.series, true), 'soil_moisture');
+
+  const md = formatBriefingMarkdown(winterReport, 'CoLM-rs', false, {
+    verification: {
+      variable: 'temp',
+      stationKey: 'cn-cng-dry-winter__temp',
+      summary: tempVer,
+    },
+  });
+  assert.match(md, /## 实测站点检验评估/);
+  assert.match(md, /cn-cng-dry-winter__temp/);
+
+  const savedRec: ForecastObservationRecord = {
+    stationKey: 'cn-cng-dry-winter__temp',
+    siteName: 'CN-Cng Dry Winter',
+    lat: winterReport.latitude,
+    lon: winterReport.longitude,
+    variable: 'temp',
+    csvText: tempCsv,
+    updatedAtIso: '2026-11-15T12:00:00Z',
+  };
+  const verifyHtml = renderToStaticMarkup(
+    createElement(ForecastSpotDrawer, {
+      en: false,
+      theme: 'dark',
+      report: winterReport,
+      selectedCell: null,
+      activeHourIdx: 3,
+      expanded: true,
+      initialChartTab: 'verify',
+      savedObservations: [savedRec],
+      onToggleExpanded: () => {},
+      onSelectCell: () => {},
+      onHourChange: () => {},
+    }),
+  );
+  assert.match(verifyHtml, /data-testid="verify-var-discharge"/);
+  assert.match(verifyHtml, /data-testid="verify-var-soil_moisture"/);
+  assert.match(verifyHtml, /data-testid="verify-var-temp"/);
+  assert.match(verifyHtml, /data-testid="verify-save-obs-btn"/);
+  assert.match(verifyHtml, /data-testid="verify-saved-badge"/);
+  assert.match(verifyHtml, /MAE \(°C\)/);
+
+  const sampleAlert: ForecastAlertRecord = {
+    id: 'al-exp-1',
+    createdAtIso: '2026-11-15T12:00:00Z',
+    runId: 'run-1',
+    siteName: winterReport.site_name,
+    sourceLabel: 'ECMWF',
+    hazardType: 'flood',
+    level: 'danger',
+    score: 82,
+    title: 'Exposure Breach',
+    detail: 'Dam breached threshold',
+    webhookAttempted: false,
+    webhookDelivered: false,
+    acknowledged: false,
+    exposureBreaches: [
+      {
+        exposureId: 'exp-1',
+        name: 'Zipingpu Dam',
+        category: 'reservoir',
+        level: 'danger',
+        leadHours: 4,
+        peakDischargeM3s: 420,
+        maxPrecipMmH: 28,
+        reasonZh: '流量超阈值',
+        reasonEn: 'Q exceeds threshold',
+      },
+    ],
+  };
+  assert.equal(sampleAlert.exposureBreaches?.[0].leadHours, 4);
 });

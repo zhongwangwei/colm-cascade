@@ -960,6 +960,21 @@ fn resolve_forecast_rawdata_dir(app: &tauri::AppHandle) -> Option<String> {
     }
 }
 
+fn select_forecast_rawdata_dir(
+    explicit: Option<&str>,
+    detect: impl FnOnce() -> Option<String>,
+) -> Result<Option<String>, String> {
+    if let Some(path) = explicit.map(str::trim).filter(|path| !path.is_empty()) {
+        if !std::path::Path::new(path).is_dir() {
+            return Err(format!(
+                "指定的 rawdata 目录不存在 / Rawdata directory does not exist: {path}"
+            ));
+        }
+        return Ok(Some(path.to_owned()));
+    }
+    Ok(detect())
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_forecast_analysis(
@@ -973,6 +988,7 @@ pub async fn run_forecast_analysis(
     source_id: Option<String>,
     source_label: Option<String>,
     landtype: Option<i32>,
+    rawdata_path: Option<String>,
     init_mode: Option<String>,
     restart_path: Option<String>,
     physics_overrides: Option<std::collections::BTreeMap<String, String>>,
@@ -990,6 +1006,9 @@ pub async fn run_forecast_analysis(
     sat_offset_pct: Option<f64>,
     storm_shift_hours: Option<i32>,
 ) -> Result<serde_json::Value, String> {
+    let rawdata_dir = select_forecast_rawdata_dir(rawdata_path.as_deref(), || {
+        resolve_forecast_rawdata_dir(&app)
+    })?;
     let src_id = source_id.unwrap_or_else(|| "ecmwf_ifs025".to_string());
     let past = past_days.unwrap_or(5);
     let forward = forecast_days.unwrap_or(14);
@@ -1134,7 +1153,7 @@ pub async fn run_forecast_analysis(
         args.push("--landtype".into());
         args.push(lt.clamp(1, 17).to_string());
     }
-    if let Some(raw) = resolve_forecast_rawdata_dir(&app) {
+    if let Some(raw) = rawdata_dir {
         args.push("--rawdata".into());
         args.push(raw);
     }

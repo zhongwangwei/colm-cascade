@@ -1,4 +1,7 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+import * as forecastModel from './forecast-model';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -7,7 +10,11 @@ import ForecastDashboard from './ForecastDashboard';
 import ForecastFlow from './ForecastFlow';
 import ForecastMapCanvas from './ForecastMapCanvas';
 import ForecastSpotDrawer from './ForecastSpotDrawer';
-import { buildForecastApiUrl, detectForecastRuntime } from './forecast-api';
+import {
+  buildForecastApiUrl,
+  detectForecastRuntime,
+  executeForecastSimulation,
+} from './forecast-api';
 import {
   alignBaselineSeriesToTarget,
   applyScheduleJobSpecToConfig,
@@ -37,6 +44,9 @@ import {
   findNearestActiveCell,
   findOutletCell,
   formatBriefingMarkdown,
+  formatHourlyCsv,
+  maskInvalidColmValues,
+  isColmValueValid,
   formatCriticalIdCsv,
   formatDischargeM3s,
   formatEnsembleMemberLabel,
@@ -1368,17 +1378,11 @@ test('discharge adaptive precision, 5-member ensemble labels, spatial ensemble l
   const obsPoints = parseObservationCsv(demoCsv);
   assert.equal(obsPoints.length, report.series.time_iso.length);
 
-  const ver = computeHydroVerification(
-    report.series.time_iso,
-    report.series.epoch_s,
-    simQ,
-    obsPoints,
-    {
-      p10: simQ.map((v) => v * 0.8),
-      p50: simQ,
-      p90: simQ.map((v) => v * 1.25),
-    },
-  );
+  const ver = computeHydroVerification(report.series.epoch_s, simQ, obsPoints, {
+    p10: simQ.map((v) => v * 0.8),
+    p50: simQ,
+    p90: simQ.map((v) => v * 1.25),
+  });
   assert.equal(ver.matchedCount, report.series.time_iso.length);
   assert.ok((ver.nse ?? 0) > 0.8, `expected NSE > 0.8, got ${ver.nse}`);
   assert.ok((ver.kge ?? 0) > 0.8, `expected KGE > 0.8, got ${ver.kge}`);
@@ -1420,11 +1424,13 @@ test('multi-variable station verification auto-selects non-zero winter signal, h
     },
   };
 
-  assert.equal(selectDefaultVerifyVariable(winterReport.series, true), 'temp');
-  assert.equal(
-    buildObservationStationKey('CN-Cng Dry Winter', 44.59, 123.51, 'temp'),
-    'cn-cng-dry-winter__temp',
-  );
+  const expectedStationKey = buildObservationStationKey('CN-Cng Dry Winter', 44.59, 123.51, 'temp');
+  assert.match(expectedStationKey, /^cn-cng-dry-winter_4459N_12351E_[0-9a-f]{8}__temp$/);
+  const gzKey = buildObservationStationKey('广州站', 23.13, 113.26, 'discharge');
+  const bjKey = buildObservationStationKey('北京站', 39.9, 116.4, 'discharge');
+  assert.notEqual(gzKey, bjKey);
+  assert.match(gzKey, /^site_2313N_11326E_[0-9a-f]{8}__discharge$/);
+  assert.match(bjKey, /^site_3990N_11640E_[0-9a-f]{8}__discharge$/);
 
   const simTemp = extractSimVerifySeries(winterReport.series, 'temp', true);
   const tempCsv = buildDemoObservationCsv(winterReport.series.time_iso, simTemp, 'temp');
@@ -1433,14 +1439,9 @@ test('multi-variable station verification auto-selects non-zero winter signal, h
   const tempObs = parseObservationCsv(tempCsv, { allowNegative: true });
   assert.equal(tempObs.length, n);
 
-  const tempVer = computeHydroVerification(
-    winterReport.series.time_iso,
-    winterReport.series.epoch_s,
-    simTemp,
-    tempObs,
-    null,
-    { variable: 'temp' },
-  );
+  const tempVer = computeHydroVerification(winterReport.series.epoch_s, simTemp, tempObs, null, {
+    variable: 'temp',
+  });
   assert.equal(tempVer.matchedCount, n);
   assert.ok((tempVer.nse ?? 0) > 0.7, `expected finite temp NSE > 0.7, got ${tempVer.nse}`);
   assert.ok((tempVer.kge ?? 0) > 0.7, `expected Kelvin-beta KGE > 0.7, got ${tempVer.kge}`);
@@ -1461,15 +1462,15 @@ test('multi-variable station verification auto-selects non-zero winter signal, h
   const md = formatBriefingMarkdown(winterReport, 'CoLM-rs', false, {
     verification: {
       variable: 'temp',
-      stationKey: 'cn-cng-dry-winter__temp',
+      stationKey: expectedStationKey,
       summary: tempVer,
     },
   });
   assert.match(md, /## 实测站点检验评估/);
-  assert.match(md, /cn-cng-dry-winter__temp/);
+  assert.ok(md.includes(expectedStationKey));
 
   const savedRec: ForecastObservationRecord = {
-    stationKey: 'cn-cng-dry-winter__temp',
+    stationKey: expectedStationKey,
     siteName: 'CN-Cng Dry Winter',
     lat: winterReport.latitude,
     lon: winterReport.longitude,
@@ -1477,6 +1478,37 @@ test('multi-variable station verification auto-selects non-zero winter signal, h
     csvText: tempCsv,
     updatedAtIso: '2026-11-15T12:00:00Z',
   };
+  const bjCrossObs: ForecastObservationRecord = {
+    stationKey: bjKey,
+    siteName: '北京站',
+    lat: 39.9,
+    lon: 116.4,
+    variable: 'discharge',
+    csvText: 'time_iso,obs_discharge_m3s\n2026-11-15T00:00,99.0\n',
+    updatedAtIso: '2026-11-15T12:00:00Z',
+  };
+  const gzReport: ForecastReport = {
+    ...winterReport,
+    site_name: '广州站',
+    latitude: 23.13,
+    longitude: 113.26,
+  };
+  const gzDrawerHtml = renderToStaticMarkup(
+    createElement(ForecastSpotDrawer, {
+      en: false,
+      theme: 'dark',
+      report: gzReport,
+      selectedCell: null,
+      activeHourIdx: 3,
+      expanded: true,
+      initialChartTab: 'verify',
+      savedObservations: [bjCrossObs],
+      onToggleExpanded: () => {},
+      onSelectCell: () => {},
+      onHourChange: () => {},
+    }),
+  );
+  assert.doesNotMatch(gzDrawerHtml, /北京站/);
   const verifyHtml = renderToStaticMarkup(
     createElement(ForecastSpotDrawer, {
       en: false,
@@ -1528,4 +1560,282 @@ test('multi-variable station verification auto-selects non-zero winter signal, h
     ],
   };
   assert.equal(sampleAlert.exposureBreaches?.[0].leadHours, 4);
+});
+
+test('verification respects explicit time zones and rejects observations outside the window', () => {
+  const times = ['2026-11-16T08:00:00Z', '2026-11-16T09:00:00Z'];
+  const epochs = times.map((time) => Date.parse(time) / 1000);
+  const outside = parseObservationCsv(
+    'time_iso,discharge_m3s\n2026-11-16T08:00:00+08:00,10\n2026-11-16T09:00:00+08:00,20\n',
+  );
+  const rejected = computeHydroVerification(epochs, [10, 20], outside);
+  assert.equal(rejected.matchedCount, 0);
+  assert.equal(rejected.nse, null);
+  for (const labels of [
+    ['2026-11-16T16:00:00+08:00', '2026-11-16T17:00:00+08:00'],
+    ['2026-11-16T08:00:00Z', '2026-11-16T09:00:00Z'],
+    ['2026-11-16 08:00:00', '2026-11-16 09:00:00'],
+  ]) {
+    const obs = parseObservationCsv(`time_iso,discharge_m3s\n${labels[0]},10\n${labels[1]},20\n`);
+    const matched = computeHydroVerification(epochs, [10, 20], obs);
+    assert.equal(matched.matchedCount, 2);
+    assert.equal(matched.nse, 1);
+  }
+});
+
+test('cell verification does not score observations against the domain ensemble', () => {
+  const { report, upstreamCell } = makeSyntheticRegionalReport();
+  const values = Array(report.series.epoch_s.length).fill(1000);
+  report.hydro_ensemble = {
+    propagation_mode: 'colm_full_nonlinear',
+    member_count: 3,
+    discharge_p10_m3s: values,
+    discharge_p50_m3s: values,
+    discharge_p90_m3s: values,
+    runoff_p10_mm_h: values,
+    runoff_p50_mm_h: values,
+    runoff_p90_mm_h: values,
+    peak_discharge_quantiles_m3s: [1000, 1000, 1000],
+    min_fos_quantiles: [1, 1, 1],
+    prob_warning_or_higher_pct: 100,
+    prob_danger_pct: 100,
+    members: [],
+  };
+  for (const selectedCell of [null, upstreamCell]) {
+    const name = selectedCell ? `${report.site_name}_cell_0_0` : report.site_name;
+    const lat = selectedCell?.lat ?? report.latitude;
+    const lon = selectedCell?.lon ?? report.longitude;
+    const series = selectedCell ? buildCellSpotSeries(report, selectedCell) : report.series;
+    const html = renderToStaticMarkup(
+      createElement(ForecastSpotDrawer, {
+        en: true,
+        theme: 'dark',
+        report,
+        selectedCell,
+        activeHourIdx: 4,
+        expanded: true,
+        initialChartTab: 'verify',
+        onToggleExpanded: () => {},
+        onSelectCell: () => {},
+        onHourChange: () => {},
+        savedObservations: [
+          {
+            stationKey: buildObservationStationKey(name, lat, lon, 'discharge'),
+            siteName: name,
+            lat,
+            lon,
+            variable: 'discharge',
+            csvText: buildDemoObservationCsv(series.time_iso, series.routed_discharge_m3s ?? []),
+          },
+        ],
+      }),
+    );
+    assert.match(html, /Matched 10 hourly steps/);
+    if (selectedCell) assert.doesNotMatch(html, /CRPS \(m³\/s\)/);
+    else assert.match(html, /CRPS \(m³\/s\)/);
+  }
+});
+
+test('legacy observations restore only for the same named station and coordinates', () => {
+  const { report } = makeSyntheticRegionalReport();
+  report.site_name = '广州站';
+  report.latitude = 23.13;
+  report.longitude = 113.26;
+  const csvText = buildDemoObservationCsv(
+    report.series.time_iso,
+    report.series.routed_discharge_m3s ?? [],
+  );
+  for (const [siteName, lat, shouldMatch] of [
+    ['广州站', 23.13, true],
+    ['广州站', 23.14, false],
+    ['邻近站', 23.131, false],
+    ['北京站', 39.9, false],
+  ] as const) {
+    const html = renderToStaticMarkup(
+      createElement(ForecastSpotDrawer, {
+        en: true,
+        theme: 'dark',
+        report,
+        selectedCell: null,
+        activeHourIdx: 4,
+        expanded: true,
+        initialChartTab: 'verify',
+        onToggleExpanded: () => {},
+        onSelectCell: () => {},
+        onHourChange: () => {},
+        savedObservations: [
+          {
+            stationKey: 'site__discharge',
+            siteName,
+            lat,
+            lon: 113.26,
+            variable: 'discharge',
+            csvText,
+          },
+        ],
+      }),
+    );
+    if (shouldMatch) assert.match(html, /Matched 10 hourly steps/);
+    else assert.doesNotMatch(html, /Matched 10 hourly steps/);
+  }
+  assert.notEqual(
+    buildObservationStationKey('同名站', 23.13, 113.26, 'discharge'),
+    buildObservationStationKey('同名站', 39.9, 116.4, 'discharge'),
+  );
+});
+
+test('desktop forecast sends the explicit rawdata override through the checked IPC contract', async () => {
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  const calls: Record<string, unknown>[] = [];
+  let unlistened = 0;
+  (globalThis as { window?: unknown }).window = {
+    __TAURI__: {
+      core: {
+        invoke: async (command: string, args: Record<string, unknown>) => {
+          assert.equal(command, 'run_forecast_analysis');
+          calls.push(args);
+          throw new Error('stop before starting a model');
+        },
+      },
+      event: {
+        listen: async () => () => {
+          unlistened += 1;
+        },
+      },
+    },
+  };
+  try {
+    for (const rawdataPath of [' /specific/dataset ', '']) {
+      await assert.rejects(
+        executeForecastSimulation({
+          config: { ...DEFAULT_FORECAST_CONFIG, rawdataPath },
+          model: buildForecastModelCatalog([], null)[0],
+          sourceLabel: 'IFS',
+          dstPath: '/tmp/forecast-regression.nc',
+          lat: 23.13,
+          lon: 113.26,
+        }),
+        /stop before starting a model/,
+      );
+    }
+    assert.equal(calls[0].rawdataPath, '/specific/dataset');
+    assert.equal(calls[1].rawdataPath, undefined);
+    assert.equal(unlistened, 2);
+  } finally {
+    if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = originalWindow;
+  }
+});
+
+test('warm restart placeholders stay absent from verification and CSV while weather remains available', () => {
+  const { report, upstreamCell } = makeSyntheticRegionalReport();
+  const series = { ...report.series, colm_valid_from_epoch_s: report.series.epoch_s[3] };
+  assert.equal(isColmValueValid(series, 2), false);
+  assert.equal(isColmValueValid(series, 3), true);
+  assert.deepEqual(maskInvalidColmValues(series, [0, 0, 0, 4]), [null, null, null, 4]);
+  for (const variable of ['discharge', 'runoff', 'soil_moisture', 'swe', 'temp'] as const) {
+    const values = extractSimVerifySeries(series, variable, true);
+    assert.deepEqual(values.slice(0, 3), [null, null, null]);
+  }
+  assert.deepEqual(
+    extractSimVerifySeries({ ...series, colm_t_grnd_c: undefined }, 'temp', true),
+    series.temp_c,
+  );
+  assert.equal(
+    extractSimVerifySeries(report.series, 'runoff', true)[0],
+    report.series.colm_rnof_mm_h?.[0],
+  );
+  const rows = formatHourlyCsv({ ...report, series })
+    .trim()
+    .split('\n')
+    .map((row) => row.split(','));
+  const runoffColumn = rows[0].indexOf('colm_rnof_mm_h');
+  assert.notEqual(runoffColumn, -1);
+  assert.equal(rows[1][runoffColumn], '');
+  assert.equal(rows[4][runoffColumn], String(series.colm_rnof_mm_h?.[3]));
+  assert.equal(rows[1][rows[0].indexOf('temp_c')], String(series.temp_c[0]));
+  const cell = {
+    ...upstreamCell,
+    cell_series: { ...upstreamCell.cell_series!, colm_valid_from_epoch_s: series.epoch_s[5] },
+  };
+  assert.equal(
+    buildCellSpotSeries({ ...report, series }, cell).colm_valid_from_epoch_s,
+    series.epoch_s[5],
+  );
+});
+
+test('saving and deleting restored legacy observations sends their original storage key', () => {
+  const { report } = makeSyntheticRegionalReport();
+  const legacyKey = 'site__discharge';
+  const saved: string[] = [];
+  const deleted: string[] = [];
+  const source = readFileSync(new URL('./ForecastSpotDrawer.tsx', import.meta.url), 'utf8')
+    .replace(/^import\b[\s\S]*?;\n/gm, '')
+    .replace('export default function', 'function');
+  const code = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+  }).outputText;
+  type Tree = { props: Record<string, unknown>; children: unknown[] };
+  const env = {
+    ...forecastModel,
+    React: {
+      createElement: (_type: unknown, props: Tree['props'], ...children: unknown[]): Tree => ({
+        props: props ?? {},
+        children,
+      }),
+    },
+    ForecastLineChart: 'chart',
+    useState: (value: unknown) => [typeof value === 'function' ? value() : value, () => {}],
+    useMemo: (fn: () => unknown) => fn(),
+    useEffect: () => {},
+    useRef: (current: unknown) => ({ current }),
+  };
+  const Drawer = new Function(
+    ...Object.keys(env),
+    `${code.replace(/export \{\};?/g, '')}; return ForecastSpotDrawer;`,
+  )(...Object.values(env));
+  const tree = Drawer({
+    en: true,
+    theme: 'dark',
+    report,
+    selectedCell: null,
+    activeHourIdx: 4,
+    expanded: true,
+    initialChartTab: 'verify',
+    onToggleExpanded: () => {},
+    onSelectCell: () => {},
+    onHourChange: () => {},
+    savedObservations: [
+      {
+        stationKey: legacyKey,
+        siteName: report.site_name,
+        lat: report.latitude,
+        lon: report.longitude,
+        variable: 'discharge',
+        csvText: buildDemoObservationCsv(
+          report.series.time_iso,
+          report.series.routed_discharge_m3s!,
+        ),
+      },
+    ],
+    onSaveObservation: (record: { stationKey: string }) => saved.push(record.stationKey),
+    onDeleteObservation: (key: string) => deleted.push(key),
+  });
+  const buttons = new Map<string, () => void>();
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      node.forEach(visit);
+      return;
+    }
+    if (node == null || typeof node !== 'object') return;
+    const item = node as Tree;
+    if (item.props?.['data-testid'])
+      buttons.set(String(item.props['data-testid']), item.props.onClick as () => void);
+    item.children?.forEach(visit);
+  };
+  visit(tree);
+  buttons.get('verify-save-obs-btn')!();
+  buttons.get('verify-clear-obs-btn')!();
+  assert.deepEqual(saved, [legacyKey]);
+  assert.deepEqual(deleted, [legacyKey]);
 });

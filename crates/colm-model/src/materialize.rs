@@ -17,6 +17,15 @@ pub fn case_process_reference_fields(
     doc: &Document,
     source_case: Option<&Path>,
 ) -> Result<Vec<(String, Value)>> {
+    resolve_case_process_reference_fields(overlay, doc, source_case, &mut BTreeMap::new())
+}
+
+fn resolve_case_process_reference_fields(
+    overlay: &Overlay,
+    doc: &Document,
+    source_case: Option<&Path>,
+    resolved_paths: &mut BTreeMap<String, String>,
+) -> Result<Vec<(String, Value)>> {
     let data: Option<CaseData> = source_case
         .filter(|dir| dir.join(CASE_DATA_FILE).exists())
         .map(|dir| read_json(&dir.join(CASE_DATA_FILE)))
@@ -83,7 +92,7 @@ pub fn case_process_reference_fields(
             }
             let _ = (data, dir);
         }
-        let map = |path: &str| -> Result<String> {
+        let resolve = |path: &str| -> Result<String> {
             if overlay
                 .process_files
                 .iter()
@@ -113,6 +122,11 @@ pub fn case_process_reference_fields(
             }
             Ok(path.to_owned())
         };
+        let mut map = |path: &str| -> Result<String> {
+            let resolved = resolve(path)?;
+            resolved_paths.insert(path.to_owned(), resolved.clone());
+            Ok(resolved)
+        };
         let rewritten = if field.eq_ignore_ascii_case("DEF_SOLUTE_PARAM_FILES") {
             colm_namelist::material_files::rewrite_param_files(raw, map)?
         } else {
@@ -129,6 +143,12 @@ pub fn case_process_reference_fields(
             validation::relative(&path)?;
         }
         out.push((field.to_owned(), Value::Str(rewritten)));
+    }
+    // A materialized source already names frozen files; retain their original edit scopes.
+    for (original, frozen) in bindings {
+        if resolved_paths.values().any(|selected| selected == &frozen) {
+            resolved_paths.entry(original).or_insert(frozen);
+        }
     }
     Ok(out)
 }
@@ -570,17 +590,14 @@ impl Registry {
                     doc.set("DEF_ISOTOPE_PARAM_FILE", Value::Str(namelist_path(cached)))?;
                 }
             }
-            let removed_param_field = remove_fields.iter().any(|key| {
-                colm_namelist::material::PARAM_FILE_FIELDS
-                    .iter()
-                    .any(|field| key.eq_ignore_ascii_case(field))
-            });
-            if !removed_param_field {
-                for (field, value) in
-                    case_process_reference_fields(&original_overlay, &doc, Some(&source))?
-                {
-                    put(&mut doc, &field, value)?;
-                }
+            let mut resolved_process_paths = BTreeMap::new();
+            for (field, value) in resolve_case_process_reference_fields(
+                &original_overlay,
+                &doc,
+                Some(&source),
+                &mut resolved_process_paths,
+            )? {
+                put(&mut doc, &field, value)?;
             }
             // Remove all recognized model controls, including later edits to legacy cases.
             // Unknown fields remain intact and are never guessed to belong to the model.
@@ -634,6 +651,10 @@ impl Registry {
                             .as_deref()
                             .context("missing process file")?;
                         validation::relative(file)?;
+                        // Parameter edits must follow the same frozen file as the case reference.
+                        let file = resolved_process_paths
+                            .get(file)
+                            .map_or(file, String::as_str);
                         // 版本没带这份文件、只记了改动：改到算例自己的那份上（复制进运行目录的算例 .nml）。
                         // 算例没用这个材料时没有这份文件，改动不起作用。
                         if !destination.join(file).exists() {

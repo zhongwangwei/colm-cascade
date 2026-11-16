@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+static OWNER: OnceLock<(String, std::fs::File)> = OnceLock::new();
 static SWEPT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -26,6 +27,12 @@ struct Entry {
     operation_id: Option<String>,
     #[serde(default)]
     recorded_ms: Option<i64>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    study_run_id: Option<String>,
+    #[serde(default)]
+    study_startup_lock: Option<crate::sidecar::StudyLockSnapshot>,
 }
 
 /// 登记目录放在历史库旁边：跟着 `COLM_HISTORY_DB`/隔离 HOME 走，e2e 不会碰到真实用户的登记。
@@ -41,8 +48,26 @@ pub(crate) fn enable() {
     let Some(dir) = default_dir() else {
         return;
     };
+    let owner = colm_history::Event::start("gui-owner").operation_id;
+    let lock = std::fs::create_dir_all(&dir)
+        .map_err(|error| error.to_string())
+        .and_then(|()| {
+            colm_case::file_lock::exclusive(&owner_lock_path(&dir, &owner))
+                .map_err(|error| error.to_string())
+        });
+    let Ok(lock) = lock else {
+        eprintln!("cannot register GUI ownership for crash recovery: {lock:?}");
+        return;
+    };
+    let _ = OWNER.set((owner, lock));
     let ledger = colm_history::History::open_default().ok();
-    let stopped = sweep(&dir, &program_name(), alive_colm_cli, ledger.as_ref());
+    let stopped = sweep(
+        &dir,
+        &program_name(),
+        alive_colm_cli,
+        ledger.as_ref(),
+        finalize_interrupted_study,
+    );
     if let Ok(mut swept) = SWEPT.lock() {
         *swept = stopped;
     }
@@ -56,8 +81,11 @@ fn program_name() -> String {
         .unwrap_or_else(|| "colm-cli".into())
 }
 
-pub(crate) fn record(key: &str, pid: u32) {
+pub(crate) fn record(key: &str, pid: u32, study_run_id: Option<&str>) {
     let Some(dir) = DIR.get() else {
+        return;
+    };
+    let Some((owner, _lock)) = OWNER.get() else {
         return;
     };
     let entry = Entry {
@@ -66,6 +94,9 @@ pub(crate) fn record(key: &str, pid: u32) {
         program: program_name(),
         operation_id: None,
         recorded_ms: Some(colm_history::now_ms()),
+        owner: Some(owner.clone()),
+        study_run_id: study_run_id.map(str::to_owned),
+        study_startup_lock: None,
     };
     // 写不下只是少了崩溃后的清理，不能因此拒绝运行。
     let _ = std::fs::create_dir_all(dir).and_then(|()| {
@@ -93,6 +124,27 @@ pub(crate) fn bind_operation(pid: u32, operation_id: &str) {
         let _ = crate::config::write_export_text_atomic(&path, text);
     }
 }
+pub(crate) fn bind_study_lock(pid: u32, lock: &crate::sidecar::StudyLockSnapshot) {
+    let Some(dir) = DIR.get() else {
+        return;
+    };
+    persist_study_lock(dir, pid, lock);
+}
+
+fn persist_study_lock(dir: &Path, pid: u32, lock: &crate::sidecar::StudyLockSnapshot) {
+    let path = dir.join(format!("{pid}.json"));
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let Ok(mut entry) = serde_json::from_slice::<Entry>(&bytes) else {
+        return;
+    };
+    entry.study_startup_lock.get_or_insert_with(|| lock.clone());
+    if let Ok(text) = serde_json::to_string(&entry) {
+        let _ = crate::config::write_export_text_atomic(&path, text);
+    }
+}
+
 fn settle_interrupted(ledger: &colm_history::History, entry: &Entry) -> Result<(), String> {
     if entry.key.starts_with("study:") {
         return Ok(());
@@ -154,12 +206,45 @@ pub(crate) fn clear(pid: u32) {
     }
 }
 
-/// 读出每条登记；还活着的就停掉（研究再补一次取消收尾），登记一律删。返回被停掉的运行键。
+fn owner_lock_path(dir: &Path, owner: &str) -> PathBuf {
+    dir.join(format!("owner-{owner}.lock"))
+}
+
+fn finalize_interrupted_study(
+    entry: &Entry,
+    lock: Option<&crate::sidecar::StudyLockSnapshot>,
+) -> Result<(), String> {
+    finalize_interrupted_study_with(entry, lock, |study, outer_pid, run_id, lock| {
+        crate::sidecar::finalize_study_cancel(study, outer_pid, run_id, lock)
+    })
+}
+
+fn finalize_interrupted_study_with(
+    entry: &Entry,
+    lock: Option<&crate::sidecar::StudyLockSnapshot>,
+    finalize: impl FnOnce(
+        &str,
+        u32,
+        Option<&str>,
+        Option<&crate::sidecar::StudyLockSnapshot>,
+    ) -> Result<String, String>,
+) -> Result<(), String> {
+    if let Some(study) = entry.key.strip_prefix("study:") {
+        // 冻结模型修订运行时，外层退出后锁文件里的内层调度器可能仍作为独立会话继续运行；
+        // 先终止已通过身份核对的锁持有者，否则 CLI 收尾会因调度器仍在运行而持续拒绝。
+        crate::sidecar::terminate_study_lock_owner(lock)?;
+        finalize(study, entry.pid, entry.study_run_id.as_deref(), lock)?;
+    }
+    Ok(())
+}
+
+/// Only reclaim tasks after their GUI releases its owner lock; retain failed recovery records.
 fn sweep(
     dir: &Path,
     program: &str,
     alive: impl Fn(u32) -> Option<String>,
     ledger: Option<&colm_history::History>,
+    finalize_study: impl Fn(&Entry, Option<&crate::sidecar::StudyLockSnapshot>) -> Result<(), String>,
 ) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -173,6 +258,32 @@ fn sweep(
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Entry>(&bytes).ok());
         if let Some(mut entry) = entry {
+            // Hold the same lock throughout recovery, also excluding simultaneous GUI startups.
+            let _owner_lock = if let Some(owner) = &entry.owner {
+                if owner.is_empty()
+                    || !owner
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                {
+                    continue;
+                }
+                match colm_case::file_lock::try_exclusive(&owner_lock_path(dir, owner)) {
+                    Ok(Some(lock)) => Some(lock),
+                    Ok(None) => continue,
+                    Err(error) => {
+                        eprintln!("cannot verify GUI owner for {}: {error}", entry.key);
+                        continue;
+                    }
+                }
+            } else {
+                // Old registrations cannot prove that their GUI exited; leave live tasks alone.
+                if alive(entry.pid).is_some_and(|command| {
+                    command.contains(&entry.program) || command.contains(program)
+                }) {
+                    continue;
+                }
+                None
+            };
             if entry.recorded_ms.is_none() {
                 entry.recorded_ms = std::fs::metadata(&path)
                     .ok()
@@ -180,6 +291,22 @@ fn sweep(
                     .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|time| time.as_millis().min(i64::MAX as u128) as i64);
             }
+            let study_lock = if let Some(study) = entry.key.strip_prefix("study:") {
+                match crate::sidecar::recovery_study_lock(
+                    study,
+                    entry.pid,
+                    entry.study_run_id.as_deref(),
+                    entry.study_startup_lock.as_ref(),
+                ) {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        eprintln!("cannot verify interrupted study {}: {error}", entry.key);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let ours = alive(entry.pid).is_some_and(|command| {
                 command.contains(&entry.program) || command.contains(program)
             });
@@ -195,18 +322,20 @@ fn sweep(
                     continue;
                 }
             }
-            if ours {
-                if let Some(study) = entry.key.strip_prefix("study:") {
-                    let _ = crate::sidecar::capture(&[
-                        "study-finalize-cancel".into(),
-                        study.into(),
-                        "--pid".into(),
-                        entry.pid.to_string(),
-                    ]);
-                }
+            let inner_study_alive =
+                !ours && crate::sidecar::study_lock_owner_alive(study_lock.as_ref());
+            let finalized = finalize_study(&entry, study_lock.as_ref());
+            if inner_study_alive && !crate::sidecar::study_lock_owner_alive(study_lock.as_ref()) {
+                stopped.push(entry.key.clone());
             }
+            if let Err(error) = finalized {
+                eprintln!("cannot finish interrupted task {}: {error}", entry.key);
+                continue;
+            }
+            let _ = std::fs::remove_file(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
         }
-        let _ = std::fs::remove_file(&path);
     }
     stopped
 }

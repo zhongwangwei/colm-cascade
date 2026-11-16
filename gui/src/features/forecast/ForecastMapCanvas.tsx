@@ -21,6 +21,7 @@ import {
   getLayerLegendStops,
   haversineDistanceKm,
   isStormSandboxModified,
+  isColmValueValid,
   layerColorScale,
   regionalCellValueAtHour,
   regionalFlowEdges,
@@ -837,6 +838,17 @@ export default function ForecastMapCanvas({
       const idx = cs?.precip_mm_h?.length
         ? Math.max(0, Math.min(clampedHour, cs.precip_mm_h.length - 1))
         : 0;
+      const validPhysics =
+        valueMode === 'peak' ||
+        !report ||
+        isColmValueValid(
+          {
+            epoch_s: report.series.epoch_s,
+            colm_valid_from_epoch_s:
+              cs?.colm_valid_from_epoch_s ?? report.series.colm_valid_from_epoch_s,
+          },
+          idx,
+        );
       const cmp =
         report && compareReport
           ? computeCellComparisonDelta(
@@ -864,30 +876,35 @@ export default function ForecastMapCanvas({
           valueMode === 'peak'
             ? selectedCell.forecast_precip_total_mm
             : (cs?.precip_mm_h[idx] ?? selectedCell.max_precip_1h_mm),
-        runoff:
-          valueMode === 'peak'
+        runoff: !validPhysics
+          ? null
+          : valueMode === 'peak'
             ? selectedCell.colm_runoff_peak_mm_h
             : (cs?.runoff_mm_h[idx] ?? selectedCell.colm_runoff_peak_mm_h),
-        sat:
-          valueMode === 'peak'
+        sat: !validPhysics
+          ? null
+          : valueMode === 'peak'
             ? selectedCell.soil_sat_peak_pct
             : (cs?.soil_sat_pct[idx] ?? selectedCell.soil_sat_peak_pct),
-        discharge: hasHydro
-          ? valueMode === 'peak'
-            ? (selectedCell.routed_discharge_peak_m3s ?? 0)
-            : (cs?.routed_discharge_m3s?.[idx] ?? selectedCell.routed_discharge_peak_m3s ?? 0)
-          : null,
-        fos: hasHydro
-          ? valueMode === 'peak'
-            ? (selectedCell.slope_fos_min ?? null)
-            : (cs?.slope_fos?.[idx] ?? selectedCell.slope_fos_min ?? null)
-          : null,
+        discharge:
+          hasHydro && validPhysics
+            ? valueMode === 'peak'
+              ? (selectedCell.routed_discharge_peak_m3s ?? 0)
+              : (cs?.routed_discharge_m3s?.[idx] ?? selectedCell.routed_discharge_peak_m3s ?? 0)
+            : null,
+        fos:
+          hasHydro && validPhysics
+            ? valueMode === 'peak'
+              ? (selectedCell.slope_fos_min ?? null)
+              : (cs?.slope_fos?.[idx] ?? selectedCell.slope_fos_min ?? null)
+            : null,
       };
     }
     if (report && !reg) {
       const [sx, sy] = project(report.latitude, report.longitude);
       const s = report.series;
       const idx = Math.max(0, Math.min(clampedHour, s.time_iso.length - 1));
+      const validPhysics = isColmValueValid(s, idx);
       const runoffArr = s.colm_rnof_mm_h?.length ? s.colm_rnof_mm_h : s.runoff_proxy_mm_h;
       const satArr = s.colm_soil_sat_pct?.length ? s.colm_soil_sat_pct : s.saturation_proxy_pct;
       return {
@@ -900,10 +917,10 @@ export default function ForecastMapCanvas({
         mainVal: `${(s.precip_mm_h[idx] ?? 0).toFixed(1)} mm/h`,
         deltaText: null as string | null,
         precip: s.precip_mm_h[idx] ?? 0,
-        runoff: runoffArr[idx] ?? 0,
-        sat: satArr[idx] ?? 0,
-        discharge: hasHydro ? (s.routed_discharge_m3s?.[idx] ?? null) : null,
-        fos: hasHydro ? (s.min_slope_fos?.[idx] ?? null) : null,
+        runoff: validPhysics ? (runoffArr[idx] ?? null) : null,
+        sat: validPhysics ? (satArr[idx] ?? null) : null,
+        discharge: hasHydro && validPhysics ? (s.routed_discharge_m3s?.[idx] ?? null) : null,
+        fos: hasHydro && validPhysics ? (s.min_slope_fos?.[idx] ?? null) : null,
       };
     }
     return null;
@@ -2288,12 +2305,18 @@ export default function ForecastMapCanvas({
           </div>
           <div className="wf-callout-metrics">
             <span>P: {calloutTarget.precip.toFixed(1)}mm</span>
-            <span>R: {calloutTarget.runoff.toFixed(2)}mm/h</span>
-            <span>Sat: {calloutTarget.sat.toFixed(0)}%</span>
-            {calloutTarget.discharge != null && (
-              <span>Q: {formatDischargeM3s(calloutTarget.discharge)}m³/s</span>
+            <span>R: {calloutTarget.runoff?.toFixed(2) ?? '—'}mm/h</span>
+            <span>Sat: {calloutTarget.sat?.toFixed(0) ?? '—'}%</span>
+            {hasHydro && (
+              <span>
+                Q:{' '}
+                {calloutTarget.discharge == null
+                  ? '—'
+                  : formatDischargeM3s(calloutTarget.discharge)}
+                m³/s
+              </span>
             )}
-            {calloutTarget.fos != null && <span>FoS: {calloutTarget.fos.toFixed(2)}</span>}
+            {hasHydro && <span>FoS: {calloutTarget.fos?.toFixed(2) ?? '—'}</span>}
           </div>
         </div>
       )}

@@ -258,6 +258,7 @@ pub fn write_point_forcing_nc_with_meta(
         file.add_attribute("spatial_resolution", "0.25 deg")?;
         file.add_attribute("temporal_resolution", "1 hour")?;
         file.add_attribute("time_shown_in", "UTC")?;
+        file.close()?;
 
         Ok(())
     })
@@ -488,6 +489,7 @@ pub fn write_regional_forcing_nc_with_meta(
         file.add_attribute("time_shown_in", "UTC")?;
         file.add_attribute("active_cells", grid.spec.active_count() as i64)?;
         file.add_attribute("total_cells", (ny * nx) as i64)?;
+        file.close()?;
 
         Ok(())
     })

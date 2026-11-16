@@ -1021,6 +1021,10 @@ export const commandContract = {
       "required": false,
       "rust_type": "Option<i32>"
     },
+    "rawdataPath": {
+      "required": false,
+      "rust_type": "Option<String>"
+    },
     "initMode": {
       "required": false,
       "rust_type": "Option<String>"

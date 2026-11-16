@@ -347,3 +347,26 @@ fn forecast_utc_hour_stamp_and_slug_match_schema() {
     );
     assert_eq!(super::forecast_source_spatial_slug("cma_cldas"), "0.05deg");
 }
+
+#[test]
+fn forecast_rawdata_override_is_validated_before_auto_detection() {
+    let dir = std::env::temp_dir().join(format!("colm-forecast-rawdata-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = format!("  {}  ", dir.display());
+    assert_eq!(
+        select_forecast_rawdata_dir(Some(&input), || panic!("explicit path must win")).unwrap(),
+        Some(dir.display().to_string())
+    );
+    let missing = dir.join("missing").display().to_string();
+    assert!(
+        select_forecast_rawdata_dir(Some(&missing), || panic!("invalid override must fail"))
+            .is_err()
+    );
+    for input in [None, Some("  ")] {
+        assert_eq!(
+            select_forecast_rawdata_dir(input, || Some("auto".into())).unwrap(),
+            Some("auto".into())
+        );
+    }
+    std::fs::remove_dir(dir).unwrap();
+}

@@ -613,8 +613,8 @@ pub fn solve_point_grid_riverlake(
     )
 }
 
-/// Solve single-point `GridRiverLakeFlow` with optional initial channel storage (`m³`) from a prior
-/// rolling run and capture channel storage at `t0_index` for subsequent warm restarts.
+/// Solve single-point `GridRiverLakeFlow` with optional channel storage (`m³`) at `t0_index`.
+/// Capture storage at that timestamp for subsequent warm restarts.
 pub fn solve_point_grid_riverlake_with_warm(
     latitude: f64,
     elevation_m: f64,
@@ -623,6 +623,28 @@ pub fn solve_point_grid_riverlake_with_warm(
     t0_index: usize,
     warm_channel_storage_m3: Option<f64>,
 ) -> PointRiverLakeOutput {
+    solve_point_grid_riverlake_with_warm_at(
+        latitude,
+        elevation_m,
+        slope_deg,
+        runoff_mm_h,
+        t0_index,
+        warm_channel_storage_m3,
+        t0_index,
+    )
+}
+
+/// Hour-end runoff at the snapshot index is already represented by its stored water.
+pub(crate) fn solve_point_grid_riverlake_with_warm_at(
+    latitude: f64,
+    elevation_m: f64,
+    slope_deg: f64,
+    runoff_mm_h: &[f64],
+    t0_index: usize,
+    warm_channel_storage_m3: Option<f64>,
+    warm_start_index: usize,
+) -> PointRiverLakeOutput {
+    let warm_storage = warm_channel_storage_m3.filter(|s| s.is_finite() && *s >= 0.0);
     let n = runoff_mm_h.len();
     let cell_area_m2 = 625.0_f64 * 1_000_000.0 * latitude.to_radians().cos().abs().max(0.2);
     let cell_area_km2 = cell_area_m2 / 1_000_000.0;
@@ -642,7 +664,7 @@ pub fn solve_point_grid_riverlake_with_warm(
             flood_depth_m: Vec::new(),
             stage_ratio: Vec::new(),
             bankfull_discharge_m3s: bankfull_q,
-            storage_at_t0_m3: warm_channel_storage_m3.unwrap_or(0.0).max(0.0),
+            storage_at_t0_m3: warm_storage.unwrap_or(0.0),
         };
     }
 
@@ -685,10 +707,7 @@ pub fn solve_point_grid_riverlake_with_warm(
     let routing = build_one_to_one_routing(&network.x, &network.y, 1, &network.area);
 
     let init_rnof_m3s = runoff_mm_h[0].max(0.0) * 1.0e-3 * cell_area_m2 / DT_SECS;
-    let vol0 = match warm_channel_storage_m3.filter(|s| s.is_finite() && *s >= 0.0) {
-        Some(warm) => warm.clamp(0.0, rivstomax * 2.5),
-        None => (init_rnof_m3s * rivlen_m / 1.5).clamp(0.0, rivstomax * 0.85),
-    };
+    let vol0 = (init_rnof_m3s * rivlen_m / 1.5).clamp(0.0, rivstomax * 0.85);
     let w0 = network.curves[0].depth(vol0);
     let state = RiverState {
         wdsrf: vec![w0],
@@ -705,27 +724,39 @@ pub fn solve_point_grid_riverlake_with_warm(
     let mut model = RiverModel::new(network, routing, state, DT_SECS, None, None, None)
         .expect("single-cell GridRiverLakeFlow model must construct cleanly");
 
-    let mut discharge_m3s = Vec::with_capacity(n);
-    let mut flood_depth_m = Vec::with_capacity(n);
-    let mut stage_ratio = Vec::with_capacity(n);
+    let mut discharge_m3s = vec![0.0; n];
+    let mut flood_depth_m = vec![0.0; n];
+    let mut stage_ratio = vec![0.0; n];
     let mut storage_at_t0_m3 = vol0;
     let included = [true];
 
     for (idx, &rnof_mm_h) in runoff_mm_h.iter().enumerate() {
-        let rnof_mm_s = [rnof_mm_h.max(0.0) / DT_SECS];
-        model
-            .step(&rnof_mm_s, None, None, &included, DT_SECS, 2026)
-            .expect("single-cell GridRiverLakeFlow step must succeed");
-        let dt_acc = model.history.acctime[0].max(1.0);
-        let q = (model.history.discharge[0] / dt_acc).max(0.0);
-        let w = (model.history.wdsrf[0] / dt_acc).max(0.0);
-        let fd = (model.history.flddph[0] / dt_acc).max(0.0);
-        model.history.reset();
-
-        discharge_m3s.push(q);
-        flood_depth_m.push(fd);
-        stage_ratio.push((w / rivhgt_m.max(0.1)).max(0.0));
-        if idx + 1 == t0_index {
+        if let Some(warm) = warm_storage {
+            if idx < warm_start_index {
+                continue;
+            }
+            if idx == warm_start_index {
+                model.state.volwater[0] = warm;
+                model.state.wdsrf[0] = model.network.curves[0].depth(warm);
+                model.state.veloc[0] = 0.0;
+            }
+        }
+        if idx > 0 && !(warm_storage.is_some() && idx == warm_start_index) {
+            let rnof_mm_s = [rnof_mm_h.max(0.0) / DT_SECS];
+            model
+                .step(&rnof_mm_s, None, None, &included, DT_SECS, 2026)
+                .expect("single-cell GridRiverLakeFlow step must succeed");
+            let dt_acc = model.history.acctime[0].max(1.0);
+            discharge_m3s[idx] = (model.history.discharge[0] / dt_acc).max(0.0);
+            flood_depth_m[idx] = (model.history.flddph[0] / dt_acc).max(0.0);
+            stage_ratio[idx] = (model.history.wdsrf[0] / dt_acc / rivhgt_m.max(0.1)).max(0.0);
+            model.history.reset();
+        } else {
+            let w = model.state.wdsrf[0];
+            flood_depth_m[idx] = (w - rivhgt_m).max(0.0);
+            stage_ratio[idx] = (w / rivhgt_m.max(0.1)).max(0.0);
+        }
+        if idx == t0_index {
             storage_at_t0_m3 = model.state.volwater[0].max(0.0);
         }
     }
@@ -882,7 +913,23 @@ fn step_and_summarize_regional_river_model(
         .map(|h| h.time.len())
         .unwrap_or(0);
     let eval_start = t0_index.min(n_steps);
+    let warm_start_index = regional_colm
+        .and_then(|rc| rc.domain_mean.metadata.simulation_start_epoch_s)
+        .and_then(|start| {
+            grid.cell_data.iter().flatten().next().and_then(|hourly| {
+                hourly
+                    .time
+                    .iter()
+                    .position(|time| crate::nc_writer::iso_to_epoch_seconds(time) == Some(start))
+            })
+        })
+        .unwrap_or(t0_index);
     let n_uc = active_flat.len();
+    let all_warm_matched = warm_channel_storage_m3.is_some_and(|warm| {
+        active_flat
+            .iter()
+            .all(|&idx| warm.get(idx).is_some_and(|v| v.is_finite() && *v >= 0.0))
+    });
     if n_uc == 0 {
         return empty_regional_solution(n, n_steps);
     }
@@ -932,16 +979,8 @@ fn step_and_summarize_regional_river_model(
             spin_acc_m3s[seq_next[u] as usize] += spin_total;
         }
         let eq_vol = (spin_total * network.rivlen[u] / 1.6).clamp(0.0, network.rivstomax[u] * 0.85);
-        let init_vol = if eval_start == 0 {
-            warm_channel_storage_m3
-                .and_then(|arr| arr.get(active_flat[u]).copied())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(eq_vol)
-        } else {
-            eq_vol
-        };
-        vol_init[u] = init_vol;
-        wdsrf_init[u] = network.curves[u].depth(init_vol);
+        vol_init[u] = eq_vol;
+        wdsrf_init[u] = network.curves[u].depth(eq_vol);
     }
 
     let state = RiverState {
@@ -973,37 +1012,42 @@ fn step_and_summarize_regional_river_model(
     let mut runoff_mm_s = vec![0.0_f64; n_uc];
 
     for t in 0..n_steps {
-        if t == eval_start && eval_start > 0 {
+        // Index zero is the initial state; every following flux ends at its timestamp.
+        if t > 0 && (!all_warm_matched || t > warm_start_index) {
+            for u in 0..n_uc {
+                runoff_mm_s[u] = uc_rnof_mm_h[u][t].max(0.0) / DT_SECS;
+            }
+            river_model
+                .step(&runoff_mm_s, None, None, &included, DT_SECS, 2026)
+                .expect("regional GridRiverLakeFlow hourly step must succeed");
+
+            for (u, &flat_idx) in active_flat.iter().enumerate() {
+                let dt_acc = river_model.history.acctime[u].max(1.0);
+                cell_routed[flat_idx][t] = (river_model.history.discharge[u] / dt_acc).max(0.0);
+                cell_flood_depth_m[flat_idx][t] = (river_model.history.flddph[u] / dt_acc).max(0.0);
+            }
+        }
+        if t == warm_start_index {
             if let Some(warm_arr) = warm_channel_storage_m3 {
                 for (u, &flat_idx) in active_flat.iter().enumerate() {
                     if let Some(warm_vol) = warm_arr
                         .get(flat_idx)
                         .copied()
-                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
                     {
                         river_model.state.volwater[u] = warm_vol;
-                        river_model.state.wdsrf[u] = river_model.network.curves[u].depth(warm_vol);
-                        river_model.state.veloc[u] = river_model.state.veloc[u].clamp(-5.0, 5.0);
+                        let depth = river_model.network.curves[u].depth(warm_vol);
+                        river_model.state.wdsrf[u] = depth;
+                        river_model.state.veloc[u] = 0.0;
+                        river_model.state.acc_rnof[u] = 0.0;
+                        cell_routed[flat_idx][t] = 0.0;
+                        cell_flood_depth_m[flat_idx][t] =
+                            (depth - river_model.network.rivhgt[u]).max(0.0);
                     }
                 }
             }
         }
 
-        for u in 0..n_uc {
-            runoff_mm_s[u] = uc_rnof_mm_h[u][t].max(0.0) / DT_SECS;
-        }
-        river_model
-            .step(&runoff_mm_s, None, None, &included, DT_SECS, 2026)
-            .expect("regional GridRiverLakeFlow hourly step must succeed");
-
-        for (u, &flat_idx) in active_flat.iter().enumerate() {
-            let dt_acc = river_model.history.acctime[u].max(1.0);
-            let q = (river_model.history.discharge[u] / dt_acc).max(0.0);
-            let fd = (river_model.history.flddph[u] / dt_acc).max(0.0);
-
-            cell_routed[flat_idx][t] = q;
-            cell_flood_depth_m[flat_idx][t] = fd;
-        }
         if t == t0_record_idx {
             for (u, &flat_idx) in active_flat.iter().enumerate() {
                 storage_at_t0_m3[flat_idx] = river_model.state.volwater[u].max(0.0);
@@ -1993,10 +2037,10 @@ mod tests {
         let warm = solve_regional_grid_riverlake_with_warm(&grid, None, 24, Some(&warm_storage));
 
         assert!(
-            warm.outlet_discharge_m3s[24] > cold.outlet_discharge_m3s[24],
+            warm.outlet_discharge_m3s[25] > cold.outlet_discharge_m3s[25],
             "warm RiverState storage at T0 ({}) must produce higher HLL discharge than dry/cold ({})",
-            warm.outlet_discharge_m3s[24],
-            cold.outlet_discharge_m3s[24],
+            warm.outlet_discharge_m3s[25],
+            cold.outlet_discharge_m3s[25],
         );
     }
 
@@ -2149,11 +2193,184 @@ mod tests {
         let cold = solve_point_grid_riverlake_with_warm(31.1, 800.0, 5.0, &runoff, 6, None);
         let warm = solve_point_grid_riverlake_with_warm(31.1, 800.0, 5.0, &runoff, 6, Some(2.5e6));
         assert!(
-            warm.discharge_m3s[0] > cold.discharge_m3s[0] + 10.0,
-            "warm storage should initialize higher hour-0 discharge ({} vs {})",
-            warm.discharge_m3s[0],
-            cold.discharge_m3s[0]
+            warm.discharge_m3s[7] > cold.discharge_m3s[7] + 10.0,
+            "warm storage should raise discharge after its state timestamp ({} vs {})",
+            warm.discharge_m3s[7],
+            cold.discharge_m3s[7]
         );
-        assert!(warm.storage_at_t0_m3 > 0.0 && warm.storage_at_t0_m3 < 2.5e6);
+        assert_eq!(warm.storage_at_t0_m3, 2.5e6);
+        assert_eq!(warm.discharge_m3s[6], 0.0);
+    }
+
+    #[test]
+    fn point_warm_restart_ignores_prior_runoff_and_advances_only_after_snapshot() {
+        let mut prior_dry = vec![0.0; 10];
+        prior_dry[5..].fill(1.5);
+        let mut prior_wet = prior_dry.clone();
+        prior_wet[..=4].fill(30.0);
+        for storage in [0.0, 123456.0] {
+            let dry = solve_point_grid_riverlake_with_warm_at(
+                31.1,
+                800.0,
+                5.0,
+                &prior_dry,
+                7,
+                Some(storage),
+                4,
+            );
+            let wet = solve_point_grid_riverlake_with_warm_at(
+                31.1,
+                800.0,
+                5.0,
+                &prior_wet,
+                7,
+                Some(storage),
+                4,
+            );
+            let shifted = solve_point_grid_riverlake_with_warm_at(
+                31.1,
+                800.0,
+                5.0,
+                &prior_dry[4..],
+                3,
+                Some(storage),
+                0,
+            );
+            assert_eq!(dry.discharge_m3s[4..], wet.discharge_m3s[4..]);
+            assert_eq!(dry.discharge_m3s[4..], shifted.discharge_m3s);
+            assert_eq!(dry.storage_at_t0_m3, shifted.storage_at_t0_m3);
+            let at_snapshot = solve_point_grid_riverlake_with_warm_at(
+                31.1,
+                800.0,
+                5.0,
+                &prior_wet,
+                4,
+                Some(storage),
+                4,
+            );
+            assert_eq!(at_snapshot.storage_at_t0_m3, storage);
+        }
+    }
+
+    #[test]
+    fn regional_warm_restart_preserves_zero_and_snapshot_time_and_skips_missing_cells() {
+        let elevs = [
+            900.0, 1200.0, 1500.0, 1400.0, 1750.0, 2100.0, 2000.0, 2400.0, 2800.0,
+        ];
+        let mut dry = synthetic_catchment_grid(&elevs, 0.0, 8);
+        let mut wet = dry.clone();
+        for h in wet.cell_data.iter_mut().flatten() {
+            h.precipitation[..=4].fill(Some(30.0));
+        }
+        for storage in [0.0, 123456.0] {
+            let warm = vec![storage; 9];
+            let a = solve_regional_grid_riverlake_with_warm(&dry, None, 4, Some(&warm));
+            let b = solve_regional_grid_riverlake_with_warm(&wet, None, 4, Some(&warm));
+            assert_eq!(a.storage_at_t0_m3, warm);
+            assert_eq!(b.storage_at_t0_m3, warm);
+            assert_eq!(a.outlet_discharge_m3s[4..], b.outlet_discharge_m3s[4..]);
+            assert_eq!(a.outlet_discharge_m3s[4], 0.0);
+        }
+        for h in dry.cell_data.iter_mut().flatten() {
+            h.precipitation.fill(Some(2.0));
+        }
+        let cold = solve_regional_grid_riverlake_with_warm(&dry, None, 4, None);
+        let missing = solve_regional_grid_riverlake_with_warm(&dry, None, 4, Some(&[f64::NAN; 9]));
+        assert_eq!(cold.outlet_discharge_m3s, missing.outlet_discharge_m3s);
+        assert_eq!(cold.storage_at_t0_m3, missing.storage_at_t0_m3);
+    }
+    #[test]
+    fn regional_warm_restart_uses_land_snapshot_before_t0() {
+        use crate::model_run::{ColmHourlyOutputs, ColmRunMetadata};
+        let elevs = [
+            900.0, 1200.0, 1500.0, 1400.0, 1750.0, 2100.0, 2000.0, 2400.0, 2800.0,
+        ];
+        let grid = synthetic_catchment_grid(&elevs, 0.0, 8);
+        let start =
+            crate::nc_writer::iso_to_epoch_seconds(&grid.cell_data[0].as_ref().unwrap().time[4])
+                .unwrap();
+        let output = |runoff: Vec<f64>| ColmHourlyOutputs {
+            metadata: ColmRunMetadata {
+                case_dir: String::new(),
+                case_name: String::new(),
+                runtime_ms: 0,
+                landtype: 1,
+                runoff_scheme: 1,
+                init_mode: "warm_restart".into(),
+                history_files: Vec::new(),
+                matched_steps: 3,
+                simulation_start_epoch_s: Some(start),
+                surface_source: String::new(),
+                rawdata_path: None,
+                runtime_path: None,
+                model_id: None,
+                model_revision: None,
+                hybrid_enabled: false,
+                applied_parameter_count: 0,
+                t0_restart_nc: None,
+            },
+            soil_hydraulics: None,
+            rsur_mm_h: Vec::new(),
+            rsub_mm_h: Vec::new(),
+            rnof_mm_h: runoff,
+            qinfl_mm_h: Vec::new(),
+            h2osoi_surf_m3m3: Vec::new(),
+            h2osoi_root_m3m3: Vec::new(),
+            soil_sat_pct: Vec::new(),
+            scv_mm: Vec::new(),
+            snowdp_m: Vec::new(),
+            t_grnd_c: Vec::new(),
+            lfevpa_w_m2: Vec::new(),
+            fsena_w_m2: Vec::new(),
+            rnet_w_m2: Vec::new(),
+            etr_mm_h: Vec::new(),
+            zwt_m: Vec::new(),
+            wa_mm: Vec::new(),
+            wdsrf_mm: Vec::new(),
+            frcsat: Vec::new(),
+            rsur_ie_mm_h: Vec::new(),
+            rsur_se_mm_h: Vec::new(),
+            forc_snow_mm_h: Vec::new(),
+            fevpg_mm_h: Vec::new(),
+            fsno: Vec::new(),
+            snowmelt_mm_h: Vec::new(),
+            soil_liq_layers_m3m3: Vec::new(),
+            soil_temp_layers_c: Vec::new(),
+        };
+        let regional = |out: ColmHourlyOutputs| RegionalColmOutputs {
+            domain_mean: out.clone(),
+            cell_outputs: vec![Some(out); 9],
+            cell_surfaces: vec![None; 9],
+            init_diagnostics: Default::default(),
+        };
+        let mut runoff = vec![0.0; 8];
+        runoff[5..].fill(1.5);
+        let dry = regional(output(runoff.clone()));
+        runoff[..=4].fill(30.0);
+        let wet = regional(output(runoff.clone()));
+        let mut shifted_grid = grid.clone();
+        for h in shifted_grid.cell_data.iter_mut().flatten() {
+            h.time = h.time[4..].to_vec();
+            h.precipitation = h.precipitation[4..].to_vec();
+        }
+        let shifted = regional(output(runoff[4..].to_vec()));
+        for storage in [0.0, 123456.0] {
+            let warm = vec![storage; 9];
+            let a = solve_regional_grid_riverlake_with_warm(&grid, Some(&dry), 6, Some(&warm));
+            let b = solve_regional_grid_riverlake_with_warm(&grid, Some(&wet), 6, Some(&warm));
+            let c = solve_regional_grid_riverlake_with_warm(
+                &shifted_grid,
+                Some(&shifted),
+                2,
+                Some(&warm),
+            );
+            assert_eq!(a.outlet_discharge_m3s[4..], b.outlet_discharge_m3s[4..]);
+            assert_eq!(a.outlet_discharge_m3s[4..], c.outlet_discharge_m3s);
+            assert_eq!(a.storage_at_t0_m3, c.storage_at_t0_m3);
+            assert_ne!(a.storage_at_t0_m3, warm);
+            let at_snapshot =
+                solve_regional_grid_riverlake_with_warm(&grid, Some(&dry), 4, Some(&warm));
+            assert_eq!(at_snapshot.storage_at_t0_m3, warm);
+        }
     }
 }

@@ -1462,7 +1462,7 @@ fn execute(cmd: &str, opts: &Opts) -> Result<()> {
                 || rec.summary.id.starts_with("desktop_sched_");
             if is_scheduled_run {
                 let sched = forecast_store::load_schedule(&runs_dir);
-                let _ = forecast_store::prune_scheduled_runs(&runs_dir, sched.retention_runs);
+                forecast_store::prune_scheduled_runs(&runs_dir, sched.retention_runs)?;
                 let run_id_val = rec.summary.id.clone();
                 let saved_at_val = rec.summary.saved_at_iso.clone();
                 let _ = forecast_store::update_schedule_runtime(&runs_dir, |s| {

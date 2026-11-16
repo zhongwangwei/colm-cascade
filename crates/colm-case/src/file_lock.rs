@@ -5,6 +5,16 @@ use std::path::Path;
 /// Blocks until exclusively locked; closing the returned file releases the lock, including on exit.
 #[allow(unsafe_code)]
 pub fn exclusive(path: &Path) -> Result<std::fs::File> {
+    lock(path, false)?.context("blocking file lock was not acquired")
+}
+
+/// Return `None` if another owner holds the lock, without waiting.
+pub fn try_exclusive(path: &Path) -> Result<Option<std::fs::File>> {
+    lock(path, true)
+}
+
+#[allow(unsafe_code)]
+fn lock(path: &Path, nonblocking: bool) -> Result<Option<std::fs::File>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -20,10 +30,13 @@ pub fn exclusive(path: &Path) -> Result<std::fs::File> {
             fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
         }
         loop {
-            if unsafe { flock(file.as_raw_fd(), 2) } == 0 {
+            if unsafe { flock(file.as_raw_fd(), 2 | if nonblocking { 4 } else { 0 }) } == 0 {
                 break;
             }
             let error = std::io::Error::last_os_error();
+            if nonblocking && error.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
             if error.kind() != std::io::ErrorKind::Interrupted {
                 return Err(error).context("cannot lock file");
             }
@@ -61,7 +74,7 @@ pub fn exclusive(path: &Path) -> Result<std::fs::File> {
         if unsafe {
             LockFileEx(
                 file.as_raw_handle(),
-                2,
+                2 | u32::from(nonblocking),
                 0,
                 u32::MAX,
                 u32::MAX,
@@ -69,12 +82,16 @@ pub fn exclusive(path: &Path) -> Result<std::fs::File> {
             )
         } == 0
         {
-            return Err(std::io::Error::last_os_error()).context("cannot lock file");
+            let error = std::io::Error::last_os_error();
+            if nonblocking && error.raw_os_error() == Some(33) {
+                return Ok(None);
+            }
+            return Err(error).context("cannot lock file");
         }
     }
     #[cfg(not(any(unix, windows)))]
     anyhow::bail!("file locking is unsupported on this platform");
-    Ok(file)
+    Ok(Some(file))
 }
 
 #[cfg(test)]
@@ -88,6 +105,8 @@ mod tests {
         };
         let path = std::path::PathBuf::from(path);
         std::fs::write(path.with_extension("ready"), "ready").unwrap();
+        assert!(try_exclusive(&path).unwrap().is_none());
+        std::fs::write(path.with_extension("busy"), "busy").unwrap();
         let _lock = exclusive(&path).unwrap();
         std::fs::write(path.with_extension("done"), "done").unwrap();
     }
@@ -110,7 +129,7 @@ mod tests {
             .spawn()
             .unwrap();
         let began = std::time::Instant::now();
-        while !path.with_extension("ready").exists()
+        while !path.with_extension("busy").exists()
             && began.elapsed() < std::time::Duration::from_secs(5)
         {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -118,6 +137,7 @@ mod tests {
         assert!(path.with_extension("ready").exists());
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!path.with_extension("done").exists());
+        assert!(path.with_extension("busy").exists());
         drop(lock);
         while child.try_wait().unwrap().is_none()
             && began.elapsed() < std::time::Duration::from_secs(5)
@@ -129,10 +149,12 @@ mod tests {
         }
         assert!(child.wait().unwrap().success());
         assert!(path.with_extension("done").exists());
+        assert!(try_exclusive(&path).unwrap().is_some());
         for file in [
             &path,
             &path.with_extension("ready"),
             &path.with_extension("done"),
+            &path.with_extension("busy"),
         ] {
             std::fs::remove_file(file).unwrap();
         }

@@ -29,10 +29,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--runtime-probe", type=Path, required=True)
+    parser.add_argument("--forecast-probe", type=Path)
     opts = parser.parse_args()
     assert sys.platform == "linux", "link-wrapped NetCDF close regression requires Linux"
     cli, probe = opts.cli.resolve(), opts.runtime_probe.resolve()
     assert cli.is_file() and probe.is_file(), "build the current CLI and runtime probe first"
+    forecast_probe = (opts.forecast_probe or probe.with_name("forecast-close-probe")).resolve()
+    assert forecast_probe.is_file(), "build the current forecast probe first"
     checks = []
     with tempfile.TemporaryDirectory(prefix="colm-close-fault-") as temporary:
         temp = Path(temporary).resolve()
@@ -92,6 +95,15 @@ def main():
             assert "actual river history writer failed" in result.stderr, result.stderr
             assert "writer returned success" not in result.stdout
             checks.append(f"river history {injected}: production API returns failure ({evidence.strip()})")
+
+            for mode in ("point", "regional"):
+                forcing = temp / f"forecast-{mode}-{injected}.nc"
+                result, _ = run([forecast_probe, mode, forcing], forcing)
+                assert result.returncode == 0, result.stderr
+                result, evidence = run([forecast_probe, mode, forcing], forcing, injected)
+                assert result.returncode != 0, f"forecast {mode} writer swallowed close failure"
+                assert "writer returned success" not in result.stdout
+                checks.append(f"forecast {mode} {injected}: production writer rejects close failure ({evidence.strip()})")
 
             unchecked = temp / f"unchecked-{injected}.nc"
             result, evidence = run([probe, "unchecked", unchecked], unchecked, injected)

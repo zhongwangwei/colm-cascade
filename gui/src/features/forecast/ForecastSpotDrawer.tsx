@@ -15,6 +15,8 @@ import {
   computeCriticalRainfallIdAnalysis,
   computeHydroVerification,
   extractSimVerifySeries,
+  maskInvalidColmValues,
+  isColmValueValid,
   extractSpotSoilProfile,
   findOutletCell,
   formatCriticalIdCsv,
@@ -124,6 +126,21 @@ export type ForecastSpotDrawerProps = {
   ) => void;
 };
 
+function isCompatibleStationMatch(
+  obs: ForecastObservationRecord,
+  siteName: string,
+  lat: number,
+  lon: number,
+  allowCoordFallback: boolean,
+): boolean {
+  if (obs.lat.toFixed(4) !== lat.toFixed(4) || obs.lon.toFixed(4) !== lon.toFixed(4)) {
+    return false;
+  }
+  const targetClean = siteName.trim();
+  const savedClean = obs.siteName.trim();
+  return savedClean && targetClean ? savedClean === targetClean : allowCoordFallback;
+}
+
 function findSavedObservationForStation(
   savedObservations: ForecastObservationRecord[],
   siteName: string,
@@ -134,10 +151,17 @@ function findSavedObservationForStation(
   const candidateKeys = new Set(
     VERIFY_VARIABLE_OPTIONS.map((v) => buildObservationStationKey(siteName, lat, lon, v.id)),
   );
-  const byKey = savedObservations.find((o) => candidateKeys.has(o.stationKey));
+  const byKey = savedObservations.find(
+    (o) =>
+      candidateKeys.has(o.stationKey) &&
+      isCompatibleStationMatch(o, siteName, lat, lon, allowCoordFallback),
+  );
   if (byKey) return byKey;
-  if (!allowCoordFallback) return null;
-  return savedObservations.find((o) => Math.hypot(o.lat - lat, o.lon - lon) <= 0.05) ?? null;
+  return (
+    savedObservations.find((o) =>
+      isCompatibleStationMatch(o, siteName, lat, lon, allowCoordFallback),
+    ) ?? null
+  );
 }
 
 const EMPTY_SAVED_OBSERVATIONS: ForecastObservationRecord[] = [];
@@ -265,15 +289,42 @@ export default function ForecastSpotDrawer({
     return best;
   }, [stripCols, activeHourIdx]);
 
-  const routed = useMemo(() => targetSeries.routed_discharge_m3s ?? [], [targetSeries]);
-  const slopeFos = useMemo(() => targetSeries.min_slope_fos ?? [], [targetSeries]);
-  const colmRnof = useMemo(() => targetSeries.colm_rnof_mm_h ?? [], [targetSeries]);
-  const colmSoilSat = useMemo(() => targetSeries.colm_soil_sat_pct ?? [], [targetSeries]);
-  const colmSurf = useMemo(() => targetSeries.colm_h2osoi_surf_m3m3 ?? [], [targetSeries]);
-  const colmQinfl = useMemo(() => targetSeries.colm_qinfl_mm_h ?? [], [targetSeries]);
-  const colmScv = useMemo(() => targetSeries.colm_scv_mm ?? [], [targetSeries]);
-  const colmTgrnd = useMemo(() => targetSeries.colm_t_grnd_c ?? [], [targetSeries]);
-  const colmRnet = useMemo(() => targetSeries.colm_rnet_w_m2 ?? [], [targetSeries]);
+  const routed = useMemo(
+    () => maskInvalidColmValues(targetSeries, targetSeries.routed_discharge_m3s ?? []),
+    [targetSeries],
+  );
+  const slopeFos = useMemo(
+    () => maskInvalidColmValues(targetSeries, targetSeries.min_slope_fos ?? []),
+    [targetSeries],
+  );
+  const colmRnof = useMemo(
+    () => maskInvalidColmValues(targetSeries, targetSeries.colm_rnof_mm_h ?? []),
+    [targetSeries],
+  );
+  const colmSoilSat = useMemo(
+    () => maskInvalidColmValues(targetSeries, targetSeries.colm_soil_sat_pct ?? []),
+    [targetSeries],
+  );
+  const colmSurf = useMemo(
+    () => maskInvalidColmValues(targetSeries, targetSeries.colm_h2osoi_surf_m3m3 ?? []),
+    [targetSeries],
+  );
+  const colmQinfl = useMemo(
+    () => maskInvalidColmValues(targetSeries, targetSeries.colm_qinfl_mm_h ?? []),
+    [targetSeries],
+  );
+  const colmScv = useMemo(
+    () => maskInvalidColmValues(targetSeries, targetSeries.colm_scv_mm ?? []),
+    [targetSeries],
+  );
+  const colmTgrnd = useMemo(
+    () => maskInvalidColmValues(targetSeries, targetSeries.colm_t_grnd_c ?? []),
+    [targetSeries],
+  );
+  const colmRnet = useMemo(
+    () => maskInvalidColmValues(targetSeries, targetSeries.colm_rnet_w_m2 ?? []),
+    [targetSeries],
+  );
   const precipP10 = useMemo(() => targetSeries.precip_p10_mm_h ?? [], [targetSeries]);
   const precipP50 = useMemo(() => targetSeries.precip_p50_mm_h ?? [], [targetSeries]);
   const precipP90 = useMemo(() => targetSeries.precip_p90_mm_h ?? [], [targetSeries]);
@@ -281,7 +332,19 @@ export default function ForecastSpotDrawer({
   const hasHydro = Boolean(routed.length || slopeFos.length || report.summary.hydro_coupled);
   const hasColm = Boolean(report.summary.colm_executed || colmRnof.length > 0);
   const hasEnsemble = Boolean(precipP90.length > 0 && precipP10.length > 0);
-  const hydroEns = report.hydro_ensemble ?? null;
+  const hydroEns = useMemo(() => {
+    const ensemble = report.hydro_ensemble;
+    if (!ensemble || targetCell) return null;
+    return {
+      ...ensemble,
+      discharge_p10_m3s: maskInvalidColmValues(targetSeries, ensemble.discharge_p10_m3s),
+      discharge_p50_m3s: maskInvalidColmValues(targetSeries, ensemble.discharge_p50_m3s),
+      discharge_p90_m3s: maskInvalidColmValues(targetSeries, ensemble.discharge_p90_m3s),
+      runoff_p10_mm_h: maskInvalidColmValues(targetSeries, ensemble.runoff_p10_mm_h),
+      runoff_p50_mm_h: maskInvalidColmValues(targetSeries, ensemble.runoff_p50_mm_h),
+      runoff_p90_mm_h: maskInvalidColmValues(targetSeries, ensemble.runoff_p90_mm_h),
+    };
+  }, [report.hydro_ensemble, targetCell, targetSeries]);
   const hasHydroEns = Boolean(
     hydroEns &&
     hydroEns.member_count >= 2 &&
@@ -351,8 +414,26 @@ export default function ForecastSpotDrawer({
     [targetStationName, targetStationLat, targetStationLon, verifyVar],
   );
   const savedCurrentObs = useMemo(
-    () => savedObservations.find((o) => o.stationKey === currentStationKey) ?? null,
-    [savedObservations, currentStationKey],
+    () =>
+      savedObservations.find(
+        (o) =>
+          o.variable === verifyVar &&
+          isCompatibleStationMatch(
+            o,
+            targetStationName,
+            targetStationLat,
+            targetStationLon,
+            activeTargetKind !== 'cell',
+          ),
+      ) ?? null,
+    [
+      savedObservations,
+      verifyVar,
+      targetStationName,
+      targetStationLat,
+      targetStationLon,
+      activeTargetKind,
+    ],
   );
   const isCurrentObsSaved = Boolean(
     savedCurrentObs &&
@@ -369,7 +450,7 @@ export default function ForecastSpotDrawer({
     [obsCsvText, verifyVar],
   );
   const verifyEnsembleBands = useMemo(() => {
-    if (!hydroEns) return null;
+    if (!hydroEns || targetCell) return null;
     if (
       verifyVar === 'discharge' &&
       hydroEns.discharge_p90_m3s.length === targetSeries.epoch_s.length &&
@@ -393,25 +474,17 @@ export default function ForecastSpotDrawer({
       };
     }
     return null;
-  }, [hydroEns, verifyVar, targetSeries.epoch_s.length]);
+  }, [hydroEns, targetCell, verifyVar, targetSeries.epoch_s.length]);
   const verification = useMemo(
     () =>
       computeHydroVerification(
-        targetSeries.time_iso,
         targetSeries.epoch_s,
         simVerifySeries,
         parsedObsPoints,
         verifyEnsembleBands,
         { variable: verifyVar },
       ),
-    [
-      targetSeries.time_iso,
-      targetSeries.epoch_s,
-      simVerifySeries,
-      parsedObsPoints,
-      verifyEnsembleBands,
-      verifyVar,
-    ],
+    [targetSeries.epoch_s, simVerifySeries, parsedObsPoints, verifyEnsembleBands, verifyVar],
   );
 
   const onVerificationChangeRef = useRef(onVerificationChange);
@@ -438,13 +511,17 @@ export default function ForecastSpotDrawer({
   const handleSelectVerifyVar = (nextVar: VerifyVariableId) => {
     setVerifyVar(nextVar);
     manualVerifyEditRef.current = false;
-    const nextKey = buildObservationStationKey(
-      targetStationName,
-      targetStationLat,
-      targetStationLon,
-      nextVar,
+    const match = savedObservations.find(
+      (o) =>
+        o.variable === nextVar &&
+        isCompatibleStationMatch(
+          o,
+          targetStationName,
+          targetStationLat,
+          targetStationLon,
+          activeTargetKind !== 'cell',
+        ),
     );
-    const match = savedObservations.find((o) => o.stationKey === nextKey);
     if (match) {
       setObsCsvText(match.csvText);
     } else if (nextVar !== verifyVar) {
@@ -695,7 +772,7 @@ export default function ForecastSpotDrawer({
       }
       if (alignedBaseline && alignedBaseline.time_iso.length === t.length) {
         const baseSat = alignedBaseline.colm_soil_sat_pct?.length
-          ? alignedBaseline.colm_soil_sat_pct
+          ? maskInvalidColmValues(alignedBaseline, alignedBaseline.colm_soil_sat_pct)
           : alignedBaseline.saturation_proxy_pct;
         if (baseSat.length === t.length) {
           specs.push({
@@ -751,7 +828,7 @@ export default function ForecastSpotDrawer({
       }
       if (alignedBaseline && alignedBaseline.time_iso.length === t.length) {
         const baseTgrnd = alignedBaseline.colm_t_grnd_c?.length
-          ? alignedBaseline.colm_t_grnd_c
+          ? maskInvalidColmValues(alignedBaseline, alignedBaseline.colm_t_grnd_c)
           : alignedBaseline.temp_c;
         if (baseTgrnd.length === t.length) {
           specs.push({
@@ -942,10 +1019,12 @@ export default function ForecastSpotDrawer({
           width: 1.7,
           scale: 'y2',
         });
-        seriesList.push(alignedBaseline.routed_discharge_m3s);
+        seriesList.push(
+          maskInvalidColmValues(alignedBaseline, alignedBaseline.routed_discharge_m3s),
+        );
       } else {
         const baseRunoff = alignedBaseline.colm_rnof_mm_h?.length
-          ? alignedBaseline.colm_rnof_mm_h
+          ? maskInvalidColmValues(alignedBaseline, alignedBaseline.colm_rnof_mm_h)
           : alignedBaseline.runoff_proxy_mm_h;
         if (baseRunoff.length === t.length) {
           specs.push({
@@ -1047,7 +1126,7 @@ export default function ForecastSpotDrawer({
   };
 
   const handleExportTransectCsv = async () => {
-    if (!transectProfile) return;
+    if (!transectProfile || !isColmValueValid(targetSeries, clampedActiveHour)) return;
     const header = [
       'station_idx',
       'distance_km',
@@ -1074,8 +1153,8 @@ export default function ForecastSpotDrawer({
         st.elevationM.toFixed(1),
         st.slopeDeg.toFixed(1),
         st.precipMmH.toFixed(2),
-        st.runoffMmH.toFixed(2),
-        st.soilSatPct.toFixed(1),
+        isColmValueValid(targetSeries, clampedActiveHour) ? st.runoffMmH.toFixed(2) : '',
+        isColmValueValid(targetSeries, clampedActiveHour) ? st.soilSatPct.toFixed(1) : '',
         st.dischargeM3s != null ? formatDischargeM3s(st.dischargeM3s) : '',
         st.slopeFos != null ? st.slopeFos.toFixed(3) : '',
         st.riskScore.toFixed(1),
@@ -1190,20 +1269,26 @@ export default function ForecastSpotDrawer({
               const useQ = Boolean(
                 hasHydro &&
                 routed.length === targetSeries.time_iso.length &&
+                isColmValueValid(targetSeries, clampedActiveHour) &&
+                isColmValueValid(alignedBaseline, clampedActiveHour) &&
                 qBase &&
                 qBase.length === targetSeries.time_iso.length,
               );
-              const secondDelta = useQ
-                ? `ΔQ ${formatSignedDelta('discharge', (routed[clampedActiveHour] ?? 0) - (qBase?.[clampedActiveHour] ?? 0))} m³/s`
-                : `ΔR ${formatSignedDelta(
-                    'runoff',
-                    ((hasColm && colmRnof.length ? colmRnof : targetSeries.runoff_proxy_mm_h)[
-                      clampedActiveHour
-                    ] ?? 0) -
-                      ((alignedBaseline.colm_rnof_mm_h?.length
-                        ? alignedBaseline.colm_rnof_mm_h
-                        : alignedBaseline.runoff_proxy_mm_h)[clampedActiveHour] ?? 0),
-                  )} mm/h`;
+              const secondDelta =
+                !isColmValueValid(targetSeries, clampedActiveHour) ||
+                !isColmValueValid(alignedBaseline, clampedActiveHour)
+                  ? '—'
+                  : useQ
+                    ? `ΔQ ${formatSignedDelta('discharge', (routed[clampedActiveHour] ?? 0) - (qBase?.[clampedActiveHour] ?? 0))} m³/s`
+                    : `ΔR ${formatSignedDelta(
+                        'runoff',
+                        ((hasColm && colmRnof.length ? colmRnof : targetSeries.runoff_proxy_mm_h)[
+                          clampedActiveHour
+                        ] ?? 0) -
+                          ((alignedBaseline.colm_rnof_mm_h?.length
+                            ? maskInvalidColmValues(alignedBaseline, alignedBaseline.colm_rnof_mm_h)
+                            : alignedBaseline.runoff_proxy_mm_h)[clampedActiveHour] ?? 0),
+                      )} mm/h`;
               return (
                 <span className="wf-compare-badge" data-testid="spot-compare-badge">
                   ⚖ vs {compareLabel ?? compareReport.source_label} · ΔP{' '}
@@ -1316,7 +1401,9 @@ export default function ForecastSpotDrawer({
                       className={`wf-strip-td ${col.runoffMmH >= 2 ? 'is-runoff-hi' : ''} ${col.hourIndex === closestStripHour ? 'is-active' : ''}`}
                       onClick={() => onHourChange(col.hourIndex)}
                     >
-                      {col.runoffMmH.toFixed(1)}
+                      {isColmValueValid(targetSeries, col.hourIndex)
+                        ? col.runoffMmH.toFixed(1)
+                        : '—'}
                     </td>
                   ))}
                 </tr>
@@ -1328,7 +1415,7 @@ export default function ForecastSpotDrawer({
                       className={`wf-strip-td ${col.soilSatPct >= 85 ? 'is-sat-hi' : ''} ${col.hourIndex === closestStripHour ? 'is-active' : ''}`}
                       onClick={() => onHourChange(col.hourIndex)}
                     >
-                      {col.soilSatPct}%
+                      {isColmValueValid(targetSeries, col.hourIndex) ? `${col.soilSatPct}%` : '—'}
                     </td>
                   ))}
                 </tr>
@@ -1360,7 +1447,7 @@ export default function ForecastSpotDrawer({
                           className={`wf-strip-td ${col.hourIndex === closestStripHour ? 'is-active' : ''}`}
                           onClick={() => onHourChange(col.hourIndex)}
                         >
-                          {col.dischargeM3s != null
+                          {isColmValueValid(targetSeries, col.hourIndex) && col.dischargeM3s != null
                             ? Math.abs(col.dischargeM3s) < 10
                               ? formatDischargeM3s(col.dischargeM3s)
                               : Math.round(col.dischargeM3s).toString()
@@ -1376,7 +1463,9 @@ export default function ForecastSpotDrawer({
                           className={`wf-strip-td ${col.slopeFos != null && col.slopeFos < 1.3 ? 'is-fos-low' : ''} ${col.hourIndex === closestStripHour ? 'is-active' : ''}`}
                           onClick={() => onHourChange(col.hourIndex)}
                         >
-                          {col.slopeFos != null ? col.slopeFos.toFixed(2) : '—'}
+                          {isColmValueValid(targetSeries, col.hourIndex) && col.slopeFos != null
+                            ? col.slopeFos.toFixed(2)
+                            : '—'}
                         </td>
                       ))}
                     </tr>
@@ -1390,7 +1479,14 @@ export default function ForecastSpotDrawer({
                       className="wf-strip-risk-td"
                       onClick={() => onHourChange(col.hourIndex)}
                     >
-                      <span className={`wf-strip-risk-bar is-${col.riskLevel}`} />
+                      <span
+                        className={`wf-strip-risk-bar is-${col.riskLevel}`}
+                        style={{
+                          visibility: isColmValueValid(targetSeries, col.hourIndex)
+                            ? 'visible'
+                            : 'hidden',
+                        }}
+                      />
                     </td>
                   ))}
                 </tr>
@@ -1500,7 +1596,7 @@ export default function ForecastSpotDrawer({
                           if (!onSaveObservation || obsCsvText.trim().length === 0) return;
                           manualVerifyEditRef.current = false;
                           void onSaveObservation({
-                            stationKey: currentStationKey,
+                            stationKey: savedCurrentObs?.stationKey ?? currentStationKey,
                             siteName: targetStationName,
                             lat: targetStationLat,
                             lon: targetStationLon,
@@ -1538,7 +1634,7 @@ export default function ForecastSpotDrawer({
                             manualVerifyEditRef.current = true;
                             setObsCsvText('');
                             if (savedCurrentObs && onDeleteObservation) {
-                              void onDeleteObservation(currentStationKey);
+                              void onDeleteObservation(savedCurrentObs.stationKey);
                             }
                           }}
                         >
@@ -1890,7 +1986,7 @@ export default function ForecastSpotDrawer({
                 </div>
               ) : chartTab === 'transect' ? (
                 <div className="wf-transect-panel" data-testid="spatial-transect-panel">
-                  {!transectProfile ? (
+                  {!transectProfile || !isColmValueValid(targetSeries, clampedActiveHour) ? (
                     <div className="wf-transect-empty">
                       <p>
                         {en
@@ -2346,8 +2442,10 @@ export default function ForecastSpotDrawer({
                           </button>
                         </div>
                         <span className="wf-soil-probe-readout" data-testid="soil-heatmap-readout">
-                          {soilProfile.layerLabels[probeL]} · {probeIso} · {probeM.toFixed(3)} m³/m³
-                          ({probeSat.toFixed(0)}%) · {probeT.toFixed(1)}°C
+                          {soilProfile.layerLabels[probeL]} · {probeIso} ·{' '}
+                          {isColmValueValid(targetSeries, probeH)
+                            ? `${probeM.toFixed(3)} m³/m³ (${probeSat.toFixed(0)}%) · ${probeT.toFixed(1)}°C`
+                            : '—'}
                         </span>
                       </div>
                       <svg
@@ -2370,8 +2468,9 @@ export default function ForecastSpotDrawer({
                               {Array.from({ length: cols }, (_, hIdx) => {
                                 const satVal = soilProfile.saturationPct[lIdx]?.[hIdx] ?? 45;
                                 const tempVal = soilProfile.tempC[lIdx]?.[hIdx] ?? 12;
-                                const fill =
-                                  soilHeatmapMode === 'moisture'
+                                const fill = !isColmValueValid(targetSeries, hIdx)
+                                  ? 'transparent'
+                                  : soilHeatmapMode === 'moisture'
                                     ? soilMoistureColor(satVal)
                                     : soilTempColor(tempVal);
                                 const isProbe =

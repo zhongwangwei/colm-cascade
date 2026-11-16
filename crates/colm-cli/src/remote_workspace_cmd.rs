@@ -313,7 +313,7 @@ fn sandbox_script(dir: &str, cli: &str, workspace: &str, cpus: u32, case: Option
 echo execute > phase
 mkdir -p cargo-home home
 REGISTRY_SOURCE="${{CARGO_HOME:-$HOME/.cargo}}/registry"
-if [ -d "$REGISTRY_SOURCE" ]; then cp -a "$REGISTRY_SOURCE" cargo-home/; fi
+if [ -d "$REGISTRY_SOURCE" ]; then cp -R -P "$REGISTRY_SOURCE" cargo-home/; fi
 SANDBOX=(bwrap --ro-bind / / --tmpfs /tmp --tmpfs /var/tmp --tmpfs /run --tmpfs "$HOME" --ro-bind-try "$HOME/.cargo/bin" "$HOME/.cargo/bin" --ro-bind-try "${{RUSTUP_HOME:-$HOME/.rustup}}" "${{RUSTUP_HOME:-$HOME/.rustup}}" --bind {d} {d} --ro-bind {controller} {controller} {case_bind} --dev /dev --proc /proc --unshare-net --unshare-pid --die-with-parent --clearenv --setenv PATH "$PATH" --setenv HOME {d}/home --setenv CARGO_HOME {d}/cargo-home --setenv RUSTUP_HOME "${{RUSTUP_HOME:-$HOME/.rustup}}" --setenv CARGO_NET_OFFLINE true --setenv CARGO_BUILD_JOBS {cpus} --setenv OMP_NUM_THREADS {cpus} --setenv GIT_CONFIG_GLOBAL /dev/null --setenv GIT_CONFIG_SYSTEM /dev/null)
 if [ -n "${{CONDA_PREFIX:-}}" ] && [ "$CONDA_PREFIX" != "$HOME" ] && [ "$CONDA_PREFIX" != / ]; then
   SANDBOX+=(--ro-bind "$CONDA_PREFIX" "$CONDA_PREFIX" --setenv CONDA_PREFIX "$CONDA_PREFIX")
@@ -1001,6 +1001,10 @@ mod tests {
         let (root, ws) = fixture();
         let jobdir = root.join("jobs/stub");
         std::fs::create_dir_all(&jobdir).unwrap();
+        // Exercise registry staging without inheriting the runner's Cargo cache.
+        let cargo_home = root.join("stub-cargo");
+        std::fs::create_dir_all(cargo_home.join("registry")).unwrap();
+        std::fs::write(cargo_home.join("registry/fixture"), "registry fixture").unwrap();
         let bin = root.join("stub-bin");
         std::fs::create_dir_all(&bin).unwrap();
         let stub = bin.join("bwrap");
@@ -1011,6 +1015,20 @@ mod tests {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            cargo_home.join("registry/fixture"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("fixture", cargo_home.join("registry/link")).unwrap();
+        // Model a filesystem that cannot preserve archive metadata, as with NFS -> tmpfs.
+        let cp = bin.join("cp");
+        std::fs::write(
+            &cp,
+            "#!/bin/sh\nfor arg do\ncase \"$arg\" in -a|--archive) echo 'cp: preserving permissions: Operation not supported' >&2; exit 1;; esac\ndone\nexec /bin/cp \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cp, std::fs::Permissions::from_mode(0o755)).unwrap();
         let script = job::job_script(
             root.to_str().unwrap(),
             "stub",
@@ -1030,6 +1048,7 @@ mod tests {
             .arg(script)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("HOME", &ws.dir)
+            .env("CARGO_HOME", &cargo_home)
             .env("STUB_ARGS", jobdir.join("args"))
             .status()
             .unwrap();
@@ -1037,6 +1056,24 @@ mod tests {
             status.code(),
             Some(23),
             "sandbox failure must reach the scheduler"
+        );
+        assert_eq!(
+            std::fs::read_to_string(jobdir.join("cargo-home/registry/fixture")).unwrap(),
+            "registry fixture"
+        );
+        assert_ne!(
+            std::fs::metadata(jobdir.join("cargo-home/registry/fixture"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0,
+            "registry staging must retain executable files"
+        );
+        assert_eq!(
+            std::fs::read_link(jobdir.join("cargo-home/registry/link")).unwrap(),
+            std::path::PathBuf::from("fixture"),
+            "registry staging must retain symlinks without following them"
         );
         assert_eq!(
             std::fs::read_to_string(jobdir.join("exit_code"))

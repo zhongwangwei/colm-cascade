@@ -243,6 +243,7 @@ export async function executeForecastSimulation(
         sourceId: config.sourceId,
         sourceLabel,
         landtype: config.landtype,
+        rawdataPath: config.rawdataPath?.trim() || undefined,
         initMode: config.initMode,
         restartPath:
           config.initMode === 'warm_restart' && config.restartPath.trim()
@@ -270,7 +271,7 @@ export async function executeForecastSimulation(
         report,
         trigger,
       });
-      return { report, persistedId: saved?.id };
+      return { report, persistedId: saved.id };
     } finally {
       unlisten();
     }
@@ -580,7 +581,7 @@ export async function persistForecastRun(input: {
   hazardsFocus: HazardId[];
   report: ForecastReport;
   trigger?: 'manual' | 'scheduled';
-}): Promise<{ id: string } | null> {
+}): Promise<{ id: string }> {
   const randSuffix = Math.random().toString(36).slice(2, 7);
   const localRunId =
     input.trigger === 'scheduled'
@@ -609,42 +610,32 @@ export async function persistForecastRun(input: {
     },
     report: input.report,
   };
-  try {
-    if (hasBackend()) {
-      const rec = await invoke<ForecastPersistedRecord>('forecast_run_save', {
-        payloadJson: JSON.stringify(payload),
-        id: payload.id,
-      });
-      return { id: rec.summary.id };
-    }
-    const res = await fetchForecastApi('/api/forecast/runs', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+  if (hasBackend()) {
+    const rec = await invoke<ForecastPersistedRecord>('forecast_run_save', {
+      payloadJson: JSON.stringify(payload),
+      id: payload.id,
     });
-    const rec = (await res.json()) as ForecastPersistedRecord;
     return { id: rec.summary.id };
-  } catch {
-    return { id: localRunId };
   }
+  const res = await fetchForecastApi('/api/forecast/runs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const rec = (await res.json()) as ForecastPersistedRecord;
+  return { id: rec.summary.id };
 }
 
 export async function deletePersistedForecastRun(runId: string): Promise<void> {
+  // Missing backend records already succeed with { deleted: false }, including local-only runs.
+  // Archive and storage failures must reach the caller before it removes the local recovery copy.
   if (hasBackend()) {
-    try {
-      await invoke<{ deleted: boolean }>('forecast_run_delete', { id: runId });
-    } catch {
-      // ignore if only in localStorage
-    }
+    await invoke<{ deleted: boolean }>('forecast_run_delete', { id: runId });
     return;
   }
-  try {
-    await fetchForecastApi(`/api/forecast/runs/${encodeURIComponent(runId)}`, {
-      method: 'DELETE',
-    });
-  } catch {
-    // ignore
-  }
+  await fetchForecastApi(`/api/forecast/runs/${encodeURIComponent(runId)}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function exportForecastText(params: {

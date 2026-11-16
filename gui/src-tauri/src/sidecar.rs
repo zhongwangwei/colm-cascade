@@ -522,7 +522,7 @@ impl RunProcesses {
         }
         state.pending.remove(key);
         state.pids.insert(key.to_string(), pid);
-        crate::live_runs::record(key, pid);
+        crate::live_runs::record(key, pid, state.study_run_ids.get(key).map(String::as_str));
         Ok(true)
     }
 
@@ -566,7 +566,11 @@ impl RunProcesses {
             .lock()
             .map_err(|_| "run process registry poisoned")?;
         if state.has_live_run(key) {
-            state.startup_locks.entry(key.to_string()).or_insert(lock);
+            let pid = state.pids.get(key).copied();
+            let observed = state.startup_locks.entry(key.to_string()).or_insert(lock);
+            if let Some(pid) = pid {
+                crate::live_runs::bind_study_lock(pid, observed);
+            }
         }
         Ok(())
     }
@@ -950,7 +954,7 @@ fn terminate_process(pid: u32) -> Result<(), String> {
 
 /// 这个 PID 是否还是一个活进程（僵尸不算：已退出、只等父进程收尸）。
 #[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     if let Ok(output) = sidecar_command("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
@@ -971,7 +975,7 @@ fn process_alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     sidecar_command("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output()
@@ -982,7 +986,7 @@ fn process_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     sidecar_command("kill")
         .args(["-0", "--", &pid.to_string()])
         .stdout(Stdio::null())
@@ -996,7 +1000,7 @@ fn process_alive(pid: u32) -> bool {
 /// 只读一次，并在“核对 → 终止 → 收尾”之间复用：两次读之间锁可能被另一个调度器换掉，
 /// 拿两份不同的身份去先验后杀会自相矛盾。`run_id` 缺省表示升级前冻结的 CLI 写的旧锁，
 /// 那种锁只能按 PID、可执行文件和启动时间核对。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StudyLockSnapshot {
     pid: u32,
     executable: Option<String>,
@@ -1046,6 +1050,25 @@ fn read_study_lock(study_dir: &str) -> Option<StudyLockSnapshot> {
         started_unix,
         run_id: text("run_id"),
     })
+}
+
+/// Recover only the lock observed by the interrupted run, never a replacement scheduler's lock.
+pub(crate) fn recovery_study_lock(
+    study_dir: &str,
+    outer_pid: u32,
+    run_id: Option<&str>,
+    observed: Option<&StudyLockSnapshot>,
+) -> Result<Option<StudyLockSnapshot>, String> {
+    let lock = read_study_lock(study_dir);
+    if let Some(bare) = lock.as_ref().filter(|lock| lock.run_id.is_none()) {
+        bare_lock_matches_startup(bare, observed)?;
+    }
+    lock_identity_matches(
+        lock.as_ref(),
+        run_id,
+        Some(lock_owner_or_registered_pid(lock.as_ref(), outer_pid)),
+    )?;
+    Ok(lock)
 }
 
 /// 启动后观察第一次 `run.lock` 的间隔与窗口：150 ms × 33 次 ≈ 5 秒。
@@ -1192,25 +1215,32 @@ fn describe_lock_identity(lock: &StudyLockSnapshot) -> String {
     )
 }
 
+/// 验证通过后的锁记录指向的进程是否仍以同一可执行文件活着（用于停机和崩溃恢复统计）。
+pub(crate) fn study_lock_owner_alive(lock: Option<&StudyLockSnapshot>) -> bool {
+    let Some(lock) = lock else {
+        return false;
+    };
+    if !process_alive(lock.pid) {
+        return false;
+    }
+    lock.executable.as_deref().is_some_and(|expected| {
+        process_image_name(lock.pid).is_some_and(|image| {
+            std::path::Path::new(expected).file_name() == Some(OsStr::new(&image))
+        })
+    })
+}
+
 /// 停掉锁快照记录的调度器（冻结模型修订时是内层 CLI）。
 ///
 /// 调用方必须先拿同一份快照做过 [`lock_identity_matches`]：这一步只补上“PID 没被无关
 /// 程序复用”的最后一道可执行文件校验。锁可能来自旧调度器，PID 会被别的程序复用；只有
 /// 当前跑的可执行文件名与锁里记录的一致才动手，否则留给 CLI 收尾拒绝——宁可留下进程已停、
 /// 锁还在，也不误杀别的进程。
-fn terminate_study_lock_owner(lock: Option<&StudyLockSnapshot>) -> Result<(), String> {
+pub(crate) fn terminate_study_lock_owner(lock: Option<&StudyLockSnapshot>) -> Result<(), String> {
     let Some(lock) = lock else {
         return Ok(());
     };
-    if !process_alive(lock.pid) {
-        return Ok(());
-    }
-    let matches_recorded = lock.executable.as_deref().is_some_and(|expected| {
-        process_image_name(lock.pid).is_some_and(|image| {
-            std::path::Path::new(expected).file_name() == Some(OsStr::new(&image))
-        })
-    });
-    if !matches_recorded {
+    if !study_lock_owner_alive(Some(lock)) {
         return Ok(());
     }
     terminate_process_tree(lock.pid)?;
@@ -1222,7 +1252,7 @@ fn terminate_study_lock_owner(lock: Option<&StudyLockSnapshot>) -> Result<(), St
 
 /// 这个 PID 现在运行的可执行文件名，平台说不出来时为 `None`。
 #[cfg(unix)]
-fn process_image_name(pid: u32) -> Option<String> {
+pub(crate) fn process_image_name(pid: u32) -> Option<String> {
     let output = sidecar_command("ps")
         .args(["-o", "comm=", "-p", &pid.to_string()])
         .output()
@@ -1244,7 +1274,7 @@ fn process_image_name(pid: u32) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn process_image_name(pid: u32) -> Option<String> {
+pub(crate) fn process_image_name(pid: u32) -> Option<String> {
     let output = sidecar_command("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output()
@@ -1264,13 +1294,13 @@ fn process_image_name(pid: u32) -> Option<String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn process_image_name(_pid: u32) -> Option<String> {
+pub(crate) fn process_image_name(_pid: u32) -> Option<String> {
     None
 }
 
 /// 收尾：锁带运行 ID 时靠环境变量认领；旧锁只能把锁里的 PID 作为 `--pid`，因为 GUI
 /// 登记的外层 PID 可能只是外层包装，真正的持锁调度器在锁里。
-fn finalize_study_cancel(
+pub(crate) fn finalize_study_cancel(
     study_dir: &str,
     outer_pid: u32,
     run_id: Option<&str>,

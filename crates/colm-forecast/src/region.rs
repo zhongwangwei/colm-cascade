@@ -730,6 +730,29 @@ pub fn apply_stress_to_regional_grid(
             crate::client::apply_stress_to_hourly(cell, past_days, spec);
         }
     }
+    if !grid.ensemble_members.is_empty() {
+        for (cell_idx, cell_opt) in grid.cell_data.iter_mut().enumerate() {
+            let Some(cell) = cell_opt.as_mut() else {
+                continue;
+            };
+            let n = cell.time.len();
+            if n == 0 {
+                continue;
+            }
+            let t0 = cell
+                .t0_index_hint
+                .unwrap_or_else(|| (past_days as usize) * 24)
+                .min(n - 1);
+            let mem_cells: Vec<&HourlyData> = grid
+                .ensemble_members
+                .iter()
+                .filter_map(|m| m.cell_data.get(cell_idx).and_then(|o| o.as_ref()))
+                .collect();
+            if !mem_cells.is_empty() {
+                crate::client::recompute_ensemble_stats_with_members(cell, &mem_cells, t0);
+            }
+        }
+    }
 }
 
 const MAX_ZIP_ENTRIES: usize = 128;
@@ -831,6 +854,8 @@ pub fn find_primary_boundary_file(paths: &[PathBuf]) -> Option<&Path> {
 /// Compact hourly hydro-meteorological response trajectory for an individual active grid cell.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RegionalCellSeries {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colm_valid_from_epoch_s: Option<i64>,
     pub precip_mm_h: Vec<f64>,
     pub runoff_mm_h: Vec<f64>,
     pub soil_sat_pct: Vec<f64>,
@@ -1163,6 +1188,64 @@ mod tests {
             .to_string();
         assert!(err.contains("unsafe path traversal"), "{err}");
         let _ = fs::remove_dir_all(&tmp_bad);
+    }
+
+    #[test]
+    fn regional_stress_does_not_restore_probabilities_from_representative_members() {
+        let spec = RegionalGridSpec::build(
+            SpatialDomainKind::Bbox,
+            BoundingBox::validated(29.0, 116.0, 29.25, 116.25).unwrap(),
+            Some(0.25),
+            None,
+        )
+        .unwrap();
+        let member = HourlyData {
+            time: vec!["2026-11-12T00:00".into(), "2026-11-12T01:00".into()],
+            precipitation: vec![Some(0.0), Some(20.0)],
+            t0_index_hint: Some(1),
+            ..Default::default()
+        };
+        for count in [1, 51] {
+            let summary = HourlyData {
+                ensemble_member_count: Some(count),
+                precip_prob_ge3_pct: vec![Some(0.0), Some(100.0)],
+                prob_24h_ge25_pct: Some(0.0),
+                ..member.clone()
+            };
+            let mut grid = RegionalHourlyGrid::from_active_series(
+                spec.clone(),
+                vec![summary; spec.active_count()],
+            )
+            .unwrap();
+            grid.ensemble_members.push(RegionalEnsembleMemberGrid {
+                member_id: "member".into(),
+                weight: 1.0,
+                cell_data: grid
+                    .cell_data
+                    .iter()
+                    .map(|cell| cell.as_ref().map(|_| member.clone()))
+                    .collect(),
+            });
+            apply_stress_to_regional_grid(
+                &mut grid,
+                0,
+                crate::client::ForcingStressSpec {
+                    precip_multiplier: 3.0,
+                    ..Default::default()
+                },
+            );
+            for cell in grid.cell_data.iter().flatten() {
+                assert_eq!(cell.precipitation[1], Some(60.0));
+                assert_eq!(
+                    cell.prob_24h_ge25_pct,
+                    if count == 1 { Some(100.0) } else { None }
+                );
+                assert_eq!(
+                    cell.precip_prob_ge3_pct[1],
+                    if count == 1 { Some(100.0) } else { None }
+                );
+            }
+        }
     }
 
     fn tempfile_dir(label: &str) -> PathBuf {

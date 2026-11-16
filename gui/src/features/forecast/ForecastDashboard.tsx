@@ -21,6 +21,8 @@ import {
   formatRegionalGeoJson,
   hazardTitle,
   igbpLandtypeLabel,
+  isColmValueValid,
+  maskInvalidColmValues,
   overallRiskLevel,
   regionalCellBgColor,
   regionalCellMetricValue,
@@ -195,7 +197,7 @@ export default function ForecastDashboard({
     cell: RegionalCellSummary;
     hasRouting: boolean;
     mode: 'hydro' | 'routing';
-    data: [number[], ...number[][]];
+    data: uPlot.AlignedData;
     specs: ForecastSeriesSpec[];
     thresholds: ThresholdLine[];
     leftLabel: string;
@@ -206,6 +208,10 @@ export default function ForecastDashboard({
     if (!cell || !cs || !s.epoch_s.length || cs.precip_mm_h.length !== s.epoch_s.length) {
       return null;
     }
+    const cellValidity = {
+      epoch_s: s.epoch_s,
+      colm_valid_from_epoch_s: cs.colm_valid_from_epoch_s ?? s.colm_valid_from_epoch_s,
+    };
     const hasRouting = Boolean(
       regional?.hydro_coupled &&
       cs.routed_discharge_m3s &&
@@ -252,7 +258,7 @@ export default function ForecastDashboard({
         cell,
         hasRouting,
         mode,
-        data: [s.epoch_s, ...dataCols] as [number[], ...number[][]],
+        data: [s.epoch_s, ...dataCols.map((values) => maskInvalidColmValues(cellValidity, values))],
         specs,
         thresholds: [
           {
@@ -271,7 +277,12 @@ export default function ForecastDashboard({
       cell,
       hasRouting,
       mode,
-      data: [s.epoch_s, cs.precip_mm_h, cs.runoff_mm_h, cs.soil_sat_pct],
+      data: [
+        s.epoch_s,
+        cs.precip_mm_h,
+        maskInvalidColmValues(cellValidity, cs.runoff_mm_h),
+        maskInvalidColmValues(cellValidity, cs.soil_sat_pct),
+      ],
       specs: [
         {
           label: en ? 'Cell Precip (mm/h)' : '像元小时降水 (mm/h)',
@@ -304,14 +315,7 @@ export default function ForecastDashboard({
       leftLabel: 'mm/h',
       rightLabel: '%',
     };
-  }, [
-    regionalStats?.activeCell,
-    s.epoch_s,
-    s.routed_discharge_m3s,
-    regional?.hydro_coupled,
-    cellChartMode,
-    en,
-  ]);
+  }, [regionalStats?.activeCell, s, regional?.hydro_coupled, cellChartMode, en]);
 
   const activeCellTimeIdx =
     cellHoverIdx !== null && cellHoverIdx >= 0 && cellHoverIdx < s.time_iso.length
@@ -333,9 +337,9 @@ export default function ForecastDashboard({
             data: [
               s.epoch_s,
               s.precip_mm_h,
-              s.colm_rnof_mm_h ?? [],
-              s.colm_rsur_mm_h ?? [],
-              s.colm_soil_sat_pct ?? [],
+              maskInvalidColmValues(s, s.colm_rnof_mm_h ?? []),
+              maskInvalidColmValues(s, s.colm_rsur_mm_h ?? []),
+              maskInvalidColmValues(s, s.colm_soil_sat_pct ?? []),
             ],
             specs: [
               {
@@ -440,7 +444,10 @@ export default function ForecastDashboard({
             scale: 'y2',
           },
         ];
-        const dataCols: (number | null)[][] = [s.routed_discharge_m3s ?? [], s.min_slope_fos ?? []];
+        const dataCols: (number | null)[][] = [
+          maskInvalidColmValues(s, s.routed_discharge_m3s ?? []),
+          maskInvalidColmValues(s, s.min_slope_fos ?? []),
+        ];
         const bands: ForecastBandSpec[] = [];
         if (
           hasHydroEns &&
@@ -456,7 +463,7 @@ export default function ForecastDashboard({
             width: 1.4,
             scale: 'y',
           });
-          dataCols.push(hydroEns.discharge_p90_m3s);
+          dataCols.push(maskInvalidColmValues(s, hydroEns.discharge_p90_m3s));
           const q10Idx = dataCols.length + 1;
           specs.push({
             label: 'Q P10 (m³/s)',
@@ -465,7 +472,7 @@ export default function ForecastDashboard({
             width: 1.2,
             scale: 'y',
           });
-          dataCols.push(hydroEns.discharge_p10_m3s);
+          dataCols.push(maskInvalidColmValues(s, hydroEns.discharge_p10_m3s));
           bands.push({ series: [q90Idx, q10Idx], fill: 'rgba(2, 132, 199, 0.16)' });
         }
         return {
@@ -510,9 +517,9 @@ export default function ForecastDashboard({
               { label: 'Q P10 (m³/s)', stroke: '#94a3b8', dash: [3, 3], width: 1.3, scale: 'y' },
             ];
             const dataCols: (number | null)[][] = [
-              hydroEns.discharge_p90_m3s,
-              hydroEns.discharge_p50_m3s,
-              hydroEns.discharge_p10_m3s,
+              maskInvalidColmValues(s, hydroEns.discharge_p90_m3s),
+              maskInvalidColmValues(s, hydroEns.discharge_p50_m3s),
+              maskInvalidColmValues(s, hydroEns.discharge_p10_m3s),
             ];
             const bands: ForecastBandSpec[] = [
               { series: [1, 3], fill: 'rgba(245, 158, 11, 0.20)' },
@@ -542,9 +549,9 @@ export default function ForecastDashboard({
                 },
               );
               dataCols.push(
-                hydroEns.runoff_p90_mm_h,
-                hydroEns.runoff_p50_mm_h,
-                hydroEns.runoff_p10_mm_h,
+                maskInvalidColmValues(s, hydroEns.runoff_p90_mm_h),
+                maskInvalidColmValues(s, hydroEns.runoff_p50_mm_h),
+                maskInvalidColmValues(s, hydroEns.runoff_p10_mm_h),
               );
               bands.push({ series: [4, 6], fill: 'rgba(16, 185, 129, 0.14)' });
               rightLabel = 'mm/h';
@@ -562,9 +569,9 @@ export default function ForecastDashboard({
             return {
               data: [
                 s.epoch_s,
-                hydroEns.runoff_p90_mm_h,
-                hydroEns.runoff_p50_mm_h,
-                hydroEns.runoff_p10_mm_h,
+                maskInvalidColmValues(s, hydroEns.runoff_p90_mm_h),
+                maskInvalidColmValues(s, hydroEns.runoff_p50_mm_h),
+                maskInvalidColmValues(s, hydroEns.runoff_p10_mm_h),
               ],
               specs: [
                 {
@@ -595,7 +602,7 @@ export default function ForecastDashboard({
           }
         }
         return {
-          data: [s.epoch_s, s.colm_rnof_mm_h ?? s.runoff_proxy_mm_h],
+          data: [s.epoch_s, maskInvalidColmValues(s, s.colm_rnof_mm_h ?? s.runoff_proxy_mm_h)],
           specs: [
             {
               label: en ? 'Runoff (mm/h)' : '径流深 (mm/h)',
@@ -660,9 +667,9 @@ export default function ForecastDashboard({
         return {
           data: [
             s.epoch_s,
-            s.colm_h2osoi_surf_m3m3 ?? [],
-            s.colm_h2osoi_root_m3m3 ?? [],
-            s.colm_soil_sat_pct ?? s.saturation_proxy_pct,
+            maskInvalidColmValues(s, s.colm_h2osoi_surf_m3m3 ?? []),
+            maskInvalidColmValues(s, s.colm_h2osoi_root_m3m3 ?? []),
+            maskInvalidColmValues(s, s.colm_soil_sat_pct ?? s.saturation_proxy_pct),
           ],
           specs: [
             {
@@ -698,7 +705,12 @@ export default function ForecastDashboard({
         };
       case 'snow':
         return {
-          data: [s.epoch_s, s.colm_scv_mm ?? [], s.colm_t_grnd_c ?? s.temp_c, s.temp_c],
+          data: [
+            s.epoch_s,
+            maskInvalidColmValues(s, s.colm_scv_mm ?? []),
+            maskInvalidColmValues(s, s.colm_t_grnd_c ?? s.temp_c),
+            s.temp_c,
+          ],
           specs: [
             {
               label: en ? 'CoLM SWE f_scv (mm)' : 'CoLM 雪水当量 f_scv (mm)',
@@ -736,9 +748,9 @@ export default function ForecastDashboard({
         return {
           data: [
             s.epoch_s,
-            s.colm_rnet_w_m2 ?? s.sw_down_w_m2,
-            s.colm_lfevpa_w_m2 ?? [],
-            s.colm_fsena_w_m2 ?? [],
+            maskInvalidColmValues(s, s.colm_rnet_w_m2 ?? s.sw_down_w_m2),
+            maskInvalidColmValues(s, s.colm_lfevpa_w_m2 ?? []),
+            maskInvalidColmValues(s, s.colm_fsena_w_m2 ?? []),
           ],
           specs: [
             {
@@ -859,8 +871,9 @@ export default function ForecastDashboard({
       if (
         tableFilter === 'risk' &&
         s.precip_mm_h[i] < 1.0 &&
-        (s.colm_rnof_mm_h?.[i] ?? 0) < 0.1 &&
-        (s.colm_soil_sat_pct?.[i] ?? s.saturation_proxy_pct[i]) < 55.0 &&
+        (!isColmValueValid(s, i) || (s.colm_rnof_mm_h?.[i] ?? 0) < 0.1) &&
+        (!isColmValueValid(s, i) ||
+          (s.colm_soil_sat_pct?.[i] ?? s.saturation_proxy_pct[i]) < 55.0) &&
         Math.abs(s.temp_c[i]) > 1.0
       ) {
         continue;
@@ -881,6 +894,8 @@ export default function ForecastDashboard({
       const lookup = new Map<number, number>();
       const rs = run.report.series;
       for (let i = 0; i < rs.epoch_s.length; i++) {
+        if ((compareMetric === 'runoff' || compareMetric === 'api') && !isColmValueValid(rs, i))
+          continue;
         const val =
           compareMetric === 'precip'
             ? rs.precip_mm_h[i]
@@ -1673,18 +1688,40 @@ export default function ForecastDashboard({
                 {hasColm && (
                   <>
                     <span>
-                      f_rnof: <strong>{s.colm_rnof_mm_h?.[activeIdx] ?? 0} mm/h</strong>
+                      f_rnof:{' '}
+                      <strong>
+                        {isColmValueValid(s, activeIdx)
+                          ? (s.colm_rnof_mm_h?.[activeIdx] ?? '—')
+                          : '—'}{' '}
+                        mm/h
+                      </strong>
                     </span>
                     <span>
                       h2osoi(0-10):{' '}
-                      <strong>{s.colm_h2osoi_surf_m3m3?.[activeIdx] ?? 0} m³/m³</strong>
+                      <strong>
+                        {isColmValueValid(s, activeIdx)
+                          ? (s.colm_h2osoi_surf_m3m3?.[activeIdx] ?? '—')
+                          : '—'}{' '}
+                        m³/m³
+                      </strong>
                     </span>
                     <span>
                       {en ? 'CoLM Sat' : '土壤饱和度'}:{' '}
-                      <strong>{s.colm_soil_sat_pct?.[activeIdx] ?? 0}%</strong>
+                      <strong>
+                        {isColmValueValid(s, activeIdx)
+                          ? (s.colm_soil_sat_pct?.[activeIdx] ?? '—')
+                          : '—'}
+                        %
+                      </strong>
                     </span>
                     <span>
-                      f_t_grnd: <strong>{s.colm_t_grnd_c?.[activeIdx] ?? 0} °C</strong>
+                      f_t_grnd:{' '}
+                      <strong>
+                        {isColmValueValid(s, activeIdx)
+                          ? (s.colm_t_grnd_c?.[activeIdx] ?? '—')
+                          : '—'}{' '}
+                        °C
+                      </strong>
                     </span>
                   </>
                 )}
@@ -2516,23 +2553,56 @@ export default function ForecastDashboard({
                     <span>
                       {en ? 'Runoff' : '径流'}:{' '}
                       <strong>
-                        {cellDrilldownChart.cell.cell_series?.runoff_mm_h[activeCellTimeIdx] ?? 0}{' '}
+                        {isColmValueValid(
+                          {
+                            epoch_s: s.epoch_s,
+                            colm_valid_from_epoch_s:
+                              cellDrilldownChart.cell.cell_series?.colm_valid_from_epoch_s ??
+                              s.colm_valid_from_epoch_s,
+                          },
+                          activeCellTimeIdx,
+                        )
+                          ? (cellDrilldownChart.cell.cell_series?.runoff_mm_h[activeCellTimeIdx] ??
+                            '—')
+                          : '—'}{' '}
                         mm/h
                       </strong>
                     </span>
                     <span>
                       {en ? 'Soil Sat' : '饱和度'}:{' '}
                       <strong>
-                        {cellDrilldownChart.cell.cell_series?.soil_sat_pct[activeCellTimeIdx] ?? 0}%
+                        {isColmValueValid(
+                          {
+                            epoch_s: s.epoch_s,
+                            colm_valid_from_epoch_s:
+                              cellDrilldownChart.cell.cell_series?.colm_valid_from_epoch_s ??
+                              s.colm_valid_from_epoch_s,
+                          },
+                          activeCellTimeIdx,
+                        )
+                          ? (cellDrilldownChart.cell.cell_series?.soil_sat_pct[activeCellTimeIdx] ??
+                            '—')
+                          : '—'}
+                        %
                       </strong>
                     </span>
                     {cellDrilldownChart.hasRouting && (
                       <span>
                         {en ? 'Cell Q' : '像元流量'}:{' '}
                         <strong>
-                          {cellDrilldownChart.cell.cell_series?.routed_discharge_m3s?.[
-                            activeCellTimeIdx
-                          ] ?? 0}{' '}
+                          {isColmValueValid(
+                            {
+                              epoch_s: s.epoch_s,
+                              colm_valid_from_epoch_s:
+                                cellDrilldownChart.cell.cell_series?.colm_valid_from_epoch_s ??
+                                s.colm_valid_from_epoch_s,
+                            },
+                            activeCellTimeIdx,
+                          )
+                            ? (cellDrilldownChart.cell.cell_series?.routed_discharge_m3s?.[
+                                activeCellTimeIdx
+                              ] ?? '—')
+                            : '—'}{' '}
                           m³/s
                         </strong>
                       </span>
@@ -2606,7 +2676,11 @@ export default function ForecastDashboard({
             <ForecastLineChart
               data={
                 hasColm
-                  ? [s.epoch_s, s.colm_soil_sat_pct ?? [], s.colm_rnof_mm_h ?? []]
+                  ? [
+                      s.epoch_s,
+                      maskInvalidColmValues(s, s.colm_soil_sat_pct ?? []),
+                      maskInvalidColmValues(s, s.colm_rnof_mm_h ?? []),
+                    ]
                   : [s.epoch_s, s.saturation_proxy_pct, s.runoff_proxy_mm_h]
               }
               seriesSpecs={[
@@ -2823,11 +2897,15 @@ export default function ForecastDashboard({
                       <td>{s.api_mm[i]}</td>
                       {hasColm ? (
                         <>
-                          <td>{s.colm_rnof_mm_h?.[i] ?? 0}</td>
-                          <td>{s.colm_h2osoi_surf_m3m3?.[i] ?? 0}</td>
-                          <td>{s.colm_soil_sat_pct?.[i] ?? 0}%</td>
-                          <td>{s.colm_scv_mm?.[i] ?? 0}</td>
-                          <td>{s.colm_t_grnd_c?.[i] ?? 0}</td>
+                          <td>{isColmValueValid(s, i) ? (s.colm_rnof_mm_h?.[i] ?? '—') : '—'}</td>
+                          <td>
+                            {isColmValueValid(s, i) ? (s.colm_h2osoi_surf_m3m3?.[i] ?? '—') : '—'}
+                          </td>
+                          <td>
+                            {isColmValueValid(s, i) ? (s.colm_soil_sat_pct?.[i] ?? '—') : '—'}%
+                          </td>
+                          <td>{isColmValueValid(s, i) ? (s.colm_scv_mm?.[i] ?? '—') : '—'}</td>
+                          <td>{isColmValueValid(s, i) ? (s.colm_t_grnd_c?.[i] ?? '—') : '—'}</td>
                         </>
                       ) : (
                         <td>{s.saturation_proxy_pct[i]}%</td>

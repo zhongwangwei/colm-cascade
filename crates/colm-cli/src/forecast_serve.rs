@@ -74,6 +74,19 @@ struct JobHub {
 impl JobHub {
     fn push_event(&self, event_type: &str, payload: Value, mark_terminal: bool) {
         let mut guard = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+        self.push_event_locked(&mut guard, event_type, payload, mark_terminal);
+    }
+
+    fn push_event_locked(
+        &self,
+        guard: &mut JobEntry,
+        event_type: &str,
+        payload: Value,
+        mark_terminal: bool,
+    ) {
+        if guard.terminal {
+            return;
+        }
         let id = guard.events.len() + 1;
         guard.events.push(JobEventItem {
             id,
@@ -1324,13 +1337,17 @@ fn start_forecast_job_with_kind(
     }
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .context("Failed spawning colm-cli forecast-fetch")?;
-    {
+    let mut child = {
         let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.cancelled {
+            return Ok(job_id);
+        }
+        let child = colm_kernel::run::top_level_sidecar(&mut cmd)
+            .spawn()
+            .context("Failed spawning colm-cli forecast-fetch")?;
         guard.child_pid = Some(child.id());
-    }
+        child
+    };
 
     let worker_job_id = job_id.clone();
     let worker_work_dir = run_work_dir.clone();
@@ -1386,6 +1403,9 @@ fn execute_child_job(
                 let msg = parts.next().unwrap_or("").trim().to_string();
                 {
                     let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.terminal {
+                        continue;
+                    }
                     guard.snapshot.stage = stage;
                     guard.snapshot.progress = progress;
                     if !msg.is_empty() {
@@ -1406,6 +1426,9 @@ fn execute_child_job(
                 if !clean.is_empty() {
                     {
                         let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.terminal {
+                            continue;
+                        }
                         if guard.snapshot.lines.len() >= 120 {
                             guard.snapshot.lines.remove(0);
                         }
@@ -1420,19 +1443,34 @@ fn execute_child_job(
     let status = child.wait();
     let stdout_bytes = stdout_thread.join().unwrap_or_default();
 
-    let was_cancelled = hub
-        .entry
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .cancelled;
-    if was_cancelled {
-        hub.push_event("cancelled", json!({ "jobId": job_id }), true);
+    finish_child_job(
+        job_id,
+        status,
+        &stdout_bytes,
+        hub,
+        runs_dir,
+        run_work_dir,
+        params_json,
+    );
+}
+
+fn finish_child_job(
+    job_id: String,
+    status: std::io::Result<std::process::ExitStatus>,
+    stdout_bytes: &[u8],
+    hub: &JobHub,
+    runs_dir: &Path,
+    run_work_dir: &Path,
+    params_json: Value,
+) {
+    let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.terminal {
         return;
     }
 
     match status {
         Ok(exit) if exit.success() => {
-            let raw_str = String::from_utf8_lossy(&stdout_bytes);
+            let raw_str = String::from_utf8_lossy(stdout_bytes);
             match serde_json::from_str::<ForecastReport>(raw_str.trim()) {
                 Ok(report) => {
                     let saved = forecast_store::save_run(
@@ -1442,42 +1480,51 @@ fn execute_child_job(
                         params_json,
                         report.clone(),
                     )
-                    .ok();
-                    if let Some(ref rec) = saved {
-                        forecast_store::archive_warm_snapshot_for_run(
-                            runs_dir,
-                            &rec.summary.id,
-                            &report,
-                        );
-                        let case_scratch = run_work_dir.join("colm_case");
-                        if case_scratch.is_dir() {
-                            let _ = std::fs::remove_dir_all(&case_scratch);
-                        }
-                        let _ = forecast_store::evaluate_and_record_alert(
-                            runs_dir,
-                            &rec.summary,
-                            &report,
-                        );
+                    .and_then(|rec| {
                         if job_id.starts_with("job_sched_") {
                             let sched = forecast_store::load_schedule(runs_dir);
-                            let _ = forecast_store::prune_scheduled_runs(
-                                runs_dir,
-                                sched.retention_runs,
-                            );
-                            let run_id_val = rec.summary.id.clone();
-                            let saved_at = rec.summary.saved_at_iso.clone();
-                            let _ = forecast_store::update_schedule_runtime(runs_dir, |s| {
-                                s.last_status = Some("ok".to_string());
-                                s.last_error = None;
-                                s.last_run_at_iso = Some(saved_at.clone());
-                                s.last_run_epoch_s = Some(forecast_store::now_epoch_s());
-                                s.last_run_id = Some(run_id_val.clone());
-                            });
+                            forecast_store::prune_scheduled_runs(runs_dir, sched.retention_runs)?;
                         }
+                        Ok(rec)
+                    });
+                    let rec = match saved {
+                        Ok(rec) => rec,
+                        Err(err) => {
+                            let msg = format!("Failed to save forecast result: {err:#}");
+                            if job_id.starts_with("job_sched_") {
+                                let _ = forecast_store::update_schedule_runtime(runs_dir, |s| {
+                                    s.last_status = Some("error".to_string());
+                                    s.last_error = Some(msg.clone());
+                                });
+                            }
+                            guard.snapshot.status = "error".to_string();
+                            guard.snapshot.error = Some(msg.clone());
+                            hub.push_event_locked(
+                                &mut guard,
+                                "error",
+                                json!({ "error": msg }),
+                                true,
+                            );
+                            return;
+                        }
+                    };
+                    let case_scratch = run_work_dir.join("colm_case");
+                    if case_scratch.is_dir() {
+                        let _ = std::fs::remove_dir_all(&case_scratch);
                     }
-                    let run_id = saved.map(|r| r.summary.id);
+                    let _ =
+                        forecast_store::evaluate_and_record_alert(runs_dir, &rec.summary, &report);
+                    if job_id.starts_with("job_sched_") {
+                        let _ = forecast_store::update_schedule_runtime(runs_dir, |s| {
+                            s.last_status = Some("ok".to_string());
+                            s.last_error = None;
+                            s.last_run_at_iso = Some(rec.summary.saved_at_iso.clone());
+                            s.last_run_epoch_s = Some(forecast_store::now_epoch_s());
+                            s.last_run_id = Some(rec.summary.id.clone());
+                        });
+                    }
+                    let run_id = Some(rec.summary.id);
                     {
-                        let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
                         guard.snapshot.status = "done".to_string();
                         guard.snapshot.stage = 4;
                         guard.snapshot.progress = 100;
@@ -1485,7 +1532,8 @@ fn execute_child_job(
                         guard.snapshot.run_id = run_id.clone();
                         guard.snapshot.report = Some(report.clone());
                     }
-                    hub.push_event(
+                    hub.push_event_locked(
+                        &mut guard,
                         "done",
                         json!({
                             "jobId": job_id,
@@ -1504,17 +1552,15 @@ fn execute_child_job(
                         });
                     }
                     {
-                        let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
                         guard.snapshot.status = "error".to_string();
                         guard.snapshot.error = Some(msg.clone());
                     }
-                    hub.push_event("error", json!({ "error": msg }), true);
+                    hub.push_event_locked(&mut guard, "error", json!({ "error": msg }), true);
                 }
             }
         }
         Ok(exit) => {
             let err_tail = {
-                let guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
                 guard
                     .snapshot
                     .lines
@@ -1540,11 +1586,10 @@ fn execute_child_job(
                 });
             }
             {
-                let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
                 guard.snapshot.status = "error".to_string();
                 guard.snapshot.error = Some(msg.clone());
             }
-            hub.push_event("error", json!({ "error": msg }), true);
+            hub.push_event_locked(&mut guard, "error", json!({ "error": msg }), true);
         }
         Err(err) => {
             let msg = format!("Failed waiting on forecast process: {err}");
@@ -1555,11 +1600,10 @@ fn execute_child_job(
                 });
             }
             {
-                let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
                 guard.snapshot.status = "error".to_string();
                 guard.snapshot.error = Some(msg.clone());
             }
-            hub.push_event("error", json!({ "error": msg }), true);
+            hub.push_event_locked(&mut guard, "error", json!({ "error": msg }), true);
         }
     }
 }
@@ -1572,36 +1616,79 @@ fn cancel_forecast_job(job_id: &str, state: &AppState) -> Result<bool> {
         .get(job_id)
         .cloned()
         .with_context(|| format!("Forecast job '{job_id}' not found"))?;
-    let pid = {
-        let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.terminal {
-            return Ok(false);
-        }
-        guard.cancelled = true;
-        guard.snapshot.status = "cancelled".to_string();
-        guard.snapshot.message = "Cancelled by user".to_string();
-        guard.child_pid
-    };
-    if let Some(pid) = pid {
-        terminate_pid(pid);
+    cancel_job(&hub, job_id, terminate_pid)
+}
+
+fn cancel_job(
+    hub: &JobHub,
+    job_id: &str,
+    terminate: impl FnOnce(u32) -> Result<()>,
+) -> Result<bool> {
+    // Completion and cancellation share this lock through persistence and the terminal event.
+    let mut guard = hub.entry.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.terminal {
+        return Ok(false);
     }
-    hub.push_event("cancelled", json!({ "jobId": job_id }), true);
+    if let Some(pid) = guard.child_pid {
+        terminate(pid)?;
+    }
+    guard.cancelled = true;
+    guard.snapshot.status = "cancelled".to_string();
+    guard.snapshot.message = "Cancelled by user".to_string();
+    hub.push_event_locked(&mut guard, "cancelled", json!({ "jobId": job_id }), true);
     Ok(true)
 }
 
-fn terminate_pid(pid: u32) {
+#[cfg(unix)]
+fn forecast_process_group_alive(pid: u32) -> Result<bool> {
+    let output = Command::new("ps")
+        .args(["-A", "-o", "pgid=,stat="])
+        .output()?;
+    if !output.status.success() {
+        bail!("Cannot inspect forecast process group {pid}");
+    }
+    let group = pid.to_string();
+    Ok(String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next() == Some(group.as_str())
+            && fields.next().is_some_and(|state| !state.starts_with('Z'))
+    }))
+}
+
+fn terminate_pid(pid: u32) -> Result<()> {
     #[cfg(unix)]
     {
-        let mut cmd = Command::new("kill");
-        colm_kernel::run::no_console(&mut cmd);
-        let _ = cmd.args(["-TERM", &pid.to_string()]).status();
+        let group = format!("-{pid}");
+        for signal in ["-TERM", "-KILL"] {
+            let status = Command::new("kill")
+                .args([signal, "--", &group])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            if !status.success() && forecast_process_group_alive(pid)? {
+                bail!("Cannot send {signal} to forecast process group {pid}");
+            }
+            for _ in 0..20 {
+                if !forecast_process_group_alive(pid)? {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        bail!("Forecast process group {pid} did not stop");
     }
     #[cfg(windows)]
     {
         let mut cmd = Command::new("taskkill");
         colm_kernel::run::no_console(&mut cmd);
-        let _ = cmd.args(["/PID", &pid.to_string(), "/T", "/F"]).status();
+        let status = cmd.args(["/PID", &pid.to_string(), "/T", "/F"]).status()?;
+        if !status.success() {
+            bail!("Cannot stop forecast process tree {pid}: {status}");
+        }
+        Ok(())
     }
+    #[cfg(not(any(unix, windows)))]
+    bail!("Forecast process cancellation is unsupported on this platform: {pid}")
 }
 
 fn stream_job_sse(
@@ -1974,6 +2061,224 @@ fn mime_for_path(path: &Path) -> &'static str {
 mod tests {
     use super::*;
     use colm_forecast::HourlyData;
+
+    fn pending_hub() -> Arc<JobHub> {
+        Arc::new(JobHub {
+            entry: Mutex::new(JobEntry {
+                snapshot: JobSnapshot {
+                    job_id: "cancel_race".into(),
+                    status: "running".into(),
+                    stage: 1,
+                    progress: 10,
+                    message: String::new(),
+                    lines: vec![],
+                    run_id: None,
+                    report: None,
+                    error: None,
+                },
+                events: vec![],
+                child_pid: Some(42),
+                cancelled: false,
+                terminal: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn successful_exit() -> std::process::ExitStatus {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(0)
+    }
+
+    #[test]
+    fn failed_cancellation_leaves_worker_able_to_finish() {
+        let hub = pending_hub();
+        let dir = temp_dir("failed_cancel");
+        assert!(cancel_job(&hub, "cancel_race", |_| bail!("signal failed")).is_err());
+        {
+            let guard = hub.entry.lock().unwrap();
+            assert!(!guard.cancelled && !guard.terminal);
+            assert_eq!(guard.snapshot.status, "running");
+            assert!(guard.events.is_empty());
+        }
+        finish_child_job(
+            "cancel_race".into(),
+            Ok(successful_exit()),
+            &serde_json::to_vec(&sample_report("Cancel test")).unwrap(),
+            &hub,
+            &dir,
+            &dir.join("work"),
+            Value::Null,
+        );
+        let guard = hub.entry.lock().unwrap();
+        assert!(guard.terminal);
+        assert_eq!(guard.snapshot.status, "done");
+        assert_eq!(guard.events.len(), 1);
+        assert!(forecast_store::get_run(&dir, "cancel_race").is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_failure_reports_error_and_preserves_scratch() {
+        let hub = pending_hub();
+        let dir = temp_dir("failed_persist");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".store"), b"block store directory").unwrap();
+        let work = dir.join("work");
+        fs::create_dir_all(work.join("colm_case")).unwrap();
+        let scratch = work.join("colm_case/state.nc");
+        fs::write(&scratch, b"recoverable model state").unwrap();
+        finish_child_job(
+            "cancel_race".into(),
+            Ok(successful_exit()),
+            &serde_json::to_vec(&sample_report("Save test")).unwrap(),
+            &hub,
+            &dir,
+            &work,
+            Value::Null,
+        );
+        let guard = hub.entry.lock().unwrap();
+        assert!(guard.terminal);
+        assert_eq!(guard.snapshot.status, "error");
+        assert!(guard
+            .snapshot
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("Failed to save"));
+        assert_eq!(guard.events.len(), 1);
+        assert!(guard.snapshot.run_id.is_none());
+        assert_eq!(fs::read(scratch).unwrap(), b"recoverable model state");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancellation_wins_without_persisting_a_late_result() {
+        let hub = pending_hub();
+        let dir = temp_dir("cancel_wins");
+        let payload = serde_json::to_vec(&sample_report("Cancel test")).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let cancel_hub = &hub;
+            let cancel = scope.spawn(move || {
+                cancel_job(cancel_hub, "cancel_race", |_| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let finish = scope.spawn(|| {
+                finish_child_job(
+                    "cancel_race".into(),
+                    Ok(successful_exit()),
+                    &payload,
+                    &hub,
+                    &dir,
+                    &dir.join("work"),
+                    Value::Null,
+                )
+            });
+            release_tx.send(()).unwrap();
+            assert!(cancel.join().unwrap().unwrap());
+            finish.join().unwrap();
+        });
+        let guard = hub.entry.lock().unwrap();
+        assert_eq!(guard.snapshot.status, "cancelled");
+        assert!(guard.terminal && guard.cancelled);
+        assert_eq!(guard.events.len(), 1);
+        assert_eq!(guard.events[0].event_type, "cancelled");
+        assert!(!dir.exists(), "cancelled result reached the store");
+    }
+
+    #[test]
+    fn completion_owns_persistence_and_terminal_event_before_late_cancel() {
+        let hub = pending_hub();
+        let dir = temp_dir("finish_wins");
+        fs::create_dir_all(dir.join(".store")).unwrap();
+        let store_lock = colm_case::file_lock::exclusive(&dir.join(".store/.store.lock")).unwrap();
+        let payload = serde_json::to_vec(&sample_report("Cancel test")).unwrap();
+        std::thread::scope(|scope| {
+            let finish = scope.spawn(|| {
+                finish_child_job(
+                    "cancel_race".into(),
+                    Ok(successful_exit()),
+                    &payload,
+                    &hub,
+                    &dir,
+                    &dir.join("work"),
+                    Value::Null,
+                )
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while hub.entry.try_lock().is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "completion did not claim job lock"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let cancel = scope.spawn(|| {
+                cancel_job(&hub, "cancel_race", |_| {
+                    panic!("completed job must not be signalled")
+                })
+            });
+            drop(store_lock);
+            finish.join().unwrap();
+            assert!(!cancel.join().unwrap().unwrap());
+        });
+        let guard = hub.entry.lock().unwrap();
+        assert_eq!(guard.snapshot.status, "done");
+        assert!(guard.terminal && !guard.cancelled);
+        assert_eq!(guard.events.len(), 1);
+        assert_eq!(guard.events[0].event_type, "done");
+        assert!(forecast_store::get_run(&dir, "cancel_race").is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_stops_term_resistant_descendants_without_stopping_other_jobs() {
+        fn spawn_group() -> Child {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "trap '' TERM; sleep 30 & echo ready; wait"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut child = colm_kernel::run::top_level_sidecar(&mut command)
+                .spawn()
+                .unwrap();
+            let mut ready = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            assert_eq!(ready.trim(), "ready");
+            child
+        }
+        let mut target = spawn_group();
+        let mut unrelated = spawn_group();
+        let result = terminate_pid(target.id());
+        let target_alive = forecast_process_group_alive(target.id()).unwrap();
+        let unrelated_alive = forecast_process_group_alive(unrelated.id()).unwrap();
+        // Always clean up our fixtures, including when a regression leaves descendants alive.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", target.id())])
+            .stderr(Stdio::null())
+            .status();
+        terminate_pid(unrelated.id()).unwrap();
+        target.wait().unwrap();
+        unrelated.wait().unwrap();
+        result.unwrap();
+        assert!(
+            !target_alive,
+            "cancelled model descendants are still running"
+        );
+        assert!(unrelated_alive, "cancellation reached an unrelated job");
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()

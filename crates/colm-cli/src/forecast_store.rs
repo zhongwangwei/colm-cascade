@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -20,6 +20,37 @@ static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn store_mutex() -> &'static Mutex<()> {
     STORE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct StoreTxGuard {
+    _inproc: MutexGuard<'static, ()>,
+    _file: Option<fs::File>,
+}
+
+fn lock_store_write(runs_dir: &Path) -> Result<StoreTxGuard> {
+    let inproc = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = store_dir(runs_dir);
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("Failed creating forecast store dir {}", dir.display()))?;
+    let file = colm_case::file_lock::exclusive(&dir.join(".store.lock"))?;
+    Ok(StoreTxGuard {
+        _inproc: inproc,
+        _file: Some(file),
+    })
+}
+
+fn lock_store_read(runs_dir: &Path) -> StoreTxGuard {
+    let inproc = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = store_dir(runs_dir);
+    let file = if dir.is_dir() {
+        colm_case::file_lock::exclusive(&dir.join(".store.lock")).ok()
+    } else {
+        None
+    };
+    StoreTxGuard {
+        _inproc: inproc,
+        _file: file,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,49 +210,99 @@ fn warm_domain_slug(report: &ForecastReport) -> String {
     }
 }
 
-fn copy_self_contained_warm_snapshot(src_snap: &Path, dest_dir: &Path) -> Result<()> {
+fn copy_self_contained_warm_snapshot(
+    src_snap: &Path,
+    dest_dir: &Path,
+    overwrite_equal_epoch: bool,
+) -> Result<()> {
+    copy_warm_snapshot_with_publish(src_snap, dest_dir, overwrite_equal_epoch, write_atomic)
+}
+
+fn copy_warm_snapshot_with_publish(
+    src_snap: &Path,
+    dest_dir: &Path,
+    overwrite_equal_epoch: bool,
+    publish: impl FnOnce(&Path, &[u8]) -> Result<()>,
+) -> Result<()> {
     let raw = fs::read_to_string(src_snap)?;
     let mut bundle: ForecastWarmStateBundle = serde_json::from_str(&raw)?;
     if bundle.cells.is_empty() {
         return Ok(());
     }
-    fs::create_dir_all(dest_dir)?;
-    let restart_dir = dest_dir.join("colm_t0_restart");
-    for cell in &mut bundle.cells {
-        let Some(ref src_nc_str) = cell.t0_restart_nc else {
-            continue;
-        };
-        let src_nc = Path::new(src_nc_str);
-        if !src_nc.is_file() {
-            cell.t0_restart_nc = None;
-            continue;
-        }
-        let Some(fname) = src_nc.file_name() else {
-            continue;
-        };
-        fs::create_dir_all(&restart_dir)?;
-        let dst_nc = restart_dir.join(fname);
-        if src_nc != dst_nc {
-            let _ = fs::copy(src_nc, &dst_nc);
-        }
-        if dst_nc.is_file() {
-            cell.t0_restart_nc = Some(dst_nc.display().to_string());
+    let dest_snap = dest_dir.join("t0_state_snapshot.json");
+    if dest_snap.is_file() {
+        if let Ok(existing_raw) = fs::read_to_string(&dest_snap) {
+            if let Ok(existing) = serde_json::from_str::<ForecastWarmStateBundle>(&existing_raw) {
+                if !existing.cells.is_empty() {
+                    if bundle.valid_t0_epoch_s < existing.valid_t0_epoch_s {
+                        return Ok(());
+                    }
+                    if bundle.valid_t0_epoch_s == existing.valid_t0_epoch_s {
+                        if !overwrite_equal_epoch {
+                            return Ok(());
+                        }
+                        if !existing.saved_at_utc.is_empty()
+                            && !bundle.saved_at_utc.is_empty()
+                            && bundle.saved_at_utc < existing.saved_at_utc
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
         }
     }
-    let bytes = serde_json::to_vec_pretty(&bundle)?;
-    write_atomic(&dest_dir.join("t0_state_snapshot.json"), &bytes)?;
+    let restart_dir = dest_dir.join("colm_t0_restart");
+    fs::create_dir_all(&restart_dir)?;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let generation = restart_dir.join(format!("generation-{}-{nanos}-{seq}", std::process::id()));
+    fs::create_dir(&generation)?;
+    let result = (|| {
+        for (index, cell) in bundle.cells.iter_mut().enumerate() {
+            let Some(src_nc) = cell.t0_restart_nc.as_deref() else {
+                continue;
+            };
+            let dst_nc = generation.join(format!("cell_{index:04}.nc"));
+            fs::copy(src_nc, &dst_nc)
+                .with_context(|| format!("Failed archiving warm restart {src_nc}"))?;
+            cell.t0_restart_nc = Some(dst_nc.display().to_string());
+        }
+        let bytes = serde_json::to_vec_pretty(&bundle)?;
+        publish(&dest_snap, &bytes)
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(&generation);
+        return Err(error);
+    }
+    // The committed JSON only references this generation; older files are now disposable.
+    if let Ok(entries) = fs::read_dir(&restart_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == generation {
+                continue;
+            }
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("generation-")
+                && path.is_dir()
+            {
+                let _ = fs::remove_dir_all(path);
+            } else if path.extension().is_some_and(|ext| ext == "nc") && path.is_file() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
     Ok(())
 }
 
-/// Archive a self-contained `t0_state_snapshot.json` (+ `colm_t0_restart/*.nc`) for `id`
-/// into `<runs_dir>/.warm_states/<domain_slug>/` so rolling `warm_restart` continuity survives
-/// per-run folder cleanup and scheduled run pruning.
-pub fn archive_warm_snapshot_for_run(runs_dir: &Path, id: &str, report: &ForecastReport) {
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    archive_warm_snapshot_unlocked(runs_dir, id, report);
-}
-
-fn archive_warm_snapshot_unlocked(runs_dir: &Path, id: &str, report: &ForecastReport) {
+fn archive_warm_snapshot_unlocked(
+    runs_dir: &Path,
+    id: &str,
+    report: &ForecastReport,
+    overwrite_equal_epoch: bool,
+) -> Result<()> {
     let mut candidates = vec![
         runs_dir.join(id).join("t0_state_snapshot.json"),
         runs_dir
@@ -236,12 +317,10 @@ fn archive_warm_snapshot_unlocked(runs_dir: &Path, id: &str, report: &ForecastRe
         }
     }
     let Some(src_snap) = candidates.into_iter().find(|p| p.is_file()) else {
-        return;
+        return Ok(());
     };
     let dest_dir = warm_states_dir(runs_dir).join(warm_domain_slug(report));
-    if copy_self_contained_warm_snapshot(&src_snap, &dest_dir).is_err() {
-        return;
-    }
+    copy_self_contained_warm_snapshot(&src_snap, &dest_dir, overwrite_equal_epoch)?;
 
     // Keep at most 32 domain warm-state directories on disk (prune oldest mtime first).
     let root = warm_states_dir(runs_dir);
@@ -267,6 +346,7 @@ fn archive_warm_snapshot_unlocked(runs_dir: &Path, id: &str, report: &ForecastRe
             }
         }
     }
+    Ok(())
 }
 
 fn cleanup_run_artifacts_unlocked(runs_dir: &Path, id: &str) {
@@ -408,7 +488,7 @@ fn rebuild_index_unlocked(runs_dir: &Path) -> Result<Vec<ForecastRunSummary>> {
 }
 
 pub fn list_runs(runs_dir: &Path) -> Result<Vec<ForecastRunSummary>> {
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_write(runs_dir)?;
     let idx = index_path(runs_dir);
     if idx.is_file() {
         if let Ok(raw) = fs::read_to_string(&idx) {
@@ -426,6 +506,7 @@ pub fn list_runs(runs_dir: &Path) -> Result<Vec<ForecastRunSummary>> {
 
 pub fn get_run(runs_dir: &Path, id: &str) -> Result<ForecastRunRecord> {
     let id = sanitize_run_id(id)?;
+    let _guard = lock_store_read(runs_dir);
     let path = record_path(runs_dir, &id);
     let raw = fs::read_to_string(&path)
         .with_context(|| format!("Forecast run '{id}' not found at {}", path.display()))?;
@@ -453,10 +534,10 @@ pub fn save_run(
         report,
     };
 
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_write(runs_dir)?;
+    archive_warm_snapshot_unlocked(runs_dir, &id, &record.report, true)?;
     let rec_bytes = serde_json::to_vec(&record)?;
     write_atomic(&record_path(runs_dir, &id), &rec_bytes)?;
-    archive_warm_snapshot_unlocked(runs_dir, &id, &record.report);
 
     let idx = index_path(runs_dir);
     let mut items: Vec<ForecastRunSummary> = if idx.is_file() {
@@ -479,14 +560,11 @@ pub fn save_run(
 
 pub fn delete_run(runs_dir: &Path, id: &str) -> Result<bool> {
     let id = sanitize_run_id(id)?;
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_write(runs_dir)?;
     let path = record_path(runs_dir, &id);
     if path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(rec) = serde_json::from_str::<ForecastRunRecord>(&raw) {
-                archive_warm_snapshot_unlocked(runs_dir, &id, &rec.report);
-            }
-        }
+        let rec: ForecastRunRecord = serde_json::from_slice(&fs::read(&path)?)?;
+        archive_warm_snapshot_unlocked(runs_dir, &id, &rec.report, false)?;
     }
     cleanup_run_artifacts_unlocked(runs_dir, &id);
     let existed = if path.is_file() {
@@ -720,12 +798,12 @@ fn load_alerts_unlocked(runs_dir: &Path) -> Vec<ForecastAlertRecord> {
 }
 
 pub fn load_schedule(runs_dir: &Path) -> ForecastScheduleConfig {
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_read(runs_dir);
     load_schedule_unlocked(runs_dir)
 }
 
 pub fn seed_default_interval_if_missing(runs_dir: &Path, interval_min: u32) -> Result<()> {
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_write(runs_dir)?;
     let path = schedule_path(runs_dir);
     if !path.is_file() {
         let cfg = ForecastScheduleConfig {
@@ -739,7 +817,7 @@ pub fn seed_default_interval_if_missing(runs_dir: &Path, interval_min: u32) -> R
 }
 
 pub fn get_schedule_state(runs_dir: &Path) -> ForecastScheduleStateResponse {
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_read(runs_dir);
     let schedule = load_schedule_unlocked(runs_dir);
     let alerts = load_alerts_unlocked(runs_dir);
     let unread_alert_count = alerts.iter().filter(|a| !a.acknowledged).count();
@@ -769,7 +847,7 @@ pub fn save_schedule_user_update(
     incoming.retention_runs = incoming.retention_runs.clamp(1, 200);
     incoming.alert_min_level = normalize_alert_min_level(&incoming.alert_min_level);
 
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_write(runs_dir)?;
     let prev = load_schedule_unlocked(runs_dir);
 
     // Preserve runtime status & telemetry managed by the scheduler loop.
@@ -798,7 +876,7 @@ pub fn update_schedule_runtime(
     runs_dir: &Path,
     mut f: impl FnMut(&mut ForecastScheduleConfig),
 ) -> Result<ForecastScheduleConfig> {
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_write(runs_dir)?;
     let mut cfg = load_schedule_unlocked(runs_dir);
     f(&mut cfg);
     let bytes = serde_json::to_vec_pretty(&cfg)?;
@@ -810,7 +888,7 @@ pub fn acknowledge_alerts(
     runs_dir: &Path,
     ids: Option<&[String]>,
 ) -> Result<Vec<ForecastAlertRecord>> {
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_write(runs_dir)?;
     let mut alerts = load_alerts_unlocked(runs_dir);
     for alert in &mut alerts {
         match ids {
@@ -1126,7 +1204,7 @@ pub fn evaluate_and_record_alert(
     report: &ForecastReport,
 ) -> Result<Option<ForecastAlertRecord>> {
     let (mut record, webhook_url) = {
-        let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_store_read(runs_dir);
         let sched = load_schedule_unlocked(runs_dir);
         let min_rank = risk_rank(&sched.alert_min_level).max(1);
         let pins = list_exposures_unlocked(runs_dir);
@@ -1256,7 +1334,7 @@ pub fn evaluate_and_record_alert(
         }
     }
 
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_write(runs_dir)?;
     let mut alerts = load_alerts_unlocked(runs_dir);
     if alerts.iter().any(|a| a.run_id == record.run_id) {
         return Ok(None);
@@ -1280,7 +1358,7 @@ fn is_scheduled_summary_unlocked(runs_dir: &Path, item: &ForecastRunSummary) -> 
 
 pub fn prune_scheduled_runs(runs_dir: &Path, retention_runs: usize) -> Result<usize> {
     let keep = retention_runs.max(1);
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_write(runs_dir)?;
     let idx = index_path(runs_dir);
     let mut items = if idx.is_file() {
         fs::read_to_string(&idx)
@@ -1308,13 +1386,12 @@ pub fn prune_scheduled_runs(runs_dir: &Path, retention_runs: usize) -> Result<us
     for id in &removed_ids {
         let rec_p = record_path(runs_dir, id);
         if rec_p.is_file() {
-            if let Ok(raw) = fs::read_to_string(&rec_p) {
-                if let Ok(rec) = serde_json::from_str::<ForecastRunRecord>(&raw) {
-                    archive_warm_snapshot_unlocked(runs_dir, id, &rec.report);
-                }
-            }
+            let rec: ForecastRunRecord = serde_json::from_slice(&fs::read(&rec_p)?)?;
+            archive_warm_snapshot_unlocked(runs_dir, id, &rec.report, false)?;
         }
-        let _ = fs::remove_file(&rec_p);
+    }
+    for id in &removed_ids {
+        let _ = fs::remove_file(record_path(runs_dir, id));
         cleanup_run_artifacts_unlocked(runs_dir, id);
     }
     if !removed_ids.is_empty() {
@@ -1366,7 +1443,7 @@ pub struct ForecastExposurePin {
 }
 
 pub fn list_exposures(runs_dir: &Path) -> Vec<ForecastExposurePin> {
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_read(runs_dir);
     list_exposures_unlocked(runs_dir)
 }
 
@@ -1427,7 +1504,7 @@ pub fn save_exposures(
         normalized.push(item);
     }
 
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_write(runs_dir)?;
     let bytes = serde_json::to_vec_pretty(&normalized)?;
     write_atomic(&exposures_path(runs_dir), &bytes)?;
     Ok(normalized)
@@ -1459,8 +1536,51 @@ fn slug_token(raw: &str) -> String {
     if trimmed.is_empty() {
         "site".to_string()
     } else {
-        trimmed.chars().take(48).collect()
+        trimmed.chars().take(32).collect()
     }
+}
+
+fn fnv1a_32_hex(input: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in input.as_bytes() {
+        hash ^= *byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+fn normalize_coord_for_key(val: f64) -> f64 {
+    if val.abs() < 5e-5 {
+        0.0
+    } else {
+        val
+    }
+}
+
+fn derived_observation_station_key(site_clean: &str, lat: f64, lon: f64, var_norm: &str) -> String {
+    let slug = slug_token(site_clean);
+    let lat_n = normalize_coord_for_key(lat);
+    let lon_n = normalize_coord_for_key(lon);
+    let lat_tok = format_coord_slug(lat_n, 'N', 'S');
+    let lon_tok = format_coord_slug(lon_n, 'E', 'W');
+    let sig = format!("{site_clean}|{lat_n:.4}|{lon_n:.4}");
+    let hash8 = fnv1a_32_hex(&sig);
+    format!("{slug}_{lat_tok}_{lon_tok}_{hash8}__{var_norm}")
+}
+
+fn same_observation_station(
+    existing: &ForecastObservationRecord,
+    site_clean: &str,
+    lat: f64,
+    lon: f64,
+) -> bool {
+    let dist = ((existing.lat - lat).powi(2) + (existing.lon - lon).powi(2)).sqrt();
+    if dist > 0.02 {
+        return false;
+    }
+    let a = existing.site_name.trim();
+    let b = site_clean.trim();
+    a.is_empty() || b.is_empty() || a == b
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1491,7 +1611,7 @@ fn list_observations_unlocked(runs_dir: &Path) -> Vec<ForecastObservationRecord>
 }
 
 pub fn list_observations(runs_dir: &Path) -> Vec<ForecastObservationRecord> {
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_read(runs_dir);
     list_observations_unlocked(runs_dir)
 }
 
@@ -1518,18 +1638,30 @@ pub fn save_observation(
     } else {
         trimmed_site.chars().take(80).collect()
     };
-    let derived_key = format!("{}__{var_norm}", slug_token(&site_clean));
+    let derived_key =
+        derived_observation_station_key(&site_clean, incoming.lat, incoming.lon, &var_norm);
+    incoming.site_name = site_clean.clone();
+    incoming.variable = var_norm.clone();
+    incoming.updated_at_iso = now_iso_utc();
+
+    let _guard = lock_store_write(runs_dir)?;
+    let mut list = list_observations_unlocked(runs_dir);
     let key = match sanitize_run_id(&incoming.station_key) {
-        Ok(ok) => ok,
+        Ok(ok) => {
+            let collides = list.iter().any(|item| {
+                item.station_key == ok
+                    && (!same_observation_station(item, &site_clean, incoming.lat, incoming.lon)
+                        || item.variable != var_norm)
+            });
+            if collides {
+                derived_key
+            } else {
+                ok
+            }
+        }
         Err(_) => derived_key,
     };
     incoming.station_key = key;
-    incoming.site_name = site_clean;
-    incoming.variable = var_norm;
-    incoming.updated_at_iso = now_iso_utc();
-
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    let mut list = list_observations_unlocked(runs_dir);
     list.retain(|item| item.station_key != incoming.station_key);
     list.insert(0, incoming.clone());
     list.truncate(120);
@@ -1540,7 +1672,7 @@ pub fn save_observation(
 
 pub fn delete_observation(runs_dir: &Path, station_key: &str) -> Result<bool> {
     let key = sanitize_run_id(station_key)?;
-    let _guard = store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store_write(runs_dir)?;
     let mut list = list_observations_unlocked(runs_dir);
     let before = list.len();
     list.retain(|item| item.station_key != key);
@@ -1967,7 +2099,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(saved_obs.station_key, "cn-cng__temp");
+        assert_eq!(
+            saved_obs.station_key,
+            derived_observation_station_key("CN-Cng", 41.79, 115.75, "temp")
+        );
+        assert!(saved_obs.station_key.starts_with("cn-cng_4179N_11575E_"));
+        assert!(saved_obs.station_key.ends_with("__temp"));
         assert_eq!(list_observations(&dir).len(), 1);
 
         // Index rebuild must ignore observations.json
@@ -1987,5 +2124,457 @@ mod tests {
         assert!(list_observations(&dir).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chinese_sites_and_legacy_keys_never_overwrite_each_other() {
+        let dir = temp_runs_dir("cn_obs_keys");
+        let gz = save_observation(
+            &dir,
+            ForecastObservationRecord {
+                station_key: String::new(),
+                site_name: "广州站".to_string(),
+                lat: 23.13,
+                lon: 113.26,
+                variable: "discharge".to_string(),
+                csv_text: "time_iso,obs_discharge_m3s\n2026-11-12T00:00,45.0\n".to_string(),
+                updated_at_iso: String::new(),
+            },
+        )
+        .unwrap();
+        let bj = save_observation(
+            &dir,
+            ForecastObservationRecord {
+                station_key: String::new(),
+                site_name: "北京站".to_string(),
+                lat: 39.90,
+                lon: 116.40,
+                variable: "discharge".to_string(),
+                csv_text: "time_iso,obs_discharge_m3s\n2026-11-12T00:00,12.0\n".to_string(),
+                updated_at_iso: String::new(),
+            },
+        )
+        .unwrap();
+        assert_ne!(gz.station_key, bj.station_key);
+        assert!(gz.station_key.starts_with("site_2313N_11326E_"));
+        assert!(bj.station_key.starts_with("site_3990N_11640E_"));
+
+        // Legacy unhashed caller collision guard: saving another station under the same legacy
+        // key must not clobber the first station's record.
+        let legacy_first = save_observation(
+            &dir,
+            ForecastObservationRecord {
+                station_key: "site__temp".to_string(),
+                site_name: "成都站".to_string(),
+                lat: 30.67,
+                lon: 104.06,
+                variable: "temp".to_string(),
+                csv_text: "time_iso,obs_temp_c\n2026-11-12T00:00,14.0\n".to_string(),
+                updated_at_iso: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(legacy_first.station_key, "site__temp");
+
+        let legacy_second = save_observation(
+            &dir,
+            ForecastObservationRecord {
+                station_key: "site__temp".to_string(),
+                site_name: "拉萨站".to_string(),
+                lat: 29.65,
+                lon: 91.11,
+                variable: "temp".to_string(),
+                csv_text: "time_iso,obs_temp_c\n2026-11-12T00:00,3.0\n".to_string(),
+                updated_at_iso: String::new(),
+            },
+        )
+        .unwrap();
+        assert_ne!(legacy_second.station_key, "site__temp");
+
+        let all = list_observations(&dir);
+        assert_eq!(all.len(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn two_cell_warm_fixture(source: &Path, epoch: i64) -> PathBuf {
+        fs::create_dir_all(source).unwrap();
+        let cells = (0..2)
+            .map(|index| {
+                let restart = source.join(format!("cell_{index}.nc"));
+                fs::write(&restart, format!("state-{epoch}-{index}")).unwrap();
+                colm_forecast::CellWarmStateSnapshot {
+                    cell_idx: index,
+                    lat: 31.1,
+                    lon: 103.6 + index as f64 * 0.25,
+                    soil_liq_m3m3: [0.3; 10],
+                    soil_temp_c: [15.0; 10],
+                    t_grnd_k: 288.15,
+                    zwt_m: 1.0,
+                    wa_mm: 1000.0,
+                    snowdp_m: 0.0,
+                    scv_mm: 0.0,
+                    channel_storage_m3: 42.0,
+                    t0_restart_nc: Some(restart.display().to_string()),
+                }
+            })
+            .collect();
+        let bundle = ForecastWarmStateBundle {
+            saved_at_utc: String::new(),
+            valid_t0_iso: String::new(),
+            valid_t0_epoch_s: epoch,
+            spatial_mode: "point".into(),
+            source_id: "test".into(),
+            cells,
+        };
+        let snapshot = source.join("t0_state_snapshot.json");
+        fs::write(&snapshot, serde_json::to_vec(&bundle).unwrap()).unwrap();
+        snapshot
+    }
+
+    #[test]
+    fn failed_warm_archive_keeps_previous_json_and_every_restart_file() {
+        for fail_publish in [true, false] {
+            let dir = temp_runs_dir(if fail_publish {
+                "archive_publish_fault"
+            } else {
+                "archive_copy_fault"
+            });
+            let archive = dir.join("archive");
+            let old_snap = two_cell_warm_fixture(&dir.join("old"), 1000);
+            copy_self_contained_warm_snapshot(&old_snap, &archive, true).unwrap();
+            let old_json = fs::read(archive.join("t0_state_snapshot.json")).unwrap();
+            let old: ForecastWarmStateBundle = serde_json::from_slice(&old_json).unwrap();
+            let old_files: Vec<_> = old
+                .cells
+                .iter()
+                .map(|cell| {
+                    let path = PathBuf::from(cell.t0_restart_nc.as_ref().unwrap());
+                    let bytes = fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect();
+            let new_snap = two_cell_warm_fixture(&dir.join("new"), 2000);
+            let result = if fail_publish {
+                let blocked = dir.join("blocked-publish");
+                fs::create_dir(&blocked).unwrap();
+                copy_warm_snapshot_with_publish(&new_snap, &archive, true, |_, bytes| {
+                    write_atomic(&blocked, bytes)
+                })
+            } else {
+                fs::remove_file(dir.join("new/cell_1.nc")).unwrap();
+                copy_self_contained_warm_snapshot(&new_snap, &archive, true)
+            };
+            assert!(result.is_err(), "archive must report its failed operation");
+            assert_eq!(
+                fs::read(archive.join("t0_state_snapshot.json")).unwrap(),
+                old_json
+            );
+            for (path, bytes) in old_files {
+                assert_eq!(
+                    fs::read(path).unwrap(),
+                    bytes,
+                    "archive changed an old restart file"
+                );
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn archive_failure_blocks_save_delete_and_prune_without_removing_sources() {
+        for action in ["save", "delete", "prune"] {
+            let dir = temp_runs_dir(action);
+            let id = "job_sched_archive_failure";
+            if action != "save" {
+                save_run(
+                    &dir,
+                    Some(id),
+                    Some("2026-11-12T00:00:00Z".into()),
+                    serde_json::json!({"trigger": "scheduled"}),
+                    sample_report("Test"),
+                )
+                .unwrap();
+            }
+            if action == "prune" {
+                save_run(
+                    &dir,
+                    Some("job_sched_newer"),
+                    Some("2026-11-13T00:00:00Z".into()),
+                    serde_json::json!({"trigger":"scheduled"}),
+                    sample_report("Test"),
+                )
+                .unwrap();
+            }
+            let work = dir.join(id);
+            two_cell_warm_fixture(&work, 1000);
+            fs::remove_file(work.join("cell_1.nc")).unwrap();
+            let result = match action {
+                "save" => {
+                    save_run(&dir, Some(id), None, Value::Null, sample_report("Test")).map(|_| ())
+                }
+                "delete" => delete_run(&dir, id).map(|_| ()),
+                _ => prune_scheduled_runs(&dir, 0).map(|_| ()),
+            };
+            assert!(result.is_err(), "{action} must report archive failure");
+            assert!(work.join("t0_state_snapshot.json").is_file());
+            assert_eq!(fs::read(work.join("cell_0.nc")).unwrap(), b"state-1000-0");
+            assert_eq!(record_path(&dir, id).is_file(), action != "save");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn archive_generations_keep_same_basename_cells_distinct_and_cleanup_after_commit() {
+        let dir = temp_runs_dir("archive_generations");
+        let archive = dir.join("archive");
+        let old_snap = two_cell_warm_fixture(&dir.join("old"), 1000);
+        copy_self_contained_warm_snapshot(&old_snap, &archive, true).unwrap();
+        let old: ForecastWarmStateBundle =
+            serde_json::from_slice(&fs::read(archive.join("t0_state_snapshot.json")).unwrap())
+                .unwrap();
+        let new_snap = two_cell_warm_fixture(&dir.join("new"), 2000);
+        let mut next: ForecastWarmStateBundle =
+            serde_json::from_slice(&fs::read(&new_snap).unwrap()).unwrap();
+        for (index, cell) in next.cells.iter_mut().enumerate() {
+            let parent = dir.join(format!("source-{index}"));
+            fs::create_dir(&parent).unwrap();
+            let path = parent.join("t0_restart.nc");
+            fs::write(&path, format!("distinct-{index}")).unwrap();
+            cell.t0_restart_nc = Some(path.display().to_string());
+        }
+        fs::write(&new_snap, serde_json::to_vec(&next).unwrap()).unwrap();
+        copy_self_contained_warm_snapshot(&new_snap, &archive, true).unwrap();
+        let committed: ForecastWarmStateBundle =
+            serde_json::from_slice(&fs::read(archive.join("t0_state_snapshot.json")).unwrap())
+                .unwrap();
+        for (index, cell) in committed.cells.iter().enumerate() {
+            assert_eq!(
+                fs::read(cell.t0_restart_nc.as_ref().unwrap()).unwrap(),
+                format!("distinct-{index}").as_bytes()
+            );
+        }
+        for cell in old.cells {
+            assert!(!Path::new(cell.t0_restart_nc.as_ref().unwrap()).exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn older_archive_cannot_overwrite_newer_restart_bytes() {
+        let dir = temp_runs_dir("warm_restart_bytes");
+        let source = dir.join("source");
+        let archive = dir.join("archive");
+        fs::create_dir_all(&source).unwrap();
+        let restart = source.join("point_t0_restart.nc");
+        let snapshot = source.join("t0_state_snapshot.json");
+        let make_bundle = |epoch| colm_forecast::ForecastWarmStateBundle {
+            saved_at_utc: String::new(),
+            valid_t0_iso: String::new(),
+            valid_t0_epoch_s: epoch,
+            spatial_mode: "point".to_owned(),
+            source_id: "test".to_owned(),
+            cells: vec![colm_forecast::CellWarmStateSnapshot {
+                cell_idx: 0,
+                lat: 31.1,
+                lon: 103.6,
+                soil_liq_m3m3: [0.3; 10],
+                soil_temp_c: [15.0; 10],
+                t_grnd_k: 288.15,
+                zwt_m: 1.0,
+                wa_mm: 1000.0,
+                snowdp_m: 0.0,
+                scv_mm: 0.0,
+                channel_storage_m3: 42.0,
+                t0_restart_nc: Some(restart.display().to_string()),
+            }],
+        };
+        fs::write(&restart, b"new restart").unwrap();
+        fs::write(&snapshot, serde_json::to_vec(&make_bundle(2000)).unwrap()).unwrap();
+        copy_self_contained_warm_snapshot(&snapshot, &archive, true).unwrap();
+        fs::write(&restart, b"old restart").unwrap();
+        fs::write(&snapshot, serde_json::to_vec(&make_bundle(1000)).unwrap()).unwrap();
+        copy_self_contained_warm_snapshot(&snapshot, &archive, false).unwrap();
+        let archived: ForecastWarmStateBundle =
+            serde_json::from_slice(&fs::read(archive.join("t0_state_snapshot.json")).unwrap())
+                .unwrap();
+        assert_eq!(archived.valid_t0_epoch_s, 2000);
+        assert_eq!(
+            fs::read(archived.cells[0].t0_restart_nc.as_ref().unwrap()).unwrap(),
+            b"new restart"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_or_pruning_older_run_never_regresses_newer_warm_snapshot() {
+        let dir = temp_runs_dir("warm_monotonic");
+        let make_snap =
+            |epoch_s: i64, soil: f64, iso: &str| colm_forecast::ForecastWarmStateBundle {
+                saved_at_utc: iso.to_string(),
+                valid_t0_iso: iso.to_string(),
+                valid_t0_epoch_s: epoch_s,
+                spatial_mode: "point".to_string(),
+                source_id: "ecmwf_ifs025".to_string(),
+                cells: vec![colm_forecast::CellWarmStateSnapshot {
+                    cell_idx: 0,
+                    lat: 31.1,
+                    lon: 103.6,
+                    soil_liq_m3m3: [soil; 10],
+                    soil_temp_c: [5.0; 10],
+                    t_grnd_k: 278.15,
+                    zwt_m: 1.5,
+                    wa_mm: 4000.0,
+                    snowdp_m: 0.0,
+                    scv_mm: 0.0,
+                    channel_storage_m3: 888.0,
+                    t0_restart_nc: None,
+                }],
+            };
+
+        let rep_old = sample_report("CN-Cng");
+        let work_old = dir.join("run_old");
+        fs::create_dir_all(&work_old).unwrap();
+        fs::write(
+            work_old.join("t0_state_snapshot.json"),
+            serde_json::to_vec(&make_snap(1_794_441_600, 0.15, "2026-11-12T00:00:00Z")).unwrap(),
+        )
+        .unwrap();
+        save_run(
+            &dir,
+            Some("run_old"),
+            Some("2026-11-12T00:00:00Z".to_string()),
+            serde_json::json!({ "trigger": "scheduled" }),
+            rep_old,
+        )
+        .unwrap();
+
+        let rep_new = sample_report("CN-Cng");
+        let work_new = dir.join("run_new");
+        fs::create_dir_all(&work_new).unwrap();
+        fs::write(
+            work_new.join("t0_state_snapshot.json"),
+            serde_json::to_vec(&make_snap(1_794_463_200, 0.37, "2026-11-12T06:00:00Z")).unwrap(),
+        )
+        .unwrap();
+        save_run(
+            &dir,
+            Some("run_new"),
+            Some("2026-11-12T06:00:00Z".to_string()),
+            serde_json::json!({ "trigger": "scheduled" }),
+            rep_new,
+        )
+        .unwrap();
+
+        // Deleting old run attempts to re-archive old snapshot; newer snapshot must stay!
+        assert!(delete_run(&dir, "run_old").unwrap());
+        let archived_path = warm_states_dir(&dir)
+            .join("point_3110N_10360E")
+            .join("t0_state_snapshot.json");
+        let archived: colm_forecast::ForecastWarmStateBundle =
+            serde_json::from_slice(&fs::read(&archived_path).unwrap()).unwrap();
+        assert_eq!(archived.valid_t0_epoch_s, 1_794_463_200);
+        assert!((archived.cells[0].soil_liq_m3m3[0] - 0.37).abs() < 1e-6);
+
+        fs::create_dir_all(&work_old).unwrap();
+        fs::write(
+            work_old.join("t0_state_snapshot.json"),
+            serde_json::to_vec(&make_snap(1_794_441_600, 0.15, "2026-11-12T00:00:00Z")).unwrap(),
+        )
+        .unwrap();
+        save_run(
+            &dir,
+            Some("run_old"),
+            Some("2026-11-12T00:00:00Z".to_owned()),
+            serde_json::json!({ "trigger": "scheduled" }),
+            sample_report("CN-Cng"),
+        )
+        .unwrap();
+        assert_eq!(prune_scheduled_runs(&dir, 1).unwrap(), 1);
+        let archived: ForecastWarmStateBundle =
+            serde_json::from_slice(&fs::read(&archived_path).unwrap()).unwrap();
+        assert_eq!(archived.valid_t0_epoch_s, 1_794_463_200);
+        assert!(!work_old.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observation_writer_child() {
+        let Ok(root) = std::env::var("COLM_OBSERVATION_TEST_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let id = std::env::var("COLM_OBSERVATION_TEST_ID").unwrap();
+        fs::write(root.join(format!("ready-{id}")), b"ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !root.join("go").is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parent did not release writers"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        save_observation(
+            &root,
+            ForecastObservationRecord {
+                station_key: format!("station-{id}"),
+                site_name: format!("Station {id}"),
+                lat: 22.54,
+                lon: 114.06,
+                variable: "discharge".to_owned(),
+                csv_text: "time_iso,obs_discharge_m3s\n2026-11-12T00:00,8.0\n".repeat(3000),
+                updated_at_iso: String::new(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn concurrent_process_observation_writes_preserve_every_station() {
+        let dir = temp_runs_dir("cross_process_writes");
+        fs::create_dir_all(&dir).unwrap();
+        let mut children: Vec<_> = (0..8)
+            .map(|id| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "forecast_store::tests::observation_writer_child",
+                        "--nocapture",
+                    ])
+                    .env("COLM_OBSERVATION_TEST_ROOT", &dir)
+                    .env("COLM_OBSERVATION_TEST_ID", id.to_string())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !(0..8).all(|id| dir.join(format!("ready-{id}")).is_file()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writers did not start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let store = store_dir(&dir);
+        fs::create_dir_all(&store).unwrap();
+        let held_lock = colm_case::file_lock::exclusive(&store.join(".store.lock")).unwrap();
+        fs::write(dir.join("go"), b"go").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let blocked = children
+            .iter_mut()
+            .all(|child| child.try_wait().unwrap().is_none());
+        drop(held_lock);
+        for child in &mut children {
+            assert!(child.wait().unwrap().success());
+        }
+        assert!(blocked, "writers bypassed the cross-process store lock");
+        let records = list_observations(&dir);
+        assert_eq!(records.len(), 8);
+        for id in 0..8 {
+            assert!(records
+                .iter()
+                .any(|record| record.station_key == format!("station-{id}")));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 }

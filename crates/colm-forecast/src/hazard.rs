@@ -19,6 +19,9 @@ use crate::region::{RegionalCellSeries, RegionalCellSummary, RegionalHourlyGrid,
 pub struct ForecastSeries {
     pub time_iso: Vec<String>,
     pub epoch_s: Vec<i64>,
+    /// Earlier aligned values are padding, not simulated physical observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colm_valid_from_epoch_s: Option<i64>,
     pub temp_c: Vec<f64>,
     pub dewpoint_c: Vec<f64>,
     pub rh_pct: Vec<f64>,
@@ -464,10 +467,15 @@ fn round_vec(values: &[f64], f: fn(f64) -> f64) -> Vec<f64> {
 }
 
 fn extract_opt_vec(values: &[Option<f64>], n: usize, f: fn(f64) -> f64) -> Vec<f64> {
-    if values.len() != n || !values.iter().any(Option::is_some) {
+    if values.len() != n {
         return Vec::new();
     }
-    values.iter().map(|v| f(v.unwrap_or(0.0))).collect()
+    // This wire format cannot represent partial missing values; never substitute zero probability.
+    values
+        .iter()
+        .map(|v| v.filter(|value| value.is_finite()).map(f))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 fn fill_opt_series(values: &[Option<f64>], n: usize, fallback: &[f64], default_v: f64) -> Vec<f64> {
@@ -1496,6 +1504,9 @@ pub fn build_forecast_report_with_model(
     let mut series = ForecastSeries {
         time_iso: data.time.clone(),
         epoch_s,
+        colm_valid_from_epoch_s: colm_outputs
+            .and_then(|c| c.metadata.simulation_start_epoch_s)
+            .map(|start| start.saturating_add(1)),
         temp_c,
         dewpoint_c,
         rh_pct,
@@ -1773,14 +1784,18 @@ pub fn build_forecast_report_with_model(
     if let (Some(m_cnt), Some((q10, q50, q90))) =
         (data.ensemble_member_count, data.total_precip_quantiles_mm)
     {
-        let p25 = data.prob_24h_ge25_pct.unwrap_or(0.0);
-        let p50 = data.prob_24h_ge50_pct.unwrap_or(0.0);
         flood_detail_zh.push_str(&format!(
-            " {m_cnt}成员集合过程降水 P10–P90 = {q10:.1}–{q90:.1} mm（P50 {q50:.1} mm），24h≥25mm/≥50mm 概率 {p25:.0}% / {p50:.0}%。"
+            " {m_cnt}成员集合过程降水 P10–P90 = {q10:.1}–{q90:.1} mm（P50 {q50:.1} mm）。"
         ));
         flood_detail_en.push_str(&format!(
-            " {m_cnt}-member event precip P10–P90 = {q10:.1}–{q90:.1} mm (P50 {q50:.1} mm); P(24h≥25mm)={p25:.0}%, P(≥50mm)={p50:.0}%."
+            " {m_cnt}-member event precip P10–P90 = {q10:.1}–{q90:.1} mm (P50 {q50:.1} mm)."
         ));
+    }
+    for (threshold, probability) in [(25, data.prob_24h_ge25_pct), (50, data.prob_24h_ge50_pct)] {
+        if let Some(probability) = probability {
+            flood_detail_zh.push_str(&format!(" 24h≥{threshold}mm 概率 {probability:.0}%。"));
+            flood_detail_en.push_str(&format!(" P(24h≥{threshold}mm)={probability:.0}%."));
+        }
     }
     let flood_hazard = HazardAssessment {
         id: "flood".to_string(),
@@ -2538,13 +2553,25 @@ pub fn apply_point_hydro_coupling_with_state(
             .to_degrees()
             .clamp(0.2, 25.0)
         });
-    let rl = crate::grid_riverlake::solve_point_grid_riverlake_with_warm(
+    let warm_start_index = report
+        .series
+        .colm_valid_from_epoch_s
+        .map(|valid_from| {
+            report
+                .series
+                .epoch_s
+                .partition_point(|&epoch| epoch < valid_from)
+                .saturating_sub(1)
+        })
+        .unwrap_or(report.summary.t0_index);
+    let rl = crate::grid_riverlake::solve_point_grid_riverlake_with_warm_at(
         report.latitude,
         elev_m,
         slope_deg,
         &rnof_vec,
         report.summary.t0_index,
         warm_channel_storage_m3,
+        warm_start_index,
     );
     let t0 = report.summary.t0_index.min(n);
 
@@ -3265,6 +3292,7 @@ pub fn build_regional_forecast_report_with_chain(
             landtype: cell_report.summary.colm_landtype,
             hazards: cell_hazards,
             cell_series: Some(RegionalCellSeries {
+                colm_valid_from_epoch_s: cell_series_src.colm_valid_from_epoch_s,
                 precip_mm_h: cell_series_src.precip_mm_h,
                 runoff_mm_h: cell_runoff_series,
                 soil_sat_pct: cell_sat_series,
@@ -3764,6 +3792,25 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_ensemble_probabilities_are_not_reported_as_zero() {
+        let mut data = synthetic_hourly(72, 48, 2.0);
+        data.ensemble_member_count = Some(51);
+        data.total_precip_quantiles_mm = Some((12.0, 24.0, 36.0));
+        data.prob_24h_ge25_pct = None;
+        data.prob_24h_ge50_pct = None;
+        data.precip_prob_ge3_pct = vec![Some(20.0); data.time.len()];
+        data.precip_prob_ge3_pct[48..].fill(None);
+        let report =
+            build_forecast_report(&data, "site", "ensemble", "ensemble", 23.0, 113.0, 1, 2, "")
+                .unwrap();
+        let flood = report.hazards.iter().find(|h| h.id == "flood").unwrap();
+        assert!(flood.detail_zh.contains("P10–P90"));
+        assert!(!flood.detail_zh.contains("概率"));
+        assert!(!flood.detail_en.contains("P(24h"));
+        assert!(report.series.precip_prob_ge3_pct.is_empty());
+    }
+
+    #[test]
     fn builds_report_with_colm_outputs_drives_runoff_and_soil_hazards() {
         let data = synthetic_hourly(72, 48, 2.0);
         let n = data.time.len();
@@ -3790,6 +3837,7 @@ mod tests {
                 hybrid_enabled: false,
                 applied_parameter_count: 0,
                 t0_restart_nc: None,
+                simulation_start_epoch_s: None,
             },
             soil_hydraulics: None,
             rsur_mm_h: rnof.clone(),
@@ -4082,6 +4130,7 @@ mod tests {
                 hybrid_enabled: false,
                 applied_parameter_count: 0,
                 t0_restart_nc: None,
+                simulation_start_epoch_s: None,
             },
             soil_hydraulics: None,
             rsur_mm_h: vec![0.1; n],
@@ -4235,6 +4284,7 @@ mod tests {
                     hybrid_enabled: false,
                     applied_parameter_count: 0,
                     t0_restart_nc: None,
+                    simulation_start_epoch_s: None,
                 },
                 soil_hydraulics: None,
                 rsur_mm_h: vec![if idx == 40 { 8.5 } else { 1.2 }; n_hours],
@@ -4376,6 +4426,7 @@ mod tests {
                 hybrid_enabled: false,
                 applied_parameter_count: 0,
                 t0_restart_nc: None,
+                simulation_start_epoch_s: None,
             },
             soil_hydraulics: None,
             rsur_mm_h: vec![1.2; n],
@@ -4571,6 +4622,7 @@ mod tests {
                 hybrid_enabled: false,
                 applied_parameter_count: 0,
                 t0_restart_nc: None,
+                simulation_start_epoch_s: None,
             },
             soil_hydraulics: Some(MaterializedSoilHydraulics::from_soil_class(
                 SoilPhysiographicClass::AlluvialDeltaClayLoam,

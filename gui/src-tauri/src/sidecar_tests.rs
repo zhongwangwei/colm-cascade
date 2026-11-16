@@ -2794,3 +2794,33 @@ fn migration_preparation_is_registered_and_releases_on_import_failure() {
         "old cancellation was released with its reservation"
     );
 }
+
+#[test]
+fn crash_recovery_uses_verified_inner_pid_for_legacy_study_and_run_id_for_modern_study() {
+    let dir = temporary_study_dir("recovery-lock-identity");
+    let study = dir.to_string_lossy().to_string();
+    let bare = StudyLockSnapshot {
+        pid: 4242,
+        executable: Some("colm-cli".into()),
+        started_unix: Some(100),
+        run_id: None,
+    };
+    std::fs::write(dir.join("run.lock"), serde_json::to_vec(&bare).unwrap()).unwrap();
+    let recovered = recovery_study_lock(&study, 99, Some("gui-run"), Some(&bare)).unwrap();
+    let (args, env) = finalize_cancel_invocation(&study, 99, Some("gui-run"), recovered.as_ref());
+    assert_eq!(&args[2..], ["--pid", "4242"]);
+    assert!(env.is_empty());
+    assert!(recovery_study_lock(&study, 99, Some("gui-run"), None).is_err());
+
+    let modern = StudyLockSnapshot {
+        run_id: Some("gui-run".into()),
+        ..bare
+    };
+    std::fs::write(dir.join("run.lock"), serde_json::to_vec(&modern).unwrap()).unwrap();
+    let recovered = recovery_study_lock(&study, 99, Some("gui-run"), None).unwrap();
+    let (args, env) = finalize_cancel_invocation(&study, 99, Some("gui-run"), recovered.as_ref());
+    assert_eq!(&args[2..], ["--pid", "99"]);
+    assert_eq!(env, vec![(STUDY_RUN_ID_ENV.into(), "gui-run".into())]);
+    assert!(recovery_study_lock(&study, 99, Some("other-run"), None).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -742,12 +742,17 @@ export default function ForecastFlow({ onBackToSelect }: { onBackToSelect: () =>
   };
 
   const handleDeleteRun = async (runId: string) => {
-    if (runId === compareRunId) setCompareRunId(null);
-    const nextLocal = removeSavedForecastRun(runId);
-    setSavedRuns(nextLocal);
-    await deletePersistedForecastRun(runId);
-    const refreshed = await listPersistedForecastRuns();
-    setSavedRuns(refreshed);
+    setErrorMsg(null);
+    try {
+      await deletePersistedForecastRun(runId);
+      if (runId === compareRunId) setCompareRunId(null);
+      const nextLocal = removeSavedForecastRun(runId);
+      setSavedRuns(nextLocal);
+      const refreshed = await listPersistedForecastRuns();
+      setSavedRuns(refreshed);
+    } catch (err) {
+      setErrorMsg(errorText(err));
+    }
   };
 
   const handleSaveSchedule = async () => {

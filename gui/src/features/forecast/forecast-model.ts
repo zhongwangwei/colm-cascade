@@ -8,6 +8,7 @@ export type SpatialMode = 'point' | 'bbox' | 'watershed';
 export type InitMode = 'warm_spinup' | 'warm_restart' | 'cold_demo';
 
 export type ForecastSeries = {
+  colm_valid_from_epoch_s?: number;
   time_iso: string[];
   epoch_s: number[];
   temp_c: number[];
@@ -139,6 +140,7 @@ export type ForecastSummary = {
 };
 
 export type RegionalCellSeries = {
+  colm_valid_from_epoch_s?: number;
   precip_mm_h: number[];
   runoff_mm_h: number[];
   soil_sat_pct: number[];
@@ -1706,19 +1708,21 @@ export function formatHourlyCsv(report: ForecastReport): string {
     ];
     if (hasColm) {
       base.push(
-        s.colm_rsur_mm_h?.[i] ?? 0,
-        s.colm_rsub_mm_h?.[i] ?? 0,
-        s.colm_rnof_mm_h?.[i] ?? 0,
-        s.colm_qinfl_mm_h?.[i] ?? 0,
-        s.colm_h2osoi_surf_m3m3?.[i] ?? 0,
-        s.colm_h2osoi_root_m3m3?.[i] ?? 0,
-        s.colm_soil_sat_pct?.[i] ?? 0,
-        s.colm_scv_mm?.[i] ?? 0,
-        s.colm_snowdp_m?.[i] ?? 0,
-        s.colm_t_grnd_c?.[i] ?? 0,
-        s.colm_rnet_w_m2?.[i] ?? 0,
-        s.colm_lfevpa_w_m2?.[i] ?? 0,
-        s.colm_fsena_w_m2?.[i] ?? 0,
+        ...[
+          s.colm_rsur_mm_h?.[i] ?? '',
+          s.colm_rsub_mm_h?.[i] ?? '',
+          s.colm_rnof_mm_h?.[i] ?? '',
+          s.colm_qinfl_mm_h?.[i] ?? '',
+          s.colm_h2osoi_surf_m3m3?.[i] ?? '',
+          s.colm_h2osoi_root_m3m3?.[i] ?? '',
+          s.colm_soil_sat_pct?.[i] ?? '',
+          s.colm_scv_mm?.[i] ?? '',
+          s.colm_snowdp_m?.[i] ?? '',
+          s.colm_t_grnd_c?.[i] ?? '',
+          s.colm_rnet_w_m2?.[i] ?? '',
+          s.colm_lfevpa_w_m2?.[i] ?? '',
+          s.colm_fsena_w_m2?.[i] ?? '',
+        ].map((value) => (isColmValueValid(s, i) ? value : '')),
       );
     }
     if (hasEns) {
@@ -1864,13 +1868,13 @@ export function formatBriefingMarkdown(
   const ensLinesEn =
     s.ensemble_member_count != null && s.forecast_precip_p90_mm != null
       ? [
-          `- **Probabilistic Ensemble Spread (${s.ensemble_member_count} members)**: Total Rain P10 ${(s.forecast_precip_p10_mm ?? 0).toFixed(1)} mm / P50 ${(s.forecast_precip_p50_mm ?? 0).toFixed(1)} mm / P90 ${s.forecast_precip_p90_mm.toFixed(1)} mm; P(24h >= 25 mm) = ${(s.prob_24h_ge25_pct ?? 0).toFixed(1)}%, P(24h >= 50 mm) = ${(s.prob_24h_ge50_pct ?? 0).toFixed(1)}%`,
+          `- **Probabilistic Ensemble Spread (${s.ensemble_member_count} members)**: Total Rain P10 ${(s.forecast_precip_p10_mm ?? 0).toFixed(1)} mm / P50 ${(s.forecast_precip_p50_mm ?? 0).toFixed(1)} mm / P90 ${s.forecast_precip_p90_mm.toFixed(1)} mm; P(24h >= 25 mm) = ${s.prob_24h_ge25_pct == null ? '—' : `${s.prob_24h_ge25_pct.toFixed(1)}%`}, P(24h >= 50 mm) = ${s.prob_24h_ge50_pct == null ? '—' : `${s.prob_24h_ge50_pct.toFixed(1)}%`}`,
         ]
       : [];
   const ensLinesZh =
     s.ensemble_member_count != null && s.forecast_precip_p90_mm != null
       ? [
-          `- **集合概率离散度（${s.ensemble_member_count} 成员）**：总降水 P10 ${(s.forecast_precip_p10_mm ?? 0).toFixed(1)} mm / P50 ${(s.forecast_precip_p50_mm ?? 0).toFixed(1)} mm / P90 ${s.forecast_precip_p90_mm.toFixed(1)} mm；24h 强降水概率 P(≥25mm) = ${(s.prob_24h_ge25_pct ?? 0).toFixed(1)}%，P(≥50mm) = ${(s.prob_24h_ge50_pct ?? 0).toFixed(1)}%`,
+          `- **集合概率离散度（${s.ensemble_member_count} 成员）**：总降水 P10 ${(s.forecast_precip_p10_mm ?? 0).toFixed(1)} mm / P50 ${(s.forecast_precip_p50_mm ?? 0).toFixed(1)} mm / P90 ${s.forecast_precip_p90_mm.toFixed(1)} mm；24h 强降水概率 P(≥25mm) = ${s.prob_24h_ge25_pct == null ? '—' : `${s.prob_24h_ge25_pct.toFixed(1)}%`}，P(≥50mm) = ${s.prob_24h_ge50_pct == null ? '—' : `${s.prob_24h_ge50_pct.toFixed(1)}%`}`,
         ]
       : [];
   const resolvedSurfaceSource =
@@ -3030,6 +3034,7 @@ export function buildCellSpotSeries(
 
   return {
     ...base,
+    colm_valid_from_epoch_s: cs.colm_valid_from_epoch_s ?? base.colm_valid_from_epoch_s,
     temp_c: fillFrom(cs.temp_c, base.temp_c),
     dewpoint_c: fillFrom(cs.dewpoint_c, base.dewpoint_c),
     rh_pct: fillFrom(cs.rh_pct, base.rh_pct),
@@ -3123,6 +3128,28 @@ export function regionalCellValueAtHour(
   report?: ForecastReport,
 ): number {
   const cs = cell.cell_series;
+  const idx = Math.max(
+    0,
+    Math.min(
+      Math.round(hourIdx),
+      Math.max(0, (cs?.precip_mm_h.length ?? report?.series.epoch_s.length ?? 1) - 1),
+    ),
+  );
+  if (
+    mode === 'instant' &&
+    report &&
+    !isColmValueValid(
+      {
+        epoch_s: report.series.epoch_s,
+        colm_valid_from_epoch_s:
+          cs?.colm_valid_from_epoch_s ?? report.series.colm_valid_from_epoch_s,
+      },
+      idx,
+    ) &&
+    !['precip', 'temp', 'wind', 'ens_prob', 'ens_spread'].includes(layer)
+  ) {
+    return Number.NaN;
+  }
   if (mode === 'peak' || !cs || !cs.precip_mm_h?.length) {
     switch (layer) {
       case 'risk':
@@ -3156,8 +3183,6 @@ export function regionalCellValueAtHour(
     }
   }
 
-  const maxIdx = Math.max(0, cs.precip_mm_h.length - 1);
-  const idx = Math.max(0, Math.min(Math.round(hourIdx), maxIdx));
   const p = cs.precip_mm_h[idx] ?? 0;
   const r = cs.runoff_mm_h[idx] ?? 0;
   const sat = cs.soil_sat_pct[idx] ?? 0;
@@ -3939,6 +3964,11 @@ export function alignBaselineSeriesToTarget(
 
   return {
     ...baseSpot,
+    colm_valid_from_epoch_s:
+      baseSpot.colm_valid_from_epoch_s == null
+        ? undefined
+        : (targetSeries.epoch_s[idxMap.findIndex((bi) => isColmValueValid(baseSpot, bi))] ??
+          Infinity),
     time_iso: targetSeries.time_iso,
     epoch_s: targetSeries.epoch_s,
     temp_c: remap(baseSpot.temp_c),
@@ -4604,6 +4634,8 @@ export function buildRegionalScalarField(opts: {
     }
     return regionalCellValueAtHour(cell, opts.layer, opts.hourIdx, opts.valueMode, opts.report);
   });
+
+  if (!cellVals.some(Number.isFinite)) return null;
 
   const wySouth = latToMercY(sampler.south);
   const wyNorth = latToMercY(sampler.north);
@@ -7096,8 +7128,28 @@ function slugObservationToken(raw: string): string {
       prevDash = true;
     }
   }
-  const trimmed = out.replace(/^-+|-+$/g, '').slice(0, 48);
+  const trimmed = out.replace(/^-+|-+$/g, '').slice(0, 32);
   return trimmed || 'site';
+}
+
+function formatCoordSlug(val: number, pos: string, neg: string): string {
+  const hemi = val < 0 ? neg : pos;
+  const centi = Math.round(Math.abs(val) * 100);
+  return `${centi}${hemi}`;
+}
+
+function normalizeCoordForKey(val: number): number {
+  return Math.abs(val) < 5e-5 ? 0 : val;
+}
+
+function fnv1a32Hex(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let hash = 0x811c9dc5 >>> 0;
+  for (let i = 0; i < bytes.length; i++) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
 }
 
 export function buildObservationStationKey(
@@ -7106,8 +7158,34 @@ export function buildObservationStationKey(
   lon: number,
   variable: VerifyVariableId,
 ): string {
-  const siteClean = (siteName || '').trim() || `${lat.toFixed(2)},${lon.toFixed(2)}`;
-  return `${slugObservationToken(siteClean)}__${variable}`;
+  const trimmed = (siteName || '').trim();
+  const siteClean = trimmed
+    ? Array.from(trimmed).slice(0, 80).join('')
+    : `${lat.toFixed(2)},${lon.toFixed(2)}`;
+  const slug = slugObservationToken(siteClean);
+  const latN = normalizeCoordForKey(lat);
+  const lonN = normalizeCoordForKey(lon);
+  const latTok = formatCoordSlug(latN, 'N', 'S');
+  const lonTok = formatCoordSlug(lonN, 'E', 'W');
+  const hash8 = fnv1a32Hex(`${siteClean}|${latN.toFixed(4)}|${lonN.toFixed(4)}`);
+  return `${slug}_${latTok}_${lonTok}_${hash8}__${variable}`;
+}
+
+export function isColmValueValid(
+  series: Pick<ForecastSeries, 'epoch_s' | 'colm_valid_from_epoch_s'>,
+  index: number,
+): boolean {
+  return (
+    series.colm_valid_from_epoch_s == null ||
+    series.epoch_s[index] >= series.colm_valid_from_epoch_s
+  );
+}
+
+export function maskInvalidColmValues(
+  series: Pick<ForecastSeries, 'epoch_s' | 'colm_valid_from_epoch_s'>,
+  values: readonly (number | null)[],
+): (number | null)[] {
+  return values.map((value, index) => (isColmValueValid(series, index) ? value : null));
 }
 
 export function extractSimVerifySeries(
@@ -7119,28 +7197,28 @@ export function extractSimVerifySeries(
   switch (variable) {
     case 'discharge':
       return series.routed_discharge_m3s && series.routed_discharge_m3s.length === n
-        ? series.routed_discharge_m3s
+        ? maskInvalidColmValues(series, series.routed_discharge_m3s)
         : [];
     case 'runoff':
       if (hasColm && series.colm_rnof_mm_h && series.colm_rnof_mm_h.length === n) {
-        return series.colm_rnof_mm_h;
+        return maskInvalidColmValues(series, series.colm_rnof_mm_h);
       }
       return series.runoff_proxy_mm_h ?? [];
     case 'soil_moisture':
       if (series.colm_h2osoi_surf_m3m3 && series.colm_h2osoi_surf_m3m3.length === n) {
-        return series.colm_h2osoi_surf_m3m3;
+        return maskInvalidColmValues(series, series.colm_h2osoi_surf_m3m3);
       }
       return (series.saturation_proxy_pct ?? []).map((v) =>
         Number.isFinite(v) ? Number((v * 0.0045).toFixed(4)) : null,
       );
     case 'swe':
       if (series.colm_scv_mm && series.colm_scv_mm.length === n) {
-        return series.colm_scv_mm;
+        return maskInvalidColmValues(series, series.colm_scv_mm);
       }
       return new Array<number>(n).fill(0);
     case 'temp':
       if (series.colm_t_grnd_c && series.colm_t_grnd_c.length === n) {
-        return series.colm_t_grnd_c;
+        return maskInvalidColmValues(series, series.colm_t_grnd_c);
       }
       return series.temp_c ?? [];
   }
@@ -7316,7 +7394,6 @@ function empiricalWeightedCrps(samples: { value: number; weight: number }[], obs
 }
 
 export function computeHydroVerification(
-  timeIso: string[],
   epochS: number[],
   simDischarge: (number | null)[],
   obsPoints: ObservedHydroPoint[],
@@ -7357,12 +7434,6 @@ export function computeHydroVerification(
       if (diff < bestDiff) {
         bestDiff = diff;
         bestIdx = i;
-      }
-    }
-    if (bestIdx < 0) {
-      const hourPrefix = pt.timeLabel.trim().replace(' ', 'T').slice(0, 13);
-      if (hourPrefix.length === 13) {
-        bestIdx = timeIso.findIndex((t) => t.slice(0, 13) === hourPrefix);
       }
     }
     if (bestIdx >= 0) {

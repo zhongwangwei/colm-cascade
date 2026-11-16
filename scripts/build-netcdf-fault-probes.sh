@@ -18,3 +18,7 @@ cargo rustc --offline --locked -p colm-runtime --example netcdf-close-probe -- \
   -C extra-filename= -o "$destination/netcdf-close-probe"
 test -x "$destination/colm-cli"
 test -x "$destination/netcdf-close-probe"
+cargo rustc --offline --locked -p colm-forecast --example forecast-close-probe -- \
+  -C "link-arg=$destination/netcdf_api_close_fault.o" -C link-arg=-Wl,--wrap=nc_close \
+  -C extra-filename= -o "$destination/forecast-close-probe"
+test -x "$destination/forecast-close-probe"

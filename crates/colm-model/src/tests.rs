@@ -1782,6 +1782,121 @@ fn version_changes_land_on_the_case_parameter_file_and_skip_cases_without_it() {
 }
 
 #[test]
+fn migrated_process_overrides_update_the_files_selected_by_the_run() {
+    let tmp = Temp::new();
+    let reg = tmp.registry();
+    let files = [
+        (
+            "standard_sediment_parameter.nml",
+            include_str!("../../../vendor/CoLM202X/run/standard_sediment_parameter.nml"),
+        ),
+        (
+            "standard_nh4_parameter.nml",
+            include_str!("../../../vendor/CoLM202X/run/standard_nh4_parameter.nml"),
+        ),
+        (
+            "standard_no3_parameter.nml",
+            include_str!("../../../vendor/CoLM202X/run/standard_no3_parameter.nml"),
+        ),
+    ];
+    let case = case_with(&tmp, "migrated-materials", " SITE_landtype = 7\n/\n&nl_colm_material\n DEF_USE_SEDIMENT = .true.\n DEF_SEDIMENT_PARAM_FILE = 'standard_sediment_parameter.nml'\n DEF_SOLUTE_NAMES = 'NH4,NO3'\n DEF_SOLUTE_PARAM_FILES = 'NH4:standard_nh4_parameter.nml,NO3:standard_no3_parameter.nml'\n");
+    for (file, contents) in files {
+        fs::write(case.join(file), contents).unwrap();
+    }
+    let binding = reg.migrate_case(&case, code()).unwrap();
+    let mut d = draft(binding.version.clone());
+    for (file, id, key, value) in [
+        (
+            files[0].0,
+            "process:sediment:DEF_SEDIMENT%grain_density",
+            "DEF_SEDIMENT%grain_density",
+            "2500.0",
+        ),
+        (
+            files[1].0,
+            "process:material:DEF_SOLUTE%decay_rate",
+            "DEF_SOLUTE%decay_rate",
+            "0.001",
+        ),
+        (
+            files[2].0,
+            "process:material:DEF_SOLUTE%decay_rate",
+            "DEF_SOLUTE%decay_rate",
+            "0.002",
+        ),
+    ] {
+        d.overlay
+            .parameters
+            .push(process_record(file, id, key, value));
+    }
+    reg.create_draft(d).unwrap();
+    let version = reg.freeze("experiment", &tmp.0).unwrap();
+    let run = reg
+        .materialize_run(
+            &version.version,
+            &case,
+            &tmp.0.join("run-migrated"),
+            "migrated",
+        )
+        .unwrap();
+    let repeated = reg
+        .materialize_run(
+            &version.version,
+            &run.run_case,
+            &tmp.0.join("run-repeated"),
+            "repeated",
+        )
+        .unwrap();
+    let removed = reg
+        .materialize_run_with_case_changes(
+            &version.version,
+            &case,
+            &tmp.0.join("run-without-sediment"),
+            "removed",
+            &[],
+            &["DEF_SEDIMENT_PARAM_FILE".into()],
+        )
+        .unwrap();
+    for (run, has_sediment) in [(&run, true), (&repeated, true), (&removed, false)] {
+        let doc = colm_namelist::parse(&fs::read_to_string(run.run_case.join("case.nml")).unwrap())
+            .unwrap();
+        let colm_namelist::Value::Str(sediment) = doc.get("DEF_SEDIMENT_PARAM_FILE").unwrap()
+        else {
+            panic!("sediment file")
+        };
+        assert_eq!(!sediment.is_empty(), has_sediment);
+        let colm_namelist::Value::Str(solutes) = doc.get("DEF_SOLUTE_PARAM_FILES").unwrap() else {
+            panic!("solute files")
+        };
+        let solutes = colm_namelist::material_files::param_file_paths(solutes).unwrap();
+        for (file, key, expected) in [
+            (sediment.as_str(), "DEF_SEDIMENT%grain_density", 2500.0),
+            (solutes[0].as_str(), "DEF_SOLUTE%decay_rate", 0.001),
+            (solutes[1].as_str(), "DEF_SOLUTE%decay_rate", 0.002),
+        ] {
+            if file.is_empty() {
+                continue;
+            }
+            assert!(run
+                .run_case
+                .join(file)
+                .strip_prefix(&run.run_case)
+                .unwrap()
+                .starts_with("process"));
+            let params =
+                colm_namelist::parse(&fs::read_to_string(run.run_case.join(file)).unwrap())
+                    .unwrap();
+            assert_eq!(params.get(key).unwrap().as_f64(), Some(expected));
+        }
+    }
+    for (file, contents) in files {
+        assert_eq!(fs::read_to_string(case.join(file)).unwrap(), contents);
+    }
+    reg.get(&binding.version).unwrap();
+    reg.get(&version.version).unwrap();
+}
+
+#[test]
 fn forcing_edits_target_referenced_clone_without_case_projection() {
     for legacy in [false, true] {
         let tmp = Temp::new();

@@ -136,6 +136,36 @@ fn shift_post_t0_opt_series(values: &mut [Option<f64>], t0: usize, n: usize, shi
     }
 }
 
+/// Reuse the source ensemble's statistics only when every member is available.
+pub(crate) fn recompute_ensemble_stats_with_members(
+    data: &mut HourlyData,
+    members: &[&HourlyData],
+    t0: usize,
+) {
+    if members.is_empty()
+        || data
+            .ensemble_member_count
+            .is_some_and(|n| n as usize != members.len())
+    {
+        return;
+    }
+    let precip: Vec<&[Option<f64>]> = members.iter().map(|m| m.precipitation.as_slice()).collect();
+    let temp: Vec<&[Option<f64>]> = members
+        .iter()
+        .map(|m| m.temperature_2m.as_slice())
+        .collect();
+    let stats =
+        crate::ifs_ens::compute_member_probabilistic_stats(&precip, &temp, data.time.len(), t0);
+    data.precip_p10 = stats.precip_p10;
+    data.precip_p50 = stats.precip_p50;
+    data.precip_p90 = stats.precip_p90;
+    data.precip_prob_ge3_pct = stats.precip_prob_ge3_pct;
+    data.precip_prob_ge10_pct = stats.precip_prob_ge10_pct;
+    data.total_precip_quantiles_mm = stats.total_precip_quantiles_mm;
+    data.prob_24h_ge25_pct = stats.prob_24h_ge25_pct;
+    data.prob_24h_ge50_pct = stats.prob_24h_ge50_pct;
+}
+
 /// Perturb single-point (and embedded coherent ensemble members') hourly forcing
 /// cleanly in place before CoLM-rs NetCDF generation and `GridRiverLakeFlow` execution.
 pub fn apply_stress_to_hourly(data: &mut HourlyData, past_days: u32, spec: ForcingStressSpec) {
@@ -194,10 +224,13 @@ pub fn apply_stress_to_hourly(data: &mut HourlyData, past_days: u32, spec: Forci
         shift_post_t0_opt_series(&mut data.precip_p10, t0, n, shift);
         shift_post_t0_opt_series(&mut data.precip_p50, t0, n, shift);
         shift_post_t0_opt_series(&mut data.precip_p90, t0, n, shift);
+        shift_post_t0_opt_series(&mut data.precip_prob_ge3_pct, t0, n, shift);
+        shift_post_t0_opt_series(&mut data.precip_prob_ge10_pct, t0, n, shift);
     }
 
     // 3. Post-T0 precipitation intensity multiplier
-    if (mult - 1.0).abs() > 1e-4 {
+    let precip_scaled = (mult - 1.0).abs() > 1e-4;
+    if precip_scaled {
         for vec_opt in [
             &mut data.precipitation,
             &mut data.precip_p10,
@@ -220,6 +253,37 @@ pub fn apply_stress_to_hourly(data: &mut HourlyData, past_days: u32, spec: Forci
     for mem in &mut data.ensemble_members {
         apply_stress_to_hourly(&mut mem.hourly, past_days, spec);
     }
+
+    // Quantiles alone cannot recover threshold probabilities or shifted event totals.
+    // Preserve the exact hourly translation, but remove summaries requiring all members.
+    for probabilities in [
+        &mut data.precip_prob_ge3_pct,
+        &mut data.precip_prob_ge10_pct,
+    ] {
+        for (idx, value) in probabilities.iter_mut().enumerate() {
+            if (idx < t0 && sat_off.abs() > 1e-4) || (idx >= t0 && precip_scaled) {
+                *value = None;
+            }
+        }
+    }
+    if sat_off.abs() > 1e-4 {
+        for quantiles in [
+            &mut data.precip_p10,
+            &mut data.precip_p50,
+            &mut data.precip_p90,
+        ] {
+            quantiles.iter_mut().take(t0).for_each(|v| *v = None);
+        }
+    }
+    data.prob_24h_ge25_pct = None;
+    data.prob_24h_ge50_pct = None;
+    if shift != 0 {
+        data.total_precip_quantiles_mm = None;
+    }
+    let members = std::mem::take(&mut data.ensemble_members);
+    let member_refs: Vec<&HourlyData> = members.iter().map(|m| &m.hourly).collect();
+    recompute_ensemble_stats_with_members(data, &member_refs, t0);
+    data.ensemble_members = members;
 }
 
 #[derive(Debug, Deserialize)]
@@ -595,5 +659,221 @@ mod tests {
         let pre_rain: f64 = h.precipitation[..24].iter().filter_map(|&v| v).sum();
         assert!(pre_rain > 10.0);
         assert!(h.soil_moisture_0_to_7cm[0].unwrap() > 0.24);
+    }
+
+    #[test]
+    fn stress_recomputes_ensemble_probabilities_and_quantiles_after_precip_scaling() {
+        let times: Vec<String> = (0..48)
+            .map(|i| format!("2026-11-{:02}T{:02}:00", 12 + (i / 24), i % 24))
+            .collect();
+        let make_member = |id: &str, rain_h: f64| EnsembleMemberForcing {
+            member_id: id.to_string(),
+            weight: 1.0 / 3.0,
+            hourly: HourlyData {
+                time: times.clone(),
+                precipitation: (0..48)
+                    .map(|i| Some(if (24..30).contains(&i) { rain_h } else { 0.0 }))
+                    .collect(),
+                temperature_2m: vec![Some(18.0); 48],
+                t0_index_hint: Some(24),
+                ..Default::default()
+            },
+        };
+        let mut h = HourlyData {
+            time: times.clone(),
+            precipitation: (0..48)
+                .map(|i| Some(if (24..30).contains(&i) { 8.0 } else { 0.0 }))
+                .collect(),
+            temperature_2m: vec![Some(18.0); 48],
+            t0_index_hint: Some(24),
+            ensemble_member_count: Some(3),
+            precip_p10: (0..48)
+                .map(|i| Some(if (24..30).contains(&i) { 8.0 } else { 0.0 }))
+                .collect(),
+            precip_p50: (0..48)
+                .map(|i| Some(if (24..30).contains(&i) { 8.0 } else { 0.0 }))
+                .collect(),
+            precip_p90: (0..48)
+                .map(|i| Some(if (24..30).contains(&i) { 8.0 } else { 0.0 }))
+                .collect(),
+            precip_prob_ge3_pct: (0..48)
+                .map(|i| Some(if (24..30).contains(&i) { 100.0 } else { 0.0 }))
+                .collect(),
+            precip_prob_ge10_pct: vec![Some(0.0); 48],
+            total_precip_quantiles_mm: Some((48.0, 48.0, 48.0)),
+            prob_24h_ge25_pct: Some(100.0),
+            prob_24h_ge50_pct: Some(0.0),
+            ensemble_members: vec![
+                make_member("p10", 8.0),
+                make_member("p50", 8.0),
+                make_member("p90", 8.0),
+            ],
+            ..Default::default()
+        };
+
+        // Scaling 48 mm storm down to 0.2x -> 9.6 mm must drop P(24h>=25mm) from 100% -> 0%
+        apply_stress_to_hourly(
+            &mut h,
+            1,
+            ForcingStressSpec {
+                precip_multiplier: 0.2,
+                sat_offset_pct: 0.0,
+                storm_shift_hours: 0,
+            },
+        );
+        assert_eq!(h.prob_24h_ge25_pct, Some(0.0));
+        assert_eq!(h.prob_24h_ge50_pct, Some(0.0));
+        assert_eq!(h.precip_prob_ge3_pct[25], Some(0.0));
+        assert!((h.total_precip_quantiles_mm.unwrap().2 - 9.6).abs() < 1e-6);
+
+        // Summary-only payload cannot recover exact probabilities from quantiles.
+        let mut summary_only = HourlyData {
+            ensemble_members: Vec::new(),
+            prob_24h_ge25_pct: Some(100.0),
+            precip_prob_ge3_pct: (0..48)
+                .map(|i| Some(if (24..30).contains(&i) { 100.0 } else { 0.0 }))
+                .collect(),
+            precip_p10: (0..48)
+                .map(|i| Some(if (24..30).contains(&i) { 8.0 } else { 0.0 }))
+                .collect(),
+            precip_p50: (0..48)
+                .map(|i| Some(if (24..30).contains(&i) { 8.0 } else { 0.0 }))
+                .collect(),
+            precip_p90: (0..48)
+                .map(|i| Some(if (24..30).contains(&i) { 8.0 } else { 0.0 }))
+                .collect(),
+            total_precip_quantiles_mm: Some((48.0, 48.0, 48.0)),
+            precipitation: (0..48)
+                .map(|i| Some(if (24..30).contains(&i) { 8.0 } else { 0.0 }))
+                .collect(),
+            time: times,
+            t0_index_hint: Some(24),
+            ensemble_member_count: Some(51),
+            ..Default::default()
+        };
+        apply_stress_to_hourly(
+            &mut summary_only,
+            1,
+            ForcingStressSpec {
+                precip_multiplier: 0.2,
+                sat_offset_pct: 0.0,
+                storm_shift_hours: 0,
+            },
+        );
+        assert_eq!(summary_only.prob_24h_ge25_pct, None);
+        assert_eq!(summary_only.precip_prob_ge3_pct[25], None);
+
+        // Verify downstream hazard risk score drops instead of staying boosted at watch/25+
+        let report = crate::hazard::build_forecast_report(
+            &h,
+            "StressDry",
+            "ecmwf_ifs_ens",
+            "IFS-ENS",
+            23.1,
+            113.3,
+            1,
+            1,
+            "",
+        )
+        .unwrap();
+        let flood = report.hazards.iter().find(|hz| hz.id == "flood").unwrap();
+        assert_eq!(flood.level, "normal");
+        assert!(
+            flood.score < 25.0,
+            "expected low score, got {}",
+            flood.score
+        );
+    }
+    fn stress_test_ensemble() -> HourlyData {
+        let mut data = HourlyData {
+            time: (0..4).map(|h| format!("2026-11-12T{h:02}:00")).collect(),
+            precipitation: vec![Some(0.0), Some(0.0), Some(0.0), Some(20.0)],
+            precip_p10: vec![Some(0.0), Some(0.0), Some(0.0), Some(20.0)],
+            precip_p50: vec![Some(0.0), Some(0.0), Some(0.0), Some(20.0)],
+            precip_p90: vec![Some(0.0), Some(0.0), Some(0.0), Some(20.0)],
+            precip_prob_ge3_pct: vec![Some(0.0), Some(0.0), Some(0.0), Some(100.0)],
+            precip_prob_ge10_pct: vec![Some(0.0), Some(0.0), Some(0.0), Some(100.0)],
+            total_precip_quantiles_mm: Some((20.0, 20.0, 20.0)),
+            prob_24h_ge25_pct: Some(0.0),
+            prob_24h_ge50_pct: Some(0.0),
+            t0_index_hint: Some(1),
+            ..Default::default()
+        };
+        data.ensemble_members = (0..3)
+            .map(|i| EnsembleMemberForcing {
+                member_id: format!("member-{i}"),
+                weight: 1.0 / 3.0,
+                hourly: data.clone(),
+            })
+            .collect();
+        data.ensemble_member_count = Some(3);
+        data
+    }
+
+    #[test]
+    fn stress_full_members_recompute_amplified_and_shifted_event_statistics() {
+        let mut amplified = stress_test_ensemble();
+        apply_stress_to_hourly(
+            &mut amplified,
+            0,
+            ForcingStressSpec {
+                precip_multiplier: 3.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            amplified.total_precip_quantiles_mm,
+            Some((60.0, 60.0, 60.0))
+        );
+        assert_eq!(amplified.prob_24h_ge25_pct, Some(100.0));
+        assert_eq!(amplified.prob_24h_ge50_pct, Some(100.0));
+
+        let mut shifted = stress_test_ensemble();
+        apply_stress_to_hourly(
+            &mut shifted,
+            0,
+            ForcingStressSpec {
+                storm_shift_hours: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(shifted.total_precip_quantiles_mm, Some((0.0, 0.0, 0.0)));
+        assert_eq!(shifted.prob_24h_ge25_pct, Some(0.0));
+        assert_eq!(shifted.precip_prob_ge3_pct, vec![Some(0.0); 4]);
+    }
+
+    #[test]
+    fn stress_representative_members_do_not_claim_full_ensemble_probabilities() {
+        let mut partial = stress_test_ensemble();
+        partial.ensemble_member_count = Some(51);
+        apply_stress_to_hourly(
+            &mut partial,
+            0,
+            ForcingStressSpec {
+                precip_multiplier: 3.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(partial.total_precip_quantiles_mm, Some((60.0, 60.0, 60.0)));
+        assert_eq!(partial.precip_p90[3], Some(60.0));
+        assert_eq!(partial.precip_prob_ge3_pct[0], Some(0.0));
+        assert!(partial.precip_prob_ge3_pct[1..].iter().all(Option::is_none));
+        assert_eq!(partial.prob_24h_ge25_pct, None);
+        assert_eq!(partial.prob_24h_ge50_pct, None);
+
+        let mut shifted = stress_test_ensemble();
+        shifted.ensemble_member_count = Some(51);
+        apply_stress_to_hourly(
+            &mut shifted,
+            0,
+            ForcingStressSpec {
+                storm_shift_hours: -1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(shifted.precip_p90[2], Some(20.0));
+        assert_eq!(shifted.precip_prob_ge3_pct[2], Some(100.0));
+        assert_eq!(shifted.total_precip_quantiles_mm, None);
+        assert_eq!(shifted.prob_24h_ge25_pct, None);
     }
 }

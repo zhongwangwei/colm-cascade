@@ -55,8 +55,22 @@ fn cached_source_identity_is_reused_until_a_file_changes() {
         cached_source_content_sha256(&root, &cache).unwrap(),
         "a".repeat(64)
     );
-    // 改了文件，指纹变了，就重算。
+    // Same-size edits invalidate through mtime. Fast consecutive writes on tmpfs can
+    // share a timestamp, so set the metadata transition rather than relying on the clock.
+    let original_meta = std::fs::metadata(&include).unwrap();
+    let changed_time = original_meta.modified().unwrap() + std::time::Duration::from_secs(2);
     std::fs::write(&include, "real :: pft_parameter = 2.0\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&include)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(changed_time))
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&include).unwrap().len(),
+        original_meta.len()
+    );
+    assert_ne!(tree_fingerprint(&root, &[]).unwrap(), fingerprint);
     let changed = cached_source_content_sha256(&root, &cache).unwrap();
     assert_eq!(changed, source_content_sha256(&root).unwrap());
     assert_ne!(changed, first);
@@ -66,6 +80,24 @@ fn cached_source_identity_is_reused_until_a_file_changes() {
         cached_source_content_sha256(&root, &cache).unwrap(),
         changed
     );
+    // Size changes must invalidate even when a filesystem preserves the mtime.
+    let before_resize = tree_fingerprint(&root, &[]).unwrap();
+    let modified = std::fs::metadata(&include).unwrap().modified().unwrap();
+    std::fs::write(&include, "real :: pft_parameter = 20.0\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&include)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&include).unwrap().modified().unwrap(),
+        modified
+    );
+    assert_ne!(tree_fingerprint(&root, &[]).unwrap(), before_resize);
+    let resized = cached_source_content_sha256(&root, &cache).unwrap();
+    assert_eq!(resized, source_content_sha256(&root).unwrap());
+    assert_ne!(resized, changed);
     std::fs::remove_dir_all(base).unwrap();
 }
 
